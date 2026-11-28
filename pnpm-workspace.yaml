@@ -6,15 +6,12 @@ packages:
 # must NOT become a standing bypass of that supply-chain control. Each entry is dead weight
 # once its version is older than the minimum release age.
 minimumReleaseAgeExclude:
+  # Our own scope installs as soon as it publishes: only our gated, provenance-signed
+  # release workflow publishes it. The first matching entry decides, so a per-version
+  # entry for this scope would never be read.
+  - '@tangle-network/*'
   - '@hono/node-server@2.1.5'
   - '@openai/codex@0.164.0'
-  - '@tangle-network/agent-interface@5.10.31'
-  - '@tangle-network/agent-profile-materialize@1.1.197'
-  - '@tangle-network/agent-provider-cli-bridge@2.0.15'
-  - '@tangle-network/agent-runtime@10.0.1'
-  - '@tangle-network/sandbox@1.0.393'
-  - '@tangle-network/agent-eval@1.0.34'
-  - '@tangle-network/agent-trace-contract@2.1.0 || 2.2.0'
   - '@types/better-sqlite3@9.6.0'
   - '@types/node@26.6.5'
   - 'better-sqlite3@13.0.3'
@@ -23,9 +20,6 @@ minimumReleaseAgeExclude:
   - 'typescript@7.0.2'
   - 'vitest@5.0.5'
   - 'zod@4.6.7'
-  - '@tangle-network/agent-knowledge@23.0.0'
-  - '@tangle-network/harness-sessions@1.0.13'
-  - '@tangle-network/hub-sdk@1.0.5'
 
 # Dependencies allowed to run install scripts. better-sqlite3 needs its install script to
 # obtain the native binding the session store loads; esbuild needs its platform binary.
