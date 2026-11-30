@@ -90,19 +90,20 @@ it('refuses the second concurrent turn when the environment allows one slot and 
   expect(launches).toHaveLength(1)
 }, 30_000)
 
-it('queues the second turn when the embedder raises the wait ceiling through Config.executors', async () => {
+it('queues the second turn when the embedder sets the wait through Config.executors', async () => {
   const base = environment('embedded')
-  const ceiling = 60_000
+  const wait = 60_000
+  // A single-tenant embedder waits for its own work, so its turns send no execution.acquireTimeoutMs: under the
+  // environment's 100 ms default the second turn is refused, as the case above shows.
   const config: Config = {
     ...base,
     executors: {
-      host: { ...base.executors!.host, maxAcquireDeadlineMs: ceiling },
-      scope: { ...base.executors!.scope, maxAcquireDeadlineMs: ceiling },
+      host: { ...base.executors!.host, acquireDeadlineMs: wait },
+      scope: { ...base.executors!.scope, acquireDeadlineMs: wait },
     },
   }
-  // The caller asks for the ceiling; the 100 ms default the environment set no longer decides.
-  const { health, answers, launches, settles } = await twoTurns('embedded', config, { kind: 'host', acquireTimeoutMs: ceiling })
-  expect(health).toMatchObject({ max: 1, acquire_deadline_ms: 100, max_acquire_deadline_ms: ceiling })
+  const { health, answers, launches, settles } = await twoTurns('embedded', config)
+  expect(health).toMatchObject({ max: 1, acquire_deadline_ms: wait })
   expect(answers.map(({ status, body }) => [status, body.includes('{"answer":42}')])).toEqual([[200, true], [200, true]])
   // One slot: the second child started only after the first settled.
   expect(launches).toHaveLength(2)

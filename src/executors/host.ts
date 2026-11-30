@@ -17,8 +17,8 @@
  * including the idle time between turns. Size the cap at peak live sessions,
  * not at peak concurrent turns.
  *
- * Limits: `HostExecutorLimits` in ./limits.ts, read from the environment at
- * import and replaced by `configureHostExecutor` when a server starts.
+ * Limits: `HostExecutorLimits` in ../config.ts, read from the environment on
+ * first use and replaced by `configureHostExecutor` when a server starts.
  */
 
 import { type ChildProcess } from 'node:child_process'
