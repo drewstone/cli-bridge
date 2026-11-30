@@ -62,7 +62,7 @@ import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughK
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
 import type { Spawner, SpawnResult } from './types.js'
-import { assertScopedLimits, executorLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
+import { assertScopedLimits, scopeLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
 
 const SLICE = 'cli-bridge-llm.slice'
 const DEFAULT_SCOPE_TASKS_MAX = 128
@@ -124,7 +124,6 @@ const execFileAsync = promisify(execFile)
 interface Waiter {
   resolve: () => void
   reject: (err: Error) => void
-  timer: NodeJS.Timeout
 }
 
 export class ScopedSemaphore {
@@ -211,7 +210,6 @@ export class ScopedSemaphore {
       const waiter: Waiter = {
         resolve: () => { finish(); resolve() },
         reject: (error) => { finish(); reject(error) },
-        timer,
       }
       queue.push(waiter)
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -279,7 +277,7 @@ let processSemaphore: ScopedSemaphore | undefined
 
 /** This process's one scoped semaphore, built from the environment on first use, as host.ts does. */
 function scopedSemaphore(): ScopedSemaphore {
-  return processSemaphore ??= new ScopedSemaphore(executorLimitsFromEnv(process.env).scope)
+  return processSemaphore ??= new ScopedSemaphore(scopeLimitsFromEnv(process.env))
 }
 
 /**

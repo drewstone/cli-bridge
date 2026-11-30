@@ -373,22 +373,31 @@ const DEFAULT_MAX_ACQUIRE_DEADLINE_MS = 900_000
  * size would silently hand reviewer slots to bulk work or take them away.
  */
 export function executorLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ExecutorLimits {
-  const scopeMax = scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, Number.MAX_SAFE_INTEGER)
-  const limits: ExecutorLimits = {
-    host: {
-      maxConcurrency: hostInt(env, 'BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, 0, Number.MAX_SAFE_INTEGER),
-      acquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
-      maxAcquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
-    },
-    scope: {
-      maxConcurrency: scopeMax,
-      reservedConcurrency: reservedInt(env, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, scopeMax - 1)),
-      acquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
-      maxAcquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
-    },
+  return { host: hostLimitsFromEnv(env), scope: scopeLimitsFromEnv(env) }
+}
+
+/** The host executor's limits alone, so a host-only spawn never reads, or refuses on, a scope setting. */
+export function hostLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): HostExecutorLimits {
+  const host: HostExecutorLimits = {
+    maxConcurrency: hostInt(env, 'BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, 0, Number.MAX_SAFE_INTEGER),
+    acquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
   }
-  assertExecutorLimits(limits)
-  return limits
+  assertHostLimits(host)
+  return host
+}
+
+/** The scoped executor's limits alone. */
+export function scopeLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ScopedExecutorLimits {
+  const maxConcurrency = scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, Number.MAX_SAFE_INTEGER)
+  const scope: ScopedExecutorLimits = {
+    maxConcurrency,
+    reservedConcurrency: reservedInt(env, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, maxConcurrency - 1)),
+    acquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+  }
+  assertScopedLimits(scope)
+  return scope
 }
 
 /** Refuse limits an executor cannot honour, naming the setting. Embedders may build limits by hand. */

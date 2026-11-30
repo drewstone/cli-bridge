@@ -246,6 +246,10 @@ export declare const MAX_ACQUIRE_DEADLINE_MS = 2147483647;
  * size would silently hand reviewer slots to bulk work or take them away.
  */
 export declare function executorLimitsFromEnv(env?: NodeJS.ProcessEnv): ExecutorLimits;
+/** The host executor's limits alone, so a host-only spawn never reads, or refuses on, a scope setting. */
+export declare function hostLimitsFromEnv(env?: NodeJS.ProcessEnv): HostExecutorLimits;
+/** The scoped executor's limits alone. */
+export declare function scopeLimitsFromEnv(env?: NodeJS.ProcessEnv): ScopedExecutorLimits;
 /** Refuse limits an executor cannot honour, naming the setting. Embedders may build limits by hand. */
 export declare function assertExecutorLimits(limits: ExecutorLimits): void;
 export declare function assertHostLimits(host: HostExecutorLimits): void;

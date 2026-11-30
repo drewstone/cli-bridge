@@ -27,12 +27,11 @@ import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
-import { assertHostLimits, executorLimitsFromEnv, type HostExecutorLimits } from '../config.js'
+import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
 
 interface Waiter {
   resolve: () => void
   reject: (err: Error) => void
-  timer: NodeJS.Timeout
 }
 
 class HostSemaphore {
@@ -101,7 +100,6 @@ class HostSemaphore {
       const waiter: Waiter = {
         resolve: () => { finish(); resolve() },
         reject: (error) => { finish(); reject(error) },
-        timer,
       }
       this.waiters.push(waiter)
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -199,7 +197,7 @@ let processSemaphore: HostSemaphore | undefined
  * limits are not yet initialized while this module loads.
  */
 function hostSemaphore(): HostSemaphore {
-  return processSemaphore ??= new HostSemaphore(executorLimitsFromEnv(process.env).host)
+  return processSemaphore ??= new HostSemaphore(hostLimitsFromEnv(process.env))
 }
 
 /**
