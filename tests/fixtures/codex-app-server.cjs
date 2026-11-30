@@ -5,7 +5,8 @@
 // `turn/interrupt` ends the turn `interrupted`. The scripted model reads the turn's last user message:
 // `wait <s>` runs the MCP tool wait_seconds for s seconds, `run <file>` asks approval for a command that writes it,
 // `mcp <nonce>` asks approval for an MCP tool call, `commit <file> [branch]` commits a new file in the working
-// repository and pushes it to `branch` of origin, `remember <word>` and `recall` span turns.
+// repository and pushes it to `branch` of origin, `remember <word>` and `recall` span turns, and `view <file>` views
+// an image as Codex 0.172.0 does: a commentary message, an `imageView` item for its code-mode call, then the answer.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
@@ -98,6 +99,16 @@ async function runTurn(threadId, turnId, text) {
     git('commit', '-m', `fixture ${arg}`)
     if (branch) git('push', 'origin', `HEAD:refs/heads/${branch}`)
     reply = 'COMMITTED'
+  } else if (verb === 'view') {
+    const commentary = { type: 'agentMessage', id: `msg_${randomUUID()}`, text: '', phase: 'commentary' }
+    item(threadId, turnId, commentary)
+    notify('item/agentMessage/delta', { threadId, turnId, itemId: commentary.id, delta: 'I will open the image.' })
+    item(threadId, turnId, { ...commentary, text: 'I will open the image.' }, false)
+    call(10, 0, 2)
+    const view = { type: 'imageView', id: `exec-${randomUUID()}`, path: path.join(process.cwd(), arg) }
+    item(threadId, turnId, view)
+    item(threadId, turnId, view, false)
+    reply = JSON.stringify({ viewed: arg })
   } else if (verb === 'remember') {
     thread.memory = arg
     reply = 'OK'

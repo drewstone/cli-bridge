@@ -211,6 +211,18 @@ for (const variant of [
     expect((await fixtureLog(denied.cwd)).find((entry) => entry.approval === 'mcp')?.answer).toMatchObject({ action: 'decline' })
   }, 60_000)
 
+  it('reports an image view as a tool part, which bounds the final message after it', async () => {
+    const { id, cwd } = await session()
+    const viewed = await settle(await turn(id, 'view probe.png'))
+    expect(viewed.status, JSON.stringify(viewed.events.slice(-3))).toBe('done')
+    const parts = viewed.events.filter((event) => event.type === 'message.part.updated')
+    const tools = parts.filter((event) => event.part?.type === 'tool')
+    expect(tools.map((event) => [event.part.tool, event.part.state.status])).toEqual([['view_image', 'running'], ['view_image', 'completed']])
+    expect(tools[0]!.part.state.input).toEqual({ path: join(cwd, 'probe.png') })
+    // A reader's final message is the text after the turn's last tool event.
+    expect(textOf(parts.slice(parts.indexOf(tools.at(-1)!) + 1))).toBe(JSON.stringify({ viewed: 'probe.png' }))
+  }, 60_000)
+
   it('cancels a running turn and stops the server', async () => {
     const { id, cwd } = await session()
     const runId = await turn(id, 'wait 60')
