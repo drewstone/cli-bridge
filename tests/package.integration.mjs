@@ -36,7 +36,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   assert.ok(manifest.dependencies.tsx, 'the existing loader must be installed in production')
   assert.equal(manifest.devDependencies?.tsx, undefined)
   await writeFile(join(root, 'consumer.mts'), `
-    import { loadConfig, localBackends, startServer, detectLocalSeats, listLocalModels, type LocalModelOptions, type LocalSeat, type ModelEntry, type BridgeServer } from 'cli-bridge';
+    import { loadConfig, localBackends, startServer, detectLocalSeats, listLocalModels, MAX_ACQUIRE_DEADLINE_MS, type LocalModelOptions, type LocalSeat, type ModelEntry, type BridgeServer } from 'cli-bridge';
     import { HubClient } from '@tangle-network/hub-sdk';
     const config = { ...loadConfig({ BRIDGE_DATA_DIR: './state', BRIDGE_BACKENDS: '' }), port: 0 };
     const run = async (): Promise<BridgeServer> => startServer({ config, cwd: process.cwd(), handleSignals: false, quiet: true,
@@ -53,6 +53,13 @@ test('packed production install embeds isolated HTTP services and runs the exist
     void model;
     const localDrivers: readonly { name: string; harness: string; kind: 'native' | 'acp' | 'one-shot' | 'droid' | 'exo' | 'openclaw' | 'prime' }[] = localBackends;
     void localDrivers;
+    // An embedding launcher sets executor limits through the config it passes.
+    const executors = config.executors!;
+    const embedded = { ...config, executors: {
+      host: { ...executors.host, maxAcquireDeadlineMs: MAX_ACQUIRE_DEADLINE_MS },
+      scope: { ...executors.scope, reservedConcurrency: 0, maxAcquireDeadlineMs: MAX_ACQUIRE_DEADLINE_MS },
+    } };
+    void embedded;
   `)
   await command(join(repo, 'node_modules/.bin/tsc'), ['--noEmit', '--strict', '--skipLibCheck', 'false',
     '--module', 'nodenext', '--moduleResolution', 'nodenext', '--target', 'es2022',
@@ -64,7 +71,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
     import { createServer } from 'node:net';
     import { once } from 'node:events';
     import { join } from 'node:path';
-    import { loadConfig, startServer, detectLocalSeats, listLocalModels } from 'cli-bridge';
+    import { loadConfig, startServer, detectLocalSeats, listLocalModels, MAX_ACQUIRE_DEADLINE_MS } from 'cli-bridge';
     import { HubClient } from '@tangle-network/hub-sdk';
     const bearer = randomBytes(32).toString('hex');
     const events = ['SIGINT', 'SIGTERM', 'exit', 'uncaughtException', 'unhandledRejection'];
@@ -73,6 +80,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
       BRIDGE_DATA_DIR: directory, BRIDGE_BACKENDS: '', BRIDGE_BEARER: bearer,
       BRIDGE_TRACE: 'off', BRIDGE_ASYNC_DURABLE_WRITES: 'true',
     }), port }, handleSignals: false, quiet: true });
+    assert.equal(MAX_ACQUIRE_DEADLINE_MS, 2 ** 31 - 1);
     const directory = join(process.cwd(), 'state');
     const base = loadConfig({ BRIDGE_DATA_DIR: directory, BRIDGE_BACKENDS: '', BRIDGE_TRACE: 'off' });
     const missingConfig = { ...base };

@@ -1051,6 +1051,7 @@ The semaphore is the box-protection layer: each `claude --print` is 500 MB to 2 
 The executors are process-wide because they protect one box: the server started last sets the limits every spawn in the process sees.
 A single-tenant embedding with no reserved-lane caller can give bulk work every slot with `scope.reservedConcurrency: 0`, `admission.reservedActive: 0` and an empty `admissionReservedClients`.
 `loadConfig(env)` fills `Config.executors` from the `env` it is given, so a launcher that builds that object itself carries the executor settings in it; settings exported only to the process environment no longer reach that server.
+Slot waits are timers, so the package exports their ceiling as `MAX_ACQUIRE_DEADLINE_MS`; an embedding whose turns should wait as long as the run lasts sets both deadlines there, and its turns' `execution.acquireTimeoutMs` up to it.
 
 The scope memory cap follows host memory, so a new box needs no override.
 The bridge divides `MemTotal` by 8, rounds up to a whole GiB, and keeps the result from `3G` to `8G`.

@@ -424,6 +424,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
 
 export type { BridgeServer, StartServerOptions } from './server-options.js'
 export { loadConfig, localBackends }
+export { MAX_ACQUIRE_DEADLINE_MS } from './config.js'
 export { detectLocalSeats } from './local-seats.js'
 export { listLocalModels } from './local-models.js'
 
