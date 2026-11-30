@@ -116,11 +116,12 @@ export interface SpawnOpts {
    */
   acquireDeadlineMs?: number
   /**
-   * A bounded health probe (`<bin> --version`), not a workload. The host and
-   * scoped-host executors spawn it without a capacity slot, and the host
-   * executor reports it as `probes_in_flight`: a
-   * slot it held made `/health` count the bridge's own probes as load, and a
-   * spawn preflight refused a box with no workload at all.
+   * A bounded probe, not a workload: a health check (`<bin> --version`) or a
+   * native account read or refresh. The host and scoped-host executors spawn
+   * it without a capacity slot, and the host executor reports it as
+   * `probes_in_flight`: a slot it held made `/health` count the bridge's own
+   * probes as load, a spawn preflight refused a box with no workload at all,
+   * and a subscription probe queued behind turns timed out into a refusal.
    */
   probe?: true
 }

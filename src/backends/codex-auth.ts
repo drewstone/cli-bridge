@@ -106,6 +106,8 @@ async function refreshAccountWithCodex(bin: string, authPath: string, signal: Ab
     signal: bounded,
     stdio: ['pipe', 'pipe', 'pipe'],
     envPassthroughKeys: ['SSL_CERT_FILE', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'],
+    // A bounded account RPC, not a workload: it must not queue behind the turn it refreshes for.
+    probe: true,
   })
   const child = spawned.child
   child.stderr?.on('data', () => { /* Drain diagnostics without logging credentials. */ })

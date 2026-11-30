@@ -103,7 +103,9 @@ export class CodexBackend implements NativeSessionBackend {
     effectiveEnv.CODEX_HOME ??= effectiveEnv.HOME ? join(effectiveEnv.HOME, '.codex') : undefined
     let native: CodexContextTransfer | undefined
     try {
-      native = new CodexContextTransfer(await this.spawner(this.opts.bin, args, { signal: bounded, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: effectiveEnv }), undefined, bounded, () => {})
+      // A bounded metadata read, not a workload: queued behind the turns it admits, it timed out and refused a signed-in host.
+      const spawned = await this.spawner(this.opts.bin, args, { signal: bounded, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: effectiveEnv, probe: true })
+      native = new CodexContextTransfer(spawned, undefined, bounded, () => {})
       await native.initialize()
       const facts = await native.readNativeFacts(cwd)
       if (effectiveEnv.CODEX_API_KEY?.trim()) Object.assign(facts, { status: 'configured', authMode: 'api_key', fix: process.env.CODEX_API_KEY === effectiveEnv.CODEX_API_KEY ? 'unset CODEX_API_KEY' : 'codex login status' })
