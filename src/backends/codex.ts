@@ -356,7 +356,7 @@ export class CodexBackend implements NativeSessionBackend {
           // 0.172.0: an image view, or a code-mode `exec` call that runs no nested command), so two messages can
           // arrive with no tool call between them. A later item's text starts its own paragraph: glued to the
           // message before it, the final message loses the line start its settle object is found by.
-          const content = item && !atLineStart && !text.startsWith('\n') ? `\n\n${text}` : text
+          const content: string = item && !atLineStart && !text.startsWith('\n') ? `\n\n${text}` : text
           atLineStart = content.endsWith('\n')
           yield { content, ...(item?.type === 'agent_message' ? { final_text: text } : {}) }
         }
