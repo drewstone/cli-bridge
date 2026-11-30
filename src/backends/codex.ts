@@ -282,8 +282,6 @@ export class CodexBackend implements NativeSessionBackend {
       let usage: ChatDelta['usage']
       const servedModels = new Set<string>()
       const publicCalls = new Map<string, number>()
-      // Whether the text published so far ends at a line start; nothing published yet counts as one.
-      let atLineStart = true
 
       for await (const event of readProcessLines({ child, stdout: child.stdout })) {
         if (event.kind !== 'line') continue
@@ -340,6 +338,7 @@ export class CodexBackend implements NativeSessionBackend {
           if (!watch.openTools.has(toolCall.id)) {
             yield { tool_calls: [toolCall] }
             emittedToolCall = true
+            watch.textBounded = true
           }
           if (type === 'item.started') watch.openTools.set(toolCall.id, toolCall.name)
           else {
@@ -354,10 +353,11 @@ export class CodexBackend implements NativeSessionBackend {
         if (text) {
           // `codex exec --json` reports each item whole, and reports no item at all for some tool use (codex-cli
           // 0.172.0: an image view, or a code-mode `exec` call that runs no nested command), so two messages can
-          // arrive with no tool call between them. A later item's text starts its own paragraph: glued to the
-          // message before it, the final message loses the line start its settle object is found by.
-          const content: string = item && !atLineStart && !text.startsWith('\n') ? `\n\n${text}` : text
-          atLineStart = content.endsWith('\n')
+          // arrive with no tool call between them. Only there does a later item's text start a new paragraph: glued
+          // to the message before it, the final message loses the line start its settle object is found by. After a
+          // reported tool call the consumer draws the boundary, as for every other backend.
+          const content: string = item && watch.textBounded === false && !text.startsWith('\n') ? `\n\n${text}` : text
+          watch.textBounded = content.endsWith('\n')
           yield { content, ...(item?.type === 'agent_message' ? { final_text: text } : {}) }
         }
 

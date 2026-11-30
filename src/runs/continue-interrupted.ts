@@ -66,8 +66,11 @@ async function continueRun(
   if (typeof model !== 'string') return
   const openTools = new Map<string, string>()
   let lastActivityCall = 0
+  let textBounded = true
   for (const delta of deltas) {
     if (delta.activity && 'call' in delta.activity) lastActivityCall = Math.max(lastActivityCall, delta.activity.call ?? 0)
+    if (delta.tool_calls?.length) textBounded = true
+    if (delta.content) textBounded = delta.content.endsWith('\n')
     for (const call of delta.tool_calls ?? []) openTools.set(call.id, call.name)
     for (const result of delta.tool_results ?? []) openTools.delete(result.id)
   }
@@ -101,7 +104,7 @@ async function continueRun(
   })
   // The continuation owns the session lane like any turn, so a new turn on it waits.
   const lease = session ? await deps.store.acquireExecution(admission.sessionId, backend.name) : null
-  const interruption = { reason: 'bridge_restart' as const, pid: runner.pid, nativeSessionId, openTools, lastActivityCall, recordedMaxTokens: runner.max_tokens }
+  const interruption = { reason: 'bridge_restart' as const, pid: runner.pid, nativeSessionId, openTools, lastActivityCall, textBounded, recordedMaxTokens: runner.max_tokens }
   void run.pump(continueTurn(backend as NativeResumeBackend, req, session, interruption, run.signal), chatCompletionDeltaOptions(req))
     .finally(() => lease?.release())
 }
