@@ -46,7 +46,9 @@ import { mountCadRender } from './routes/cad-render.js'
 import { mountImagesGenerate } from './routes/images-generate.js'
 import { mountMetrics } from './routes/metrics.js'
 import { AdmissionGate } from './admission.js'
-import { scopedHostConcurrencyLimits } from './executors/scoped-host.js'
+import { configureScopedHostExecutor } from './executors/scoped-host.js'
+import { configureHostExecutor } from './executors/host.js'
+import { assertExecutorLimits, executorLimitsFromEnv } from './config.js'
 import { RunRegistry } from './runs/registry.js'
 import { TraceEmitter } from './trace/emitter.js'
 import { JsonlSpanSink, nullSpanSink } from './trace/sink.js'
@@ -444,6 +446,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Bri
   const selectedJail = selectJailBackend(process.platform, jailBackend)
   const cwd = resolve(options.cwd ?? process.cwd())
   assertListenerConfig(config, true)
+  const executors = config.executors ?? executorLimitsFromEnv(process.env)
+  assertExecutorLimits(executors)
   const jailFloor = config.jailMode
   if (jailFloor !== 'off' && anyBackendSpawnsOnHost(config.backends) && !(await selectedJail.isAvailable())) {
     if (config.jailFallback === 'warn') {
@@ -460,6 +464,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Bri
     // The OS owns ephemeral listener allocation; a shared port-0 pidfile would serialize unrelated embedded servers.
     if (config.port !== 0) instanceLock = acquireInstanceLock(config.port)
     reapStalePrivateTemporaryRoots()
+    // Before any backend can spawn: interrupted-run recovery in buildApp already may.
+    configureScopedHostExecutor(executors.scope)
+    configureHostExecutor(executors.host)
     built = await buildApp({ ...config, dataDir: dataDirectoryLock.dataDir }, cwd, options.hub, options.mcpSecrets, options.onRunRedaction, options.quiet)
   } catch (error) {
     if (!(error instanceof UnconfirmedBridgeCleanup)) release()
@@ -555,9 +562,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Bri
     console.log(`[cli-bridge] bearer: ${config.bearer ? 'required' : 'none (loopback only)'}`)
     console.log(`[cli-bridge] host admission: maxActive=${config.admission.maxActive} maxQueue=${config.admission.maxQueue}/class reservedActive=${config.admission.reservedActive} queueTimeoutMs=${config.admission.queueTimeoutMs} bulkQueueTimeoutMs=${config.admission.bulkQueueTimeoutMs}`)
     console.log(`[cli-bridge] reserved-lane clients: ${config.admissionReservedClients.join(', ') || 'none'}`)
-    const scope = scopedHostConcurrencyLimits()
-    if (scope.max < config.admission.maxActive) console.warn(`[cli-bridge] admission maxActive=${config.admission.maxActive} exceeds scoped-executor concurrency=${scope.max}; lower BRIDGE_HOST_CHAT_MAX_ACTIVE or raise CLI_BRIDGE_SCOPE_MAX_CONCURRENCY.`)
-    if (config.admission.reservedActive > 0 && scope.reserved === 0) console.warn('[cli-bridge] admission reserves a lane but the executor does not; set CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY.')
+    const { host: hostLimits, scope } = executors
+    const waits = (limits: { acquireDeadlineMs: number; maxAcquireDeadlineMs: number }) =>
+      `acquireDeadlineMs=${limits.acquireDeadlineMs} maxAcquireDeadlineMs=${limits.maxAcquireDeadlineMs}`
+    console.log(`[cli-bridge] host executor: max=${hostLimits.maxConcurrency} ${waits(hostLimits)}`)
+    console.log(`[cli-bridge] scoped executor: max=${scope.maxConcurrency} reserved=${scope.reservedConcurrency} ${waits(scope)}`)
+    if (scope.maxConcurrency < config.admission.maxActive) console.warn(`[cli-bridge] admission maxActive=${config.admission.maxActive} exceeds scoped-executor concurrency=${scope.maxConcurrency}; lower BRIDGE_HOST_CHAT_MAX_ACTIVE or raise CLI_BRIDGE_SCOPE_MAX_CONCURRENCY.`)
+    if (config.admission.reservedActive > 0 && scope.reservedConcurrency === 0) console.warn('[cli-bridge] admission reserves a lane but the executor does not; set CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY.')
     console.log(config.trace.enabled ? `[cli-bridge] traces: ${config.trace.file} (max ${config.trace.maxBytes} bytes × ${config.trace.maxFiles} files)` : '[cli-bridge] traces: off (BRIDGE_TRACE=off)')
     console.log(`[cli-bridge] jail default: ${jailFloor} backend=${selectedJail.name}${jailFloor !== 'off' ? ` root=${config.jailRoot ?? '<cwd>/.agent-home'}` : ''}`)
   }

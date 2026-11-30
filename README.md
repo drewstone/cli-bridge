@@ -1046,6 +1046,11 @@ The semaphore is the box-protection layer: each `claude --print` is 500 MB to 2 
 | `BRIDGE_POOL_ACQUIRE_DEADLINE_MS` | `60000` | Default wait for a Docker pool slot. |
 | `BRIDGE_POOL_MAX_ACQUIRE_DEADLINE_MS` | `900000` | Its ceiling on a request value. |
 
+`loadConfig` reads the host and scope settings, and `CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY`, into `Config.executors`.
+`startServer` applies `Config.executors` to the process's executors, so an embedding launcher sets them in the config it passes instead of in the process environment.
+The executors are process-wide because they protect one box: the server started last sets the limits every spawn in the process sees.
+A single-tenant embedding with no reserved-lane caller can give bulk work every slot with `scope.reservedConcurrency: 0` and an empty `admissionReservedClients`.
+
 The scope memory cap follows host memory, so a new box needs no override.
 The bridge divides `MemTotal` by 8, rounds up to a whole GiB, and keeps the result from `3G` to `8G`.
 A host with 64 GB or more gets `8G`; a 32 GB host gets `4G`; a 24 GB or smaller host gets `3G`.

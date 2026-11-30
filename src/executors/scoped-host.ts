@@ -62,10 +62,10 @@ import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughK
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
 import type { Spawner, SpawnResult } from './types.js'
+import { assertScopedLimits, executorLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
 
 const SLICE = 'cli-bridge-llm.slice'
 const DEFAULT_SCOPE_TASKS_MAX = 128
-const DEFAULT_SCOPE_MAX_CONCURRENCY = 4
 const GIB = 1024 ** 3
 
 /**
@@ -117,8 +117,6 @@ export function resolveScopeMemoryMax(
 ): string {
   return env.CLI_BRIDGE_SCOPE_MEMORY_MAX || hostDefault
 }
-const DEFAULT_SCOPE_ACQUIRE_DEADLINE_MS = 60_000
-const DEFAULT_SCOPE_MAX_ACQUIRE_DEADLINE_MS = 900_000
 const SYSTEMD_RUN_BIN = existsSync('/usr/bin/systemd-run') ? '/usr/bin/systemd-run' : '/bin/systemd-run'
 const SYSTEMCTL_BIN = existsSync('/usr/bin/systemctl') ? '/usr/bin/systemctl' : '/bin/systemctl'
 const execFileAsync = promisify(execFile)
@@ -136,23 +134,33 @@ export class ScopedSemaphore {
   acquires = 0
   timeouts = 0
 
-  constructor(
-    private readonly max: number,
-    private readonly acquireDeadlineMs: number,
-    private readonly maxAcquireDeadlineMs: number,
-    /**
-     * Slots inside `max` that only `reserved` callers may occupy. Mirrors the
-     * host admission lane: reserving at admission alone is not enough, because
-     * this semaphore is the tighter of the two whenever
-     * CLI_BRIDGE_SCOPE_MAX_CONCURRENCY < BRIDGE_HOST_CHAT_MAX_ACTIVE.
-     */
-    private readonly reserved: number,
-  ) {
-    if (reserved < 0 || reserved >= max) {
-      throw new Error(
-        `invalid CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY: ${reserved} — expected an integer in [0, ${max - 1}]`,
-      )
-    }
+  private max = 0
+  private acquireDeadlineMs = 0
+  private maxAcquireDeadlineMs = 0
+  /**
+   * Slots inside `max` that only `reserved` callers may occupy. Mirrors the
+   * host admission lane: reserving at admission alone is not enough, because
+   * this semaphore is the tighter of the two whenever
+   * CLI_BRIDGE_SCOPE_MAX_CONCURRENCY < BRIDGE_HOST_CHAT_MAX_ACTIVE.
+   */
+  private reserved = 0
+
+  constructor(limits: ScopedExecutorLimits) {
+    this.configure(limits)
+  }
+
+  /**
+   * Replace the limits in place. Held slots stay held; raised bounds admit
+   * waiters at once, and lowered ones admit nothing new until enough release.
+   * A waiter keeps the deadline it was queued with.
+   */
+  configure(limits: ScopedExecutorLimits): void {
+    assertScopedLimits(limits)
+    this.max = limits.maxConcurrency
+    this.reserved = limits.reservedConcurrency
+    this.acquireDeadlineMs = limits.acquireDeadlineMs
+    this.maxAcquireDeadlineMs = limits.maxAcquireDeadlineMs
+    this.admitWaiters()
   }
 
   private canAdmit(admissionClass: 'reserved' | 'bulk'): boolean {
@@ -220,7 +228,11 @@ export class ScopedSemaphore {
   release(admissionClass: 'reserved' | 'bulk' = 'bulk'): void {
     if (this.inFlight > 0) this.inFlight -= 1
     if (admissionClass === 'bulk' && this.bulkInFlight > 0) this.bulkInFlight -= 1
-    // Reserved waiters first, FIFO within a lane.
+    this.admitWaiters()
+  }
+
+  /** Reserved waiters first, FIFO within a lane. */
+  private admitWaiters(): void {
     for (const lane of ['reserved', 'bulk'] as const) {
       const queue = this.waiters[lane]
       while (queue.length > 0 && this.canAdmit(lane)) {
@@ -263,14 +275,16 @@ export class ScopedSemaphore {
   }
 }
 
-const scopeMaxConcurrency = positiveIntEnv('CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_SCOPE_MAX_CONCURRENCY)
+const scopedSemaphore = new ScopedSemaphore(executorLimitsFromEnv(process.env).scope)
 
-const scopedSemaphore = new ScopedSemaphore(
-  scopeMaxConcurrency,
-  positiveIntEnv('CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_SCOPE_ACQUIRE_DEADLINE_MS),
-  positiveIntEnv('CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_SCOPE_MAX_ACQUIRE_DEADLINE_MS),
-  nonNegativeIntEnv('CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, scopeMaxConcurrency - 1)),
-)
+/**
+ * Apply a server's scope limits to this process's one scoped semaphore. Like
+ * the host semaphore it protects the box, so it is process-wide: the server
+ * started last sets the limits every scoped spawn in this process sees.
+ */
+export function configureScopedHostExecutor(limits: ScopedExecutorLimits): void {
+  scopedSemaphore.configure(limits)
+}
 
 /** Result of the one-shot probe. `null` until first call, then cached. */
 let systemdRunUsable: boolean | null = null
@@ -609,12 +623,6 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
 }
 scopedHostSpawner.executionEnvironment = 'host'
 
-/** Concurrency ceiling of the scoped executor, for cross-gate coherence checks. */
-export function scopedHostConcurrencyLimits(): { max: number; reserved: number } {
-  const snap = scopedSemaphore.snapshot()
-  return { max: snap.max, reserved: snap.reserved }
-}
-
 /**
  * Diagnostics for /metrics and /health. `memory_max` is the value the next
  * scope receives, so an operator can confirm the host-sized default or the
@@ -656,16 +664,6 @@ function optionalPositiveIntEnv(name: string): number | null {
   const value = Number(raw)
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`invalid ${name}: expected a positive integer or 0 to disable`)
-  }
-  return value
-}
-
-function nonNegativeIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name]
-  if (raw === undefined || raw.trim() === '') return fallback
-  const value = Number(raw)
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`invalid ${name}: ${raw} — expected a non-negative integer`)
   }
   return value
 }
