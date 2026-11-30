@@ -191,7 +191,16 @@ export interface HostExecutorSnapshot {
 /** Shared by the scoped-host executor, whose refusal is the same condition. */
 export { saturated as executorSaturatedError }
 
-const hostSemaphore = new HostSemaphore(executorLimitsFromEnv(process.env).host)
+let processSemaphore: HostSemaphore | undefined
+
+/**
+ * This process's one host semaphore, built from the environment on first use.
+ * Not at import: config.ts reaches this module through an import cycle, so its
+ * limits are not yet initialized while this module loads.
+ */
+function hostSemaphore(): HostSemaphore {
+  return processSemaphore ??= new HostSemaphore(executorLimitsFromEnv(process.env).host)
+}
 
 /**
  * Apply a server's host limits to this process's one host semaphore. The
@@ -199,12 +208,13 @@ const hostSemaphore = new HostSemaphore(executorLimitsFromEnv(process.env).host)
  * sets the limits every spawn in this process sees.
  */
 export function configureHostExecutor(limits: HostExecutorLimits): void {
-  hostSemaphore.configure(limits)
+  if (processSemaphore) processSemaphore.configure(limits)
+  else processSemaphore = new HostSemaphore(limits)
 }
 
 export const hostSpawner: Spawner = async (bin, args, opts) => {
   if (opts.probe) { hostProbes.inFlight += 1; hostProbes.started += 1 }
-  else await hostSemaphore.acquire(opts.acquireDeadlineMs, opts.signal)
+  else await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
   let released = false
   let releaseRequested = false
   let jailCleanup: (() => Promise<void> | void) | undefined
@@ -232,7 +242,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     if (!released) {
       released = true
       if (opts.probe) hostProbes.inFlight -= 1
-      else hostSemaphore.release()
+      else hostSemaphore().release()
     }
     if (jailCleanup) await jailCleanup()
   }
@@ -291,7 +301,7 @@ hostSpawner.executionEnvironment = 'host'
 
 /** Diagnostics for /metrics and /health. */
 export function hostExecutorSnapshot(): HostExecutorSnapshot {
-  return hostSemaphore.snapshot()
+  return hostSemaphore().snapshot()
 }
 
 /**
@@ -302,7 +312,7 @@ export function hostExecutorSnapshot(): HostExecutorSnapshot {
  * the executor agree on.
  */
 export function resolveHostAcquireDeadlineMs(requestedDeadlineMs?: number): number {
-  return hostSemaphore.resolveDeadline(requestedDeadlineMs)
+  return hostSemaphore().resolveDeadline(requestedDeadlineMs)
 }
 
 /**

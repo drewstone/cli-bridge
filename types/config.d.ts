@@ -203,9 +203,8 @@ export declare function loadConfig(env?: NodeJS.ProcessEnv): Config;
  *
  * `loadConfig` reads them into `Config.executors`, and `startServer` applies
  * them to the process-wide executor semaphores, so an embedding launcher sets
- * them through the config it already passes. The executors also read the
- * environment once at import, which keeps the same limits for spawns made
- * outside a server (seat and model discovery).
+ * them through the config it already passes. A spawn before any server
+ * started (seat and model discovery) reads them from the environment.
  */
 export interface HostExecutorLimits {
     /** `BRIDGE_HOST_MAX_CONCURRENCY`, default 4: concurrent host spawns; 0 removes the bound. */

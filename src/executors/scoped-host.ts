@@ -275,7 +275,12 @@ export class ScopedSemaphore {
   }
 }
 
-const scopedSemaphore = new ScopedSemaphore(executorLimitsFromEnv(process.env).scope)
+let processSemaphore: ScopedSemaphore | undefined
+
+/** This process's one scoped semaphore, built from the environment on first use, as host.ts does. */
+function scopedSemaphore(): ScopedSemaphore {
+  return processSemaphore ??= new ScopedSemaphore(executorLimitsFromEnv(process.env).scope)
+}
 
 /**
  * Apply a server's scope limits to this process's one scoped semaphore. Like
@@ -283,7 +288,8 @@ const scopedSemaphore = new ScopedSemaphore(executorLimitsFromEnv(process.env).s
  * started last sets the limits every scoped spawn in this process sees.
  */
 export function configureScopedHostExecutor(limits: ScopedExecutorLimits): void {
-  scopedSemaphore.configure(limits)
+  if (processSemaphore) processSemaphore.configure(limits)
+  else processSemaphore = new ScopedSemaphore(limits)
 }
 
 /** Result of the one-shot probe. `null` until first call, then cached. */
@@ -502,12 +508,12 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
 
   const admissionClass = opts.admissionClass ?? 'bulk'
   // A health probe takes no workload slot; see `SpawnOpts.probe`.
-  if (!opts.probe) await scopedSemaphore.acquire(admissionClass, opts.acquireDeadlineMs, opts.signal)
+  if (!opts.probe) await scopedSemaphore().acquire(admissionClass, opts.acquireDeadlineMs, opts.signal)
   let semaphoreReleased = opts.probe === true
   const releaseSemaphore = (): void => {
     if (semaphoreReleased) return
     semaphoreReleased = true
-    scopedSemaphore.release(admissionClass)
+    scopedSemaphore().release(admissionClass)
   }
 
   // Unit name MUST be unique per spawn; collisions would refuse to
@@ -645,7 +651,7 @@ export function scopedHostExecutorSnapshot(): {
   memory_max: string | null
 } {
   return {
-    ...scopedSemaphore.snapshot(),
+    ...scopedSemaphore().snapshot(),
     memory_max: scopedExecutionAvailable() ? resolveScopeMemoryMax() : null,
   }
 }
