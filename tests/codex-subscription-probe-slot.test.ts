@@ -43,7 +43,7 @@ afterAll(async () => {
 
 it('admits a signed-in subscription while a turn holds the only host slot', async () => {
   configureHostExecutor({ maxConcurrency: 1, acquireDeadlineMs: 100, maxAcquireDeadlineMs: 1000 })
-  const turn = await hostSpawner(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'ignore', 'ignore'] })
+  const turn = await hostSpawner(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'pipe', 'pipe'] })
   try {
     expect(hostExecutorSnapshot()).toMatchObject({ in_flight: 1, max: 1 })
     const config = loadConfig({ BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex', CODEX_BIN: bin, BRIDGE_TRACE: 'off', BRIDGE_SUBSCRIPTIONS_ONLY: '1' })
