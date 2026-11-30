@@ -5,7 +5,7 @@
  * tests/fixtures/codex-app-server.cjs, which speaks the JSON-RPC subset and turn semantics measured on Codex 0.169.0;
  * no model is called. Covers continuation across turns on one server, the launch (Router route, profile MCP servers,
  * approval policy), a steer into the running turn, command and MCP tool approvals answered by interaction policy,
- * per-call usage, and cancel.
+ * an image view reported as a tool part, per-call usage, and cancel.
  */
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'

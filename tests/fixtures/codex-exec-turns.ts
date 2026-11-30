@@ -1,9 +1,9 @@
 /**
  * `codex exec --json` stdout recorded from codex-cli 0.172.0 (model gpt-6.2-astra), verbatim, one string per line.
  *
- * In both turns the agent wrote a commentary message, made one tool call, then wrote its final message. The native
- * rollout records each call (a `custom_tool_call` named `exec`, plus an `ImageView` item for the image), but the
- * JSONL stream reports neither: only the two `agent_message` items reach stdout, with no event between them.
+ * In each turn the agent wrote a commentary message, made one tool call, then wrote its final message. In the first
+ * two the native rollout records the call (a `custom_tool_call` named `exec`, plus an `ImageView` item for the image),
+ * but the JSONL stream reports neither: only the two `agent_message` items reach stdout, with no event between them.
  */
 
 /** A Tangle graph node's turn (2026-11-29, run 6cf9448a): `exec` called `tools.view_image` on a PNG. */
@@ -22,4 +22,15 @@ export const CODEX_EXEC_BARE_CODE_MODE_TURN = [
   "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"I’ll calculate six times seven and return the result as JSON.\"}}",
   "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"{\\\"answer\\\":42}\"}}",
   "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":43033,\"cached_input_tokens\":35328,\"cache_write_input_tokens\":0,\"output_tokens\":46,\"reasoning_output_tokens\":0}}",
+]
+
+/** A shell command, which the stream does report, as a `command_execution` item; recorded the same day. */
+export const CODEX_EXEC_REPORTED_COMMAND_TURN = [
+  "{\"type\":\"thread.started\",\"thread_id\":\"01a22a53-d267-7542-a21a-e21123ed0f0e\"}",
+  "{\"type\":\"turn.started\"}",
+  "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"I’ll run `echo 42` and return its output as JSON.\"}}",
+  "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"/bin/zsh -lc 'echo 42'\",\"aggregated_output\":\"\",\"exit_code\":null,\"status\":\"in_progress\"}}",
+  "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"/bin/zsh -lc 'echo 42'\",\"aggregated_output\":\"42\\n\",\"exit_code\":0,\"status\":\"completed\"}}",
+  "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"{\\\"answer\\\":42}\"}}",
+  "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":43032,\"cached_input_tokens\":35200,\"cache_write_input_tokens\":0,\"output_tokens\":54,\"reasoning_output_tokens\":0}}",
 ]

@@ -6,7 +6,8 @@
 // `wait <s>` runs the MCP tool wait_seconds for s seconds, `run <file>` asks approval for a command that writes it,
 // `mcp <nonce>` asks approval for an MCP tool call, `commit <file> [branch]` commits a new file in the working
 // repository and pushes it to `branch` of origin, `remember <word>` and `recall` span turns, and `view <file>` views
-// an image as Codex 0.172.0 does: a commentary message, an `imageView` item for its code-mode call, then the answer.
+// an image with the items measured on Codex 0.172.0: a commentary message, an `imageView` item for its code-mode
+// call, then the answer.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
