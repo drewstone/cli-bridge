@@ -17,11 +17,8 @@
  * including the idle time between turns. Size the cap at peak live sessions,
  * not at peak concurrent turns.
  *
- * Tunables:
- *   BRIDGE_HOST_MAX_CONCURRENCY (default 4; 0 admits every turn)
- *   BRIDGE_HOST_ACQUIRE_DEADLINE_MS (default 60_000)
- *   BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS (default 900_000) — ceiling on the
- *   per-request `execution.acquireTimeoutMs`.
+ * Limits: `HostExecutorLimits` in ../config.ts, read from the environment on
+ * first use and replaced by `configureHostExecutor` when a server starts.
  */
 
 import { type ChildProcess } from 'node:child_process'
@@ -30,21 +27,11 @@ import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
-
-const DEFAULT_MAX = 4
-const DEFAULT_ACQUIRE_DEADLINE_MS = 60_000
-/**
- * Ceiling on a caller-supplied acquire deadline. 15 minutes is the settle grace
- * a supervisor already grants a worker child, and a caller that is willing to
- * spend it waiting for a slot loses nothing by waiting: the slot frees or the
- * caller learns the box is full, and neither outcome costs a model call.
- */
-const DEFAULT_MAX_ACQUIRE_DEADLINE_MS = 900_000
+import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
 
 interface Waiter {
   resolve: () => void
   reject: (err: Error) => void
-  timer: NodeJS.Timeout
 }
 
 class HostSemaphore {
@@ -54,11 +41,30 @@ class HostSemaphore {
   acquires = 0
   timeouts = 0
 
-  constructor(
-    private readonly max: number,
-    private readonly acquireDeadlineMs: number,
-    private readonly maxAcquireDeadlineMs: number,
-  ) {}
+  private max = 0
+  private acquireDeadlineMs = 0
+  private maxAcquireDeadlineMs = 0
+
+  constructor(limits: HostExecutorLimits) {
+    this.configure(limits)
+  }
+
+  /**
+   * Replace the limits in place. Held slots stay held; a raised bound admits
+   * waiters at once, and a lowered one admits nothing new until enough release.
+   * A waiter keeps the deadline it was queued with.
+   */
+  configure(limits: HostExecutorLimits): void {
+    assertHostLimits(limits)
+    this.max = limits.maxConcurrency
+    this.acquireDeadlineMs = limits.acquireDeadlineMs
+    this.maxAcquireDeadlineMs = limits.maxAcquireDeadlineMs
+    while (this.waiters.length > 0 && (this.max === 0 || this.inFlight < this.max)) {
+      const next = this.waiters.shift()!
+      this.inFlight += 1
+      next.resolve()
+    }
+  }
 
   /**
    * Wait for a slot, up to `requestedDeadlineMs` capped by the server maximum.
@@ -94,7 +100,6 @@ class HostSemaphore {
       const waiter: Waiter = {
         resolve: () => { finish(); resolve() },
         reject: (error) => { finish(); reject(error) },
-        timer,
       }
       this.waiters.push(waiter)
       signal?.addEventListener('abort', onAbort, { once: true })
@@ -109,9 +114,10 @@ class HostSemaphore {
   }
 
   release(): void {
-    const next = this.waiters.shift()
+    // Hand the slot to the next waiter only while it is still within the bound:
+    // a lowered bound drains held slots before it admits again.
+    const next = this.max === 0 || this.inFlight <= this.max ? this.waiters.shift() : undefined
     if (next) {
-      clearTimeout(next.timer)
       next.resolve()
       return
     }
@@ -183,22 +189,30 @@ export interface HostExecutorSnapshot {
 /** Shared by the scoped-host executor, whose refusal is the same condition. */
 export { saturated as executorSaturatedError }
 
-function readEnvInt(name: string, fallback: number, allowZero = false): number {
-  const raw = process.env[name]
-  if (!raw) return fallback
-  const n = /^(0|[1-9][0-9]*)$/u.test(raw) ? Number(raw) : NaN
-  return Number.isSafeInteger(n) && (n > 0 || (allowZero && n === 0)) ? n : fallback
+let processSemaphore: HostSemaphore | undefined
+
+/**
+ * This process's one host semaphore, built from the environment on first use.
+ * Not at import: config.ts reaches this module through an import cycle, so its
+ * limits are not yet initialized while this module loads.
+ */
+function hostSemaphore(): HostSemaphore {
+  return processSemaphore ??= new HostSemaphore(hostLimitsFromEnv(process.env))
 }
 
-const hostSemaphore = new HostSemaphore(
-  readEnvInt('BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX, true),
-  readEnvInt('BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS),
-  readEnvInt('BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS),
-)
+/**
+ * Apply a server's host limits to this process's one host semaphore. The
+ * semaphore protects the box, so it is process-wide: the server started last
+ * sets the limits every spawn in this process sees.
+ */
+export function configureHostExecutor(limits: HostExecutorLimits): void {
+  if (processSemaphore) processSemaphore.configure(limits)
+  else processSemaphore = new HostSemaphore(limits)
+}
 
 export const hostSpawner: Spawner = async (bin, args, opts) => {
   if (opts.probe) { hostProbes.inFlight += 1; hostProbes.started += 1 }
-  else await hostSemaphore.acquire(opts.acquireDeadlineMs, opts.signal)
+  else await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
   let released = false
   let releaseRequested = false
   let jailCleanup: (() => Promise<void> | void) | undefined
@@ -226,7 +240,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     if (!released) {
       released = true
       if (opts.probe) hostProbes.inFlight -= 1
-      else hostSemaphore.release()
+      else hostSemaphore().release()
     }
     if (jailCleanup) await jailCleanup()
   }
@@ -285,7 +299,7 @@ hostSpawner.executionEnvironment = 'host'
 
 /** Diagnostics for /metrics and /health. */
 export function hostExecutorSnapshot(): HostExecutorSnapshot {
-  return hostSemaphore.snapshot()
+  return hostSemaphore().snapshot()
 }
 
 /**
@@ -296,7 +310,7 @@ export function hostExecutorSnapshot(): HostExecutorSnapshot {
  * the executor agree on.
  */
 export function resolveHostAcquireDeadlineMs(requestedDeadlineMs?: number): number {
-  return hostSemaphore.resolveDeadline(requestedDeadlineMs)
+  return hostSemaphore().resolveDeadline(requestedDeadlineMs)
 }
 
 /**

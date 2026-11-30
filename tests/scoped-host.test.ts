@@ -43,7 +43,7 @@ const describeReal = systemdRunAvailable && process.env.CLI_BRIDGE_REAL_CGROUP_T
 
 describe('scoped-host cancellation', () => {
   it('removes a cancelled reserved waiter without consuming the next slot', async () => {
-    const slots = new ScopedSemaphore(1, 1000, 1000, 0)
+    const slots = new ScopedSemaphore({ maxConcurrency: 1, reservedConcurrency: 0, acquireDeadlineMs: 1000, maxAcquireDeadlineMs: 1000 })
     await slots.acquire('bulk')
     const controller = new AbortController()
     const waiting = slots.acquire('reserved', 1000, controller.signal)

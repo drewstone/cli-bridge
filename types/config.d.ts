@@ -116,6 +116,12 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
      */
     admissionReservedClients: string[];
     /**
+     * Executor slot limits; see {@link ExecutorLimits}. `startServer` applies them to
+     * this process's executors, which are process-wide because they protect one box.
+     * Absent, the process environment sets them.
+     */
+    executors?: ExecutorLimits;
+    /**
      * When set, the `claudish` harness is registered and Claude Code is
      * spawned with ANTHROPIC_BASE_URL=<this> for `claudish/*` model ids.
      */
@@ -191,4 +197,61 @@ export interface TraceConfig {
 export declare function assertListenerConfig({ host, port, bearer }: Pick<Config, 'host' | 'port' | 'bearer'>, ephemeral?: boolean): void;
 export declare function anyBackendSpawnsOnHost(backends: Iterable<string>): boolean;
 export declare function loadConfig(env?: NodeJS.ProcessEnv): Config;
+/**
+ * Executor slot limits: how many host spawns run at once, and how long a
+ * request waits for a slot before the bridge answers `executor_saturated`.
+ *
+ * `loadConfig` reads them into `Config.executors`, and `startServer` applies
+ * them to the process-wide executor semaphores, so an embedding launcher sets
+ * them through the config it already passes. A spawn before any server
+ * started (seat and model discovery) reads them from the environment.
+ */
+export interface HostExecutorLimits {
+    /** `BRIDGE_HOST_MAX_CONCURRENCY`, default 4: concurrent host spawns; 0 removes the bound. */
+    maxConcurrency: number;
+    /** `BRIDGE_HOST_ACQUIRE_DEADLINE_MS`, default 60 s: the wait a request with no `execution.acquireTimeoutMs` gets. */
+    acquireDeadlineMs: number;
+    /** `BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS`, default 15 min: the ceiling on a request's `execution.acquireTimeoutMs`. */
+    maxAcquireDeadlineMs: number;
+}
+export interface ScopedExecutorLimits {
+    /** `CLI_BRIDGE_SCOPE_MAX_CONCURRENCY`, default 4: concurrent systemd-scoped spawns. */
+    maxConcurrency: number;
+    /**
+     * `CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY`, default min(2, max - 1): slots inside
+     * `maxConcurrency` that only reserved-lane callers (`Config.admissionReservedClients`)
+     * may occupy. A bridge with no reserved caller gives bulk work every slot with 0.
+     */
+    reservedConcurrency: number;
+    /** `CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS`, default 60 s. */
+    acquireDeadlineMs: number;
+    /** `CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS`, default 15 min. */
+    maxAcquireDeadlineMs: number;
+}
+export interface ExecutorLimits {
+    /** The host executor, which also serves every spawn when no systemd user manager is reachable. */
+    host: HostExecutorLimits;
+    /** The systemd-scoped executor on Linux. */
+    scope: ScopedExecutorLimits;
+}
+/**
+ * The longest wait a slot timer can hold. Node fires a longer `setTimeout`
+ * after 1 ms, so a larger deadline would refuse at once instead of waiting.
+ */
+export declare const MAX_ACQUIRE_DEADLINE_MS = 2147483647;
+/**
+ * Read every limit from the environment. A malformed or out-of-range value falls
+ * back to its default, as each executor has always done, so a typo can never
+ * remove a bound. A malformed reserved count refuses instead: guessing a lane
+ * size would silently hand reviewer slots to bulk work or take them away.
+ */
+export declare function executorLimitsFromEnv(env?: NodeJS.ProcessEnv): ExecutorLimits;
+/** The host executor's limits alone, so a host-only spawn never reads, or refuses on, a scope setting. */
+export declare function hostLimitsFromEnv(env?: NodeJS.ProcessEnv): HostExecutorLimits;
+/** The scoped executor's limits alone. */
+export declare function scopeLimitsFromEnv(env?: NodeJS.ProcessEnv): ScopedExecutorLimits;
+/** Refuse limits an executor cannot honour, naming the setting. Embedders may build limits by hand. */
+export declare function assertExecutorLimits(limits: ExecutorLimits): void;
+export declare function assertHostLimits(host: HostExecutorLimits): void;
+export declare function assertScopedLimits(scope: ScopedExecutorLimits): void;
 export {};

@@ -132,6 +132,12 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
    */
   admissionReservedClients: string[]
   /**
+   * Executor slot limits; see {@link ExecutorLimits}. `startServer` applies them to
+   * this process's executors, which are process-wide because they protect one box.
+   * Absent, the process environment sets them.
+   */
+  executors?: ExecutorLimits
+  /**
    * When set, the `claudish` harness is registered and Claude Code is
    * spawned with ANTHROPIC_BASE_URL=<this> for `claudish/*` model ids.
    */
@@ -280,6 +286,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     cliTimeoutMsDefault: defaultTimeout,
     admission: admissionConfig(env),
     admissionReservedClients: parseClientList(env.BRIDGE_HOST_CHAT_RESERVED_CLIENTS, ['pr-reviewer']),
+    executors: executorLimitsFromEnv(env),
     claudishUrl: env.CLAUDISH_URL?.trim() || null,
     sandboxApiUrl: env.SANDBOX_API_URL?.trim() || null,
     sandboxApiKey: env.SANDBOX_API_KEY?.trim() || null,
@@ -302,6 +309,144 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     trace: parseTraceConfig(env, dataDir),
     ...(parseOnOff('BRIDGE_CHANGE_LEDGER', env.BRIDGE_CHANGE_LEDGER, true) ? { changeLedger: { dir: resolve(defaultChangeLedgerDir(env)) } } : {}),
   }
+}
+
+/**
+ * Executor slot limits: how many host spawns run at once, and how long a
+ * request waits for a slot before the bridge answers `executor_saturated`.
+ *
+ * `loadConfig` reads them into `Config.executors`, and `startServer` applies
+ * them to the process-wide executor semaphores, so an embedding launcher sets
+ * them through the config it already passes. A spawn before any server
+ * started (seat and model discovery) reads them from the environment.
+ */
+export interface HostExecutorLimits {
+  /** `BRIDGE_HOST_MAX_CONCURRENCY`, default 4: concurrent host spawns; 0 removes the bound. */
+  maxConcurrency: number
+  /** `BRIDGE_HOST_ACQUIRE_DEADLINE_MS`, default 60 s: the wait a request with no `execution.acquireTimeoutMs` gets. */
+  acquireDeadlineMs: number
+  /** `BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS`, default 15 min: the ceiling on a request's `execution.acquireTimeoutMs`. */
+  maxAcquireDeadlineMs: number
+}
+
+export interface ScopedExecutorLimits {
+  /** `CLI_BRIDGE_SCOPE_MAX_CONCURRENCY`, default 4: concurrent systemd-scoped spawns. */
+  maxConcurrency: number
+  /**
+   * `CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY`, default min(2, max - 1): slots inside
+   * `maxConcurrency` that only reserved-lane callers (`Config.admissionReservedClients`)
+   * may occupy. A bridge with no reserved caller gives bulk work every slot with 0.
+   */
+  reservedConcurrency: number
+  /** `CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS`, default 60 s. */
+  acquireDeadlineMs: number
+  /** `CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS`, default 15 min. */
+  maxAcquireDeadlineMs: number
+}
+
+export interface ExecutorLimits {
+  /** The host executor, which also serves every spawn when no systemd user manager is reachable. */
+  host: HostExecutorLimits
+  /** The systemd-scoped executor on Linux. */
+  scope: ScopedExecutorLimits
+}
+
+/**
+ * The longest wait a slot timer can hold. Node fires a longer `setTimeout`
+ * after 1 ms, so a larger deadline would refuse at once instead of waiting.
+ */
+export const MAX_ACQUIRE_DEADLINE_MS = 2_147_483_647
+
+const DEFAULT_MAX_CONCURRENCY = 4
+const DEFAULT_ACQUIRE_DEADLINE_MS = 60_000
+/**
+ * 15 minutes is the settle grace a supervisor already grants a worker child, and
+ * a caller willing to spend it waiting for a slot loses nothing by waiting: the
+ * slot frees or the caller learns the box is full, and neither costs a model call.
+ */
+const DEFAULT_MAX_ACQUIRE_DEADLINE_MS = 900_000
+
+/**
+ * Read every limit from the environment. A malformed or out-of-range value falls
+ * back to its default, as each executor has always done, so a typo can never
+ * remove a bound. A malformed reserved count refuses instead: guessing a lane
+ * size would silently hand reviewer slots to bulk work or take them away.
+ */
+export function executorLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ExecutorLimits {
+  return { host: hostLimitsFromEnv(env), scope: scopeLimitsFromEnv(env) }
+}
+
+/** The host executor's limits alone, so a host-only spawn never reads, or refuses on, a scope setting. */
+export function hostLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): HostExecutorLimits {
+  const host: HostExecutorLimits = {
+    maxConcurrency: hostInt(env, 'BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, 0, Number.MAX_SAFE_INTEGER),
+    acquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
+  }
+  assertHostLimits(host)
+  return host
+}
+
+/** The scoped executor's limits alone. */
+export function scopeLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ScopedExecutorLimits {
+  const maxConcurrency = scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, Number.MAX_SAFE_INTEGER)
+  const scope: ScopedExecutorLimits = {
+    maxConcurrency,
+    reservedConcurrency: reservedInt(env, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, maxConcurrency - 1)),
+    acquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+  }
+  assertScopedLimits(scope)
+  return scope
+}
+
+/** Refuse limits an executor cannot honour, naming the setting. Embedders may build limits by hand. */
+export function assertExecutorLimits(limits: ExecutorLimits): void {
+  assertHostLimits(limits.host)
+  assertScopedLimits(limits.scope)
+}
+
+export function assertHostLimits(host: HostExecutorLimits): void {
+  integerIn(host.maxConcurrency, 0, Number.MAX_SAFE_INTEGER, 'BRIDGE_HOST_MAX_CONCURRENCY')
+  integerIn(host.acquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS')
+  integerIn(host.maxAcquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS')
+}
+
+export function assertScopedLimits(scope: ScopedExecutorLimits): void {
+  integerIn(scope.maxConcurrency, 1, Number.MAX_SAFE_INTEGER, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY')
+  integerIn(scope.reservedConcurrency, 0, scope.maxConcurrency - 1, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY')
+  integerIn(scope.acquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS')
+  integerIn(scope.maxAcquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS')
+}
+
+function integerIn(value: number, minimum: number, maximum: number, setting: string): void {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`invalid ${setting}: ${value} — expected an integer in [${minimum}, ${maximum}]`)
+  }
+}
+
+/** The host executor's parse: a canonical decimal integer in range, else the default. */
+function hostInt(env: NodeJS.ProcessEnv, name: string, fallback: number, minimum: 0 | 1, maximum: number): number {
+  const raw = env[name]
+  if (!raw) return fallback
+  const n = /^(0|[1-9][0-9]*)$/u.test(raw) ? Number(raw) : NaN
+  return Number.isSafeInteger(n) && n >= minimum && n <= maximum ? n : fallback
+}
+
+/** The scoped executor's parse: any positive integer `Number` reads, in range, else the default. */
+function scopeInt(env: NodeJS.ProcessEnv, name: string, fallback: number, maximum: number): number {
+  const value = Number(env[name])
+  return Number.isSafeInteger(value) && value > 0 && value <= maximum ? value : fallback
+}
+
+function reservedInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`invalid ${name}: ${raw} — expected a non-negative integer`)
+  }
+  return value
 }
 
 /**
