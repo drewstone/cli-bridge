@@ -757,7 +757,8 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 /**
  * Codex's step: one app-server message to canonical events, or null to keep it as `raw`. An agent message or
  * reasoning item is one content part, fed by its deltas and its completed snapshot; a command, MCP tool call, file
- * change or web search item is one tool part, named as the one-shot path names it. Each `thread/tokenUsage/updated`
+ * change, web search or image view item is one tool part, named as the one-shot path names it (`codex exec --json`
+ * reports no image view, so `view_image` is Codex's own tool name). Each `thread/tokenUsage/updated`
  * that moved the thread's total is one model call's usage. A `userMessage` item (the prompt or a steer) stays raw: it
  * is the consumption receipt. The first failure sticks, as in one-shot.
  */
@@ -793,6 +794,7 @@ function codexStep(
         args: recordValue(item.arguments) ?? {} }
       : kind === 'fileChange' ? { name: 'apply_patch', args: { changes: item.changes ?? [] } }
       : kind === 'webSearch' ? { name: 'websearch', args: { query: item.query ?? '' } }
+      : kind === 'imageView' ? { name: 'view_image', args: { path: item.path ?? '' } }
       : null
     if (!named) return null
     const failed = item.status === 'failed' || item.status === 'declined'

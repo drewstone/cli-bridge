@@ -18,6 +18,11 @@ export interface RunnerWatch {
   /** Tool calls announced without a result yet, by id, with their tool names. */
   openTools: Map<string, string>
   lastActivityCall?: number
+  /**
+   * Whether the turn's published text so far is bounded from the next message's: nothing yet, a line end or a tool
+   * call after it. Unset counts as bounded; a continuation carries it, so a resumed message keeps its boundary.
+   */
+  textBounded?: boolean
   /** The signal that killed the runner before its terminal event. */
   exit?: string
   /** Its scope was killed and found empty. */
@@ -31,6 +36,7 @@ export interface RunnerInterruption {
   nativeSessionId: string
   openTools: ReadonlyMap<string, string>
   lastActivityCall?: number
+  textBounded?: boolean
   /** On bridge restart this comes from the durable runner record, before request reconstruction. */
   recordedMaxTokens?: number | null
 }
@@ -73,7 +79,8 @@ export async function* chatContinuing(
   } catch (error) {
     if (signal.aborted || !watch.exit || !watch.drained || !watch.nativeSessionId || watch.pid === undefined) throw error
     yield* continueTurn(backend, req, session,
-      { reason: 'runner_exit', pid: watch.pid, exit: watch.exit, nativeSessionId: watch.nativeSessionId, openTools: watch.openTools, lastActivityCall: watch.lastActivityCall }, signal)
+      { reason: 'runner_exit', pid: watch.pid, exit: watch.exit, nativeSessionId: watch.nativeSessionId, openTools: watch.openTools,
+        lastActivityCall: watch.lastActivityCall, textBounded: watch.textBounded }, signal)
   }
 }
 
@@ -124,6 +131,7 @@ export async function* continueTurn(
   const own = (id: string): string => `${id}.resumed`
   const watch = newRunnerWatch()
   watch.lastActivityCall = interruption.lastActivityCall
+  watch.textBounded = interruption.textBounded
   for await (const delta of backend.runRunner(resumed, resumedSession, signal, watch)) {
     yield { ...delta,
       ...(delta.tool_calls ? { tool_calls: delta.tool_calls.map((call) => ({ ...call, id: own(call.id) })) } : {}),

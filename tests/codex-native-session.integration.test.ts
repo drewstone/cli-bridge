@@ -5,7 +5,7 @@
  * tests/fixtures/codex-app-server.cjs, which speaks the JSON-RPC subset and turn semantics measured on Codex 0.169.0;
  * no model is called. Covers continuation across turns on one server, the launch (Router route, profile MCP servers,
  * approval policy), a steer into the running turn, command and MCP tool approvals answered by interaction policy,
- * per-call usage, and cancel.
+ * an image view reported as a tool part, per-call usage, and cancel.
  */
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -209,6 +209,18 @@ for (const variant of [
     const refusedTool = await settle(await turn(denied.id, 'mcp n-2'))
     expect(refusedTool.text).toBe('REFUSED')
     expect((await fixtureLog(denied.cwd)).find((entry) => entry.approval === 'mcp')?.answer).toMatchObject({ action: 'decline' })
+  }, 60_000)
+
+  it('reports an image view as a tool part, which bounds the final message after it', async () => {
+    const { id, cwd } = await session()
+    const viewed = await settle(await turn(id, 'view probe.png'))
+    expect(viewed.status, JSON.stringify(viewed.events.slice(-3))).toBe('done')
+    const parts = viewed.events.filter((event) => event.type === 'message.part.updated')
+    const tools = parts.filter((event) => event.part?.type === 'tool')
+    expect(tools.map((event) => [event.part.tool, event.part.state.status])).toEqual([['view_image', 'running'], ['view_image', 'completed']])
+    expect(tools[0]!.part.state.input).toEqual({ path: join(cwd, 'probe.png') })
+    // A reader's final message is the text after the turn's last tool event.
+    expect(textOf(parts.slice(parts.indexOf(tools.at(-1)!) + 1))).toBe(JSON.stringify({ viewed: 'probe.png' }))
   }, 60_000)
 
   it('cancels a running turn and stops the server', async () => {
