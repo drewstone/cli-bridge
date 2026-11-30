@@ -16,7 +16,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
-import { loadConfig, startServer, type Config } from '../src/server.js'
+import type { Config } from '../src/config.js'
+import { loadConfig, startServer } from '../src/server.js'
 
 const BEARER = 'embedded-executor-limits'
 let root: string, bin: string
