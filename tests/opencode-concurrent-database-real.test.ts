@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
+import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
 import { pinProtectedOpenCodeTurn } from '../src/backends/profile-support.js'
 import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
@@ -43,6 +44,10 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
         OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CHANNEL_DB: '1',
         ...(legacy ? {} : opencodeDatabaseEnv(req, session)) },
     })
+    return processResult(spawned)
+  }
+
+  async function processResult(spawned: Awaited<ReturnType<typeof hostSpawner>>) {
     let stdout = '', stderr = ''
     spawned.child.stdout!.on('data', (chunk) => { stdout += chunk })
     spawned.child.stderr!.on('data', (chunk) => { stderr += chunk })
@@ -91,7 +96,8 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     const isolated = join(root, 'zai-plan-admission')
     const data = join(isolated, 'data', 'opencode'), configHome = join(isolated, 'config', 'opencode')
     await Promise.all([mkdir(data, { recursive: true }), mkdir(configHome, { recursive: true })])
-    await writeFile(join(data, 'auth.json'), JSON.stringify({ 'zai-coding-plan': { type: 'api', key: 'test-plan-credential' } }), { mode: 0o600 })
+    await writeFile(join(data, 'auth.json'), JSON.stringify({ 'zai-coding-plan': { type: 'api', key: 'test-plan-credential' },
+      zai: { type: 'api', key: 'test-metered-credential' } }), { mode: 0o600 })
     const nativeModel = 'zai-coding-plan/glm-5.3-flash'
     const req = { ...request('zai-admission'), model: `opencode/${nativeModel}` }
     const env = {
@@ -108,6 +114,40 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await check(env)
     req.subscriptionAdmission!.require()
     await expect(check({ ...env, ZAI_API_KEY: 'per-token-test-override' })).rejects.toThrow('native credential and exact endpoint')
+    const isolatedEnv = opencodePlanParentEnv(req, nativeModel, { ...env, ZAI_API_KEY: 'test-zai-env', OPENAI_API_KEY: 'test-openai-env' })
+    expect(isolatedEnv).not.toHaveProperty('ZAI_API_KEY')
+    expect(isolatedEnv).not.toHaveProperty('OPENAI_API_KEY')
+    expect(isolatedEnv.XDG_DATA_HOME).toBe(env.XDG_DATA_HOME)
+    req.jailSpec = { ...req.jailSpec!, network: 'relay', vendorHosts: ['api.z.ai'], passThroughHosts: ['api.z.ai:443'],
+      authSources: [{ source: data, jailRel: '.local/share/opencode', mode: 'seed-writable', only: ['auth.json'] },
+        { source: configHome, jailRel: '.config/opencode', mode: 'seed-writable' }] }
+    const launch = (await openCodeCodingPlanLaunch(req, nativeModel, env))!
+    try {
+      expect(launch.jail.authSources).toEqual([])
+      expect(launch.jail.vendorHosts).toEqual([])
+      expect(launch.jail.passThroughHosts).toEqual([])
+      const { code, stdout, stderr } = await processResult(await hostSpawner(BIN, ['debug', 'config', '--pure'],
+        { cwd, jail: launch.jail, stdio: ['ignore', 'pipe', 'pipe'], env: launch.env }))
+      expect(code, stderr).toBe(0)
+      expect(stdout.includes('test-plan-credential') || stdout.includes('test-metered-credential')).toBe(false)
+      const native = JSON.parse(stdout)
+      expect(native.model).toBe(nativeModel)
+      expect(native.enabled_providers).toEqual(['zai-coding-plan'])
+      expect(existsSync(join(launch.jail.root, '.local/share/opencode/auth.json'))).toBe(false)
+      const { baseURL } = native.provider['zai-coding-plan'].options
+      expect(baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
+      // Debug config redacts credentials. Make the real jailed client use its own scoped config.
+      const probe = `const { baseURL, apiKey } = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).provider['zai-coding-plan'].options;
+        fetch(baseURL + '/chat/completions', { method: 'POST',
+          headers: { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'different-model' }), signal: AbortSignal.timeout(5000) })
+          .then(response => { process.stdout.write(String(response.status)); return response.body?.cancel() })
+          .catch(() => { process.exitCode = 1 })`
+      const wrongModel = await processResult(await hostSpawner(process.execPath, ['--eval', probe],
+        { cwd, jail: launch.jail, stdio: ['ignore', 'pipe', 'pipe'], env: launch.env }))
+      expect(wrongModel.code, wrongModel.stderr).toBe(0)
+      expect(wrongModel.stdout).toBe('403')
+    } finally { await launch.close() }
     await writeFile(join(configHome, 'opencode.json'), JSON.stringify({
       provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
     }))

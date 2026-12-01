@@ -57,6 +57,7 @@ export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
+import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 
 type UsageReceipt = NonNullable<ChatDelta['usage']>
 
@@ -278,10 +279,11 @@ export class OpencodeBackend implements NativeSessionBackend {
 
     args.push(...provisioned.flags)
     let spawned: Awaited<ReturnType<Spawner>>
+    let codingPlan: Awaited<ReturnType<typeof openCodeCodingPlanLaunch>>
     try {
       const envPassthroughKeys = OPENCODE_ENV_PASSTHROUGH_KEYS
       const childEnv = {
-        ...process.env,
+        ...opencodePlanParentEnv(req, model),
         OPENCODE_RUN_TIMEOUT_SECONDS: String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000)),
         // Keep one native wrapper store for the entire resumable session.
         ...(req.session_id ? { OPENCODE_RUNTIME_ID: req.session_id.replace(/[^A-Za-z0-9_.-]/g, '-') } : {}),
@@ -294,6 +296,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       pinProtectedOpenCodeTurn(req, model, childEnv)
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
+      codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         nativeStore: 'opencode',
@@ -301,14 +304,15 @@ export class OpencodeBackend implements NativeSessionBackend {
         // sanitizer in force; these names are not request-controlled.
         envPassthroughKeys,
         cwd,
-        env: childEnv,
+        env: codingPlan?.env ?? childEnv,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
-        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+        ...(req.jailSpec ? { jail: codingPlan?.jail ?? req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
         ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
       })
     } catch (error) {
+      await codingPlan?.close()
       capConfigCleanup?.()
       mcpMaterialized?.cleanup()
       provisioned.cleanup?.()
@@ -563,6 +567,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       // tree is gone: a scope that cgroup.kill emptied.
       watch.drained = (await terminateSpawned(spawned)) === 'stopped' && spawned.scope !== undefined
       releaseSpawner()
+      await codingPlan?.close()
       mcpMaterialized?.cleanup()
       capConfigCleanup?.()
       // Only after the process is gone: opencode rereads its config directory

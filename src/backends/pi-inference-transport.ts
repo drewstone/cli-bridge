@@ -839,7 +839,7 @@ export async function provisionPiInferenceTransport(
   assertExactModelBinding(resolved)
   const applied = applyPiModelHints(resolved.modelConfig, options.modelHints)
   const modelConfig = modelConfigForRouterTotalCap(resolved, applied)
-  const proxy = await startScopedProxy(resolved)
+  const proxy = await startScopedInferenceProxy(resolved)
   let agentDir: string | null = null
   try {
     // The fs jail mounts a fresh /tmp and then re-exposes this exact directory.
@@ -904,6 +904,9 @@ interface ScopedProxy {
   close(): Promise<void>
 }
 
+type ScopedInferenceTarget = Pick<ResolvedPiInferenceTransport,
+  'model' | 'apiMode' | 'upstreamBaseUrl' | 'upstreamApiKey' | 'resolveUpstreamApiKey' | 'maxRequestBytes'>
+
 interface CompressedInspectionBudget {
   active: number
 }
@@ -958,7 +961,7 @@ export function stripProviderDispatchMarker(message: string, marker: string | un
   return message.replaceAll(providerDispatchMarkerText(marker), '').trim()
 }
 
-async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise<ScopedProxy> {
+export async function startScopedInferenceProxy(resolved: ScopedInferenceTarget): Promise<ScopedProxy> {
   const scopedApiKey = scopedInferenceCredential(resolved.apiMode)
   const providerDispatchMarker = randomBytes(24).toString('base64url')
   const traffic: PiInferenceTrafficSnapshot = {
@@ -1009,7 +1012,7 @@ async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise
 async function forwardRequest(
   request: IncomingMessage,
   response: ServerResponse,
-  resolved: ResolvedPiInferenceTransport,
+  resolved: ScopedInferenceTarget,
   scopedApiKey: string,
   providerDispatchMarker: string,
   traffic: PiInferenceTrafficSnapshot,
