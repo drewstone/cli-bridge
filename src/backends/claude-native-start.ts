@@ -6,7 +6,7 @@ import {
   nativeReasoningControl,
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
-import { ClaudeBackend } from './claude.js'
+import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { ClaudeNativeSession } from './claude-native-session.js'
 import type { ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
@@ -48,6 +48,9 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const mode = req.mode ?? 'byob'
     assertModeSupported(this.name, mode, this.nativeModes)
     const schema = agentOutputSchema.optional().parse(req.providerOptions?.outputSchema)
+    const schemaArg = schema === undefined ? undefined : JSON.stringify(schema)
+    if (schemaArg !== undefined && Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
+      throw new BackendError('Claude outputSchema exceeds the native argument limit', 'not_configured')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
     const provisioned = provisionProfileWorkspace(req, session, 'claude-code', cwd,
@@ -60,7 +63,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         profilePrompt: { systemPrompt: provisioned.systemPrompt, appendSystemPrompt: provisioned.appendSystemPrompt },
         retained: true,
       })
-      if (schema !== undefined) args.push('--json-schema', JSON.stringify(schema))
+      if (schemaArg !== undefined) args.push('--json-schema', schemaArg)
       args.push(...provisioned.flags)
       const providerSessionId = session?.internalId || randomUUID()
       if (!session?.internalId) args.push('--session-id', providerSessionId)
