@@ -7,13 +7,16 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import type { ChatRequest } from '../src/backends/types.js'
+import { loadConfig } from '../src/config.js'
 import { hostSpawner } from '../src/executors/host.js'
 import { terminateSpawned } from '../src/executors/process-tree.js'
 import { LinuxBwrapJail } from '../src/jail/index.js'
+import { createNativeCatalog } from '../src/native-catalog.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const enabled = existsSync(BIN) && new LinuxBwrapJail().isAvailable() && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
+const freeModel = process.env.CLI_BRIDGE_LIVE_MODEL
 
 describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
   let root: string, cwd: string
@@ -55,6 +58,30 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
       spawned.release()
     }
   }
+
+  it.skipIf(!freeModel)('admits the real free catalog before the first jailed session database exists', async () => {
+    const req = { ...request('cold-admission'), model: `opencode/${freeModel}` }
+    const isolated = join(root, 'status')
+    await mkdir(isolated)
+    const database = opencodeDatabaseEnv(req, null)
+    const env = {
+      HOME: isolated, PATH: process.env.PATH, LANG: 'C.UTF-8',
+      XDG_DATA_HOME: join(isolated, 'data'), XDG_CONFIG_HOME: join(isolated, 'config'),
+      XDG_CACHE_HOME: join(isolated, 'cache'), OPENCODE_DISABLE_AUTOUPDATE: '1', ...database,
+    }
+    const config = loadConfig({
+      BRIDGE_BACKENDS: 'opencode', BRIDGE_SUBSCRIPTIONS_ONLY: '1', OPENCODE_BIN: BIN,
+      BRIDGE_DATA_DIR: join(isolated, 'bridge'),
+    })
+    expect(existsSync(req.jailSpec!.root)).toBe(false)
+    await createNativeCatalog(config).admit(req, 'opencode', AbortSignal.timeout(30_000))
+    await req.subscriptionAdmission!.check({ cwd, model: req.model, env, executor: 'host' })
+    req.subscriptionAdmission!.require()
+    expect(existsSync(req.jailSpec!.root)).toBe(false)
+    const started = await query(req, 'CREATE TABLE bridge_cold_admitted (value TEXT)')
+    expect(started.code, started.stderr).toBe(0)
+    expect(existsSync(database.OPENCODE_DB!)).toBe(true)
+  }, 90_000)
 
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {
     const a = request('node/a'), b = request('node?a')

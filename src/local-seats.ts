@@ -71,7 +71,11 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         fix: credential ? fixFor(credential) : override ? fixFor(override) : 'claude auth status --json',
       }
     }
-    const result = await probe(bin, [...native.flags, ...nativeArgs], native.env)
+    // OpenCode opens SQLite even for auth and model inventory. Admission runs before the
+    // jail prepares the persistent session database, and these queries need only config
+    // and credentials. Keep their transient SQLite state out of the actual session.
+    const statusEnv = key === 'opencode' ? { ...native.env, OPENCODE_DB: ':memory:' } : native.env
+    const result = await probe(bin, [...native.flags, ...nativeArgs], statusEnv)
     if (result.code === 'ENOENT') { delete fact.fix; return { ...fact, status: 'missing' } }
     // Inventory omits fixes for configured rows; a provider-scoped read keeps the next command.
     const settle = (seat: LocalSeat): LocalSeat => {
@@ -112,7 +116,7 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         // Inventory reports each stored provider credential on its own row, as model admission reads it.
         const providers = options.provider ? [options.provider] : Object.keys(store).filter((id) => nativeIdentifier(id) === id).sort()
         if (providers.length) return await Promise.all(providers.map(async (id) => settle(
-          { ...fact, ...await opencodeProviderSeat(id, object(store[id]), options.model, (args) => probe(bin, args, native.env)) })))
+          { ...fact, ...await opencodeProviderSeat(id, object(store[id]), options.model, (args) => probe(bin, args, statusEnv)) })))
         const output = (result.stdout + result.stderr).replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
         fact.authMode = /\boauth\b/iu.test(output) ? 'subscription' : /\bapi\b/iu.test(output) ? 'api_key' : 'unknown'
         fact.status = fact.authMode !== 'unknown' ? 'authenticated' : /\b0 credentials?\b/iu.test(output) ? 'signed_out' : 'unknown'
