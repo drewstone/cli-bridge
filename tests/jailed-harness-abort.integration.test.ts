@@ -99,7 +99,6 @@ describe.skipIf(!new LinuxBwrapJail().isAvailable())('a Claude runner killed by 
   }, 60_000)
 })
 
-
 it.skipIf(!new LinuxBwrapJail().isAvailable())('continues a profiled OpenCode turn with fresh mounts', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'jailed-opencode-abort-')))
   try {
@@ -119,7 +118,7 @@ const log = ${JSON.stringify(spawnsFile)}
 const before = fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : []
 const at = process.argv.indexOf('-s')
 fs.writeFileSync(log, JSON.stringify([...before, { configDir, resume: at < 0 ? null : process.argv[at + 1] }]))
-const emit = (event) => fs.writeSync(1, JSON.stringify(event) + '\n')
+const emit = (event) => fs.writeSync(1, JSON.stringify(event) + '\\n')
 emit({ type: 'session.started', sessionID: ${JSON.stringify(NATIVE_SESSION)} })
 if (before.length === 0) process.abort()
 emit({ type: 'text', text: ${JSON.stringify(MARKER)} })
