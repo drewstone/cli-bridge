@@ -9,10 +9,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ClaudeBackend } from '../src/backends/claude.js'
+import { OpencodeBackend } from '../src/backends/opencode.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import type { Spawner } from '../src/executors/types.js'
 import { hostRequestJail } from '../src/jail/host-request.js'
+import { registerJailReadable } from '../src/jail/index.js'
 import { LinuxBwrapJail } from '../src/jail/linux-bwrap.js'
 
 const NATIVE_SESSION = '00000000-0000-4000-8000-000000000134'
@@ -96,3 +98,57 @@ describe.skipIf(!new LinuxBwrapJail().isAvailable())('a Claude runner killed by 
     expect(failure?.message).not.toMatch(/exited 134/)
   }, 60_000)
 })
+
+
+it.skipIf(!new LinuxBwrapJail().isAvailable())('continues a profiled OpenCode turn with fresh mounts', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'jailed-opencode-abort-')))
+  try {
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace)
+    const declaredFile = join(root, 'declared.txt')
+    await writeFile(declaredFile, 'declared read-only input')
+    const bin = join(workspace, 'opencode.cjs')
+    const spawnsFile = join(workspace, 'spawns.json')
+    await writeFile(bin, `#!${process.execPath}
+const fs = require('node:fs')
+fs.readFileSync(0, 'utf8')
+const configDir = process.env.OPENCODE_CONFIG_DIR
+if (!fs.statSync(configDir).isDirectory()) process.exit(11)
+if (fs.readFileSync(${JSON.stringify(declaredFile)}, 'utf8') !== 'declared read-only input') process.exit(12)
+const log = ${JSON.stringify(spawnsFile)}
+const before = fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : []
+const at = process.argv.indexOf('-s')
+fs.writeFileSync(log, JSON.stringify([...before, { configDir, resume: at < 0 ? null : process.argv[at + 1] }]))
+const emit = (event) => fs.writeSync(1, JSON.stringify(event) + '\n')
+emit({ type: 'session.started', sessionID: ${JSON.stringify(NATIVE_SESSION)} })
+if (before.length === 0) process.abort()
+emit({ type: 'text', text: ${JSON.stringify(MARKER)} })
+emit({ type: 'step_finish', part: { reason: 'stop' } })
+`, { mode: 0o700 })
+    const request: ChatRequest = {
+      cwd: workspace,
+      session_id: 'jailed-opencode-abort-proof',
+      mode: 'byob',
+      model: 'opencode/openai/proof',
+      messages: [{ role: 'user', content: 'start and continue the turn' }],
+      agent_profile: { name: 'jailed-opencode-proof', prompt: { appendSystemPrompt: 'Keep the profile active.' } },
+    }
+    request.jailSpec = hostRequestJail(request, 'opencode', { ...process.env, BRIDGE_JAIL_MODE: 'fs-jail', BRIDGE_JAIL_NETWORK: 'none' })
+    expect(request.jailSpec, 'the real fs-jail must enforce this test').toBeTruthy()
+    registerJailReadable(request.jailSpec, declaredFile)
+    const backend = new OpencodeBackend({ bin, timeoutMs: 0, spawner })
+    const deltas: ChatDelta[] = []
+    for await (const delta of backend.chat(request, null, AbortSignal.timeout(30_000))) deltas.push(delta)
+    const spawns = JSON.parse(await readFile(spawnsFile, 'utf8')) as Array<{ configDir: string; resume: string | null }>
+    expect(spawns.map(({ resume }) => resume)).toEqual([null, NATIVE_SESSION])
+    expect(new Set(spawns.map(({ configDir }) => configDir)).size).toBe(2)
+    expect(deltas.find((delta) => delta.continuation)?.continuation).toMatchObject({
+      reason: 'runner_exit', previous_exit: 'SIGABRT', native_session_id: NATIVE_SESSION,
+    })
+    expect(deltas.map((delta) => delta.content ?? '').join('')).toContain(MARKER)
+    expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+    expect(request.profile_materialization_receipt).toBeDefined()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}, 60_000)
