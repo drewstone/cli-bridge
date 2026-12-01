@@ -666,6 +666,8 @@ export class RetainedTurnRunner {
       inputProviderOptions = input.provider_options === undefined
         ? {}
         : parseSafePublicRecord(input.provider_options, 'retained provider options')
+      if (Object.hasOwn(inputProviderOptions, 'outputSchema'))
+        throw new Error('outputSchema must be bound when the retained session is created')
     } catch (error) {
       throw new RetainedSessionError(
         error instanceof Error ? error.message : String(error),

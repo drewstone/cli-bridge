@@ -7,6 +7,7 @@
  */
 
 import {
+  agentStructuredOutputReceiptSchema,
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
@@ -416,7 +417,16 @@ function claudeStep(
       const usage = claudeUsageEvent(event, total === undefined || total < previous ? undefined : total - previous)
       if (event.is_error === true || event.subtype !== 'success')
         failure ??= sanitizeUpstreamErrorDetail(stringValue(event.result) ?? `result ${String(event.subtype ?? 'error')}`)
-      return [...(usage ? [raw(usage)] : []), raw(event)]
+      if (usage) out.push(raw(usage))
+      if (native.outputSchemaDigest !== undefined && failure === null) {
+        const receipt = agentStructuredOutputReceiptSchema.safeParse({
+          schemaDigest: native.outputSchemaDigest,
+          value: event.structured_output,
+        })
+        if (!receipt.success) failure = 'Claude completed without the required native structured output'
+        else out.push(raw({ type: 'structured_output', data: receipt.data }))
+      }
+      return [...out, raw(event)]
     }
     if (type === CLAUDE_TURN_SETTLED) return [settledStatus(failure)]
     return null
