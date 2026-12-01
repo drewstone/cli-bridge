@@ -36,7 +36,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
   assert.ok(manifest.dependencies.tsx, 'the existing loader must be installed in production')
   assert.equal(manifest.devDependencies?.tsx, undefined)
   await writeFile(join(root, 'consumer.mts'), `
-    import { loadConfig, localBackends, startServer, detectLocalSeats, listLocalModels, type LocalModelOptions, type LocalSeat, type ModelEntry, type BridgeServer } from 'cli-bridge';
+    import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from 'cli-bridge';
+    import { detectLocalSeats, type LocalSeat } from 'cli-bridge/native-seats';
     import { HubClient } from '@tangle-network/hub-sdk';
     const config = { ...loadConfig({ BRIDGE_DATA_DIR: './state', BRIDGE_BACKENDS: '' }), port: 0 };
     const run = async (): Promise<BridgeServer> => startServer({ config, cwd: process.cwd(), handleSignals: false, quiet: true,
@@ -64,7 +65,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     import { createServer } from 'node:net';
     import { once } from 'node:events';
     import { join } from 'node:path';
-    import { loadConfig, startServer, detectLocalSeats, listLocalModels } from 'cli-bridge';
+    import { loadConfig, startServer, detectLocalSeats as rootSeatProbe, listLocalModels } from 'cli-bridge';
+    import { detectLocalSeats } from 'cli-bridge/native-seats';
     import { HubClient } from '@tangle-network/hub-sdk';
     const bearer = randomBytes(32).toString('hex');
     const events = ['SIGINT', 'SIGTERM', 'exit', 'uncaughtException', 'unhandledRejection'];
@@ -90,7 +92,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
     mkdirSync(nativeCodexHome, { mode: 0o700 });
     process.env.CODEX_HOME = nativeCodexHome;
     delete process.env.CODEX_API_KEY; delete process.env.CODEX_ACCESS_TOKEN; delete process.env.OPENAI_API_KEY;
-    const native = await detectLocalSeats({ config: { ...missingConfig, codexBin: process.env.PACKAGE_NATIVE_CODEX } });
+    const native = await rootSeatProbe({ config: { ...missingConfig, codexBin: process.env.PACKAGE_NATIVE_CODEX } });
     assert.deepEqual(native.find((seat) => seat.harness === 'codex'), {
       harness: 'codex', provider: null, status: 'signed_out', authMode: 'unknown', source: 'native_status', fix: 'codex login',
     });

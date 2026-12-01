@@ -5,9 +5,10 @@
   "type": "module",
   "bin": { "cli-bridge": "./bin/cli-bridge.mjs" },
   "exports": {
-    ".": { "types": "./types/package.d.ts", "import": "./index.mjs" }
+    ".": { "types": "./types/package.d.ts", "import": "./index.mjs" },
+    "./native-seats": { "types": "./types/local-seats.d.ts", "import": "./native-seats.mjs" }
   },
-  "files": ["index.mjs", "bin", "src", "types/package.d.ts", "types/config.d.ts", "types/server-options.d.ts", "types/local-seats.d.ts", "types/local-models.d.ts", "types/model-entry.d.ts", "profiles", "docker", "pnpm-lock.yaml", "README.md", "LICENSE"],
+  "files": ["index.mjs", "native-seats.mjs", "bin", "src", "types/package.d.ts", "types/config.d.ts", "types/server-options.d.ts", "types/local-seats.d.ts", "types/local-models.d.ts", "types/model-entry.d.ts", "profiles", "docker", "pnpm-lock.yaml", "README.md", "LICENSE"],
   "license": "MIT",
   "engines": {
     "node": ">=22.13.0"
