@@ -1,14 +1,12 @@
-import { execFile } from 'node:child_process'
-import { writeFile, type FileHandle } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { open, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { promisify } from 'node:util'
 import {
   BOUND_HARNESS_SESSION_READ_LIMITS as bounds, locateDeclaredSessionFiles,
   nativeStoreSessions, readHeldSessionFile,
 } from '@tangle-network/harness-sessions'
 import { createPrivateTemporaryRoot, type PrivateTemporaryRoot } from '../runtime/private-temporary.js'
-
-const exec = promisify(execFile)
 
 export async function exportBoundOpenCodeFamily(input: {
   home: FileHandle
@@ -61,13 +59,28 @@ export async function exportBoundOpenCodeFamily(input: {
     let total = 0
     for (const session of family.values()) {
       const id = session.nativeSessionId
-      const { stdout: bytes } = await exec(nativeExecutable, ['export', id, '--pure'], {
-        signal, cwd: scratch.path, encoding: 'buffer', maxBuffer: bounds.maxFileBytes,
-        env: { PATH: process.env.PATH, HOME: scratch.path, TMPDIR: scratch.path,
-          OPENCODE_DB: db, OPENCODE_DISABLE_AUTOUPDATE: 'true' },
-      })
+      const limit = Math.min(bounds.maxFileBytes, bounds.maxTotalBytes - total)
+      const output = join(scratch.path, 'export.json')
+      const handle = await open(output, 'wx+', 0o600)
+      let bytes: Buffer
+      try {
+        // OpenCode can exit before its piped stdout drains. A private regular
+        // file receives the complete export, with the write limit set by Linux.
+        const childProcess = spawn('/usr/bin/prlimit', [
+          `--fsize=${limit}:${limit}`, '--', nativeExecutable, 'export', id, '--pure',
+        ], {
+          signal, cwd: scratch.path, stdio: ['ignore', handle.fd, 'ignore'],
+          env: { PATH: process.env.PATH, HOME: scratch.path, TMPDIR: scratch.path,
+            OPENCODE_DB: db, OPENCODE_DISABLE_AUTOUPDATE: 'true' },
+        })
+        const [exitCode] = await once(childProcess, 'close')
+        if (exitCode !== 0) throw new Error('The bounded OpenCode export did not complete')
+        bytes = await readHeldSessionFile(handle, limit, signal)
+      } finally {
+        try { await handle.close() }
+        finally { await unlink(output) }
+      }
       total += bytes.byteLength
-      if (total > bounds.maxTotalBytes) throw new Error('OpenCode export family exceeds the capture bound')
       const path = id === nativeSessionId ? `${id}.json` : `${nativeSessionId}/${id}.json`
       exports.push({ path, nativeSessionId: id, parentNativeSessionId: session.parentNativeSessionId, bytes })
     }
