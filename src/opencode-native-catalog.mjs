@@ -1,6 +1,32 @@
+import { isDeepStrictEqual } from 'node:util'
+
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
 const fields = (value, names) => !!value && Object.keys(value).every((key) => names.includes(key))
+const exactModelId = /^[a-z0-9][a-z0-9._-]{0,127}$/u
 export const OPENCODE_PUBLIC_CHAT_ENDPOINT = 'https://opencode.ai/inference/openai/v1'
+
+/** Keep OpenCode's automatic summary model and explicit selections on the admitted route. */
+export function nativeOpenCodeFreeConfig(exact) {
+  if (!exactModelId.test(exact)) throw new Error('OpenCode requires an exact native model id')
+  const model = `opencode/${exact}`
+  return {
+    model,
+    small_model: model,
+    enabled_providers: ['opencode'],
+    provider: { opencode: { whitelist: [exact] } },
+    agent: { title: { disable: true } },
+  }
+}
+
+export function hasNativeOpenCodeFreeConfig(config, exact) {
+  const actual = object(config)
+  if (!actual || !exactModelId.test(exact)) return false
+  const expected = nativeOpenCodeFreeConfig(exact)
+  return actual.model === expected.model && actual.small_model === expected.small_model &&
+    isDeepStrictEqual(actual.enabled_providers, expected.enabled_providers) &&
+    isDeepStrictEqual(object(actual.provider)?.opencode, expected.provider.opencode) &&
+    isDeepStrictEqual(object(actual.agent)?.title, expected.agent.title)
+}
 
 /** Read the single exact row from `opencode models <provider> --verbose`. */
 export function readOpenCodeCatalogModel(output, provider, model) {
@@ -29,7 +55,7 @@ export function isNativeOpenCodeFreeModel(row, exact) {
 
 /** A bundled zero rate alone cannot authorize a turn after its model is retired. */
 export async function assertOpenCodePublicFreeModel(exact, signal) {
-  if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(exact)) throw new Error('OpenCode requires an exact native model id')
+  if (!exactModelId.test(exact)) throw new Error('OpenCode requires an exact native model id')
   const deadline = AbortSignal.timeout(10_000)
   const response = await fetch('https://opencode.ai/inference/v1/models', {
     credentials: 'omit', redirect: 'error', cache: 'no-store',

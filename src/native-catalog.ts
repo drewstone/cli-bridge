@@ -4,7 +4,7 @@ import { localHarnesses, type Config } from './config.js'
 import { detectLocalSeats, type LocalSeat } from './local-seats.js'
 import type { ModelEntry } from './model-entry.js'
 import { CLAUDE_SETTING_SOURCE_FLAGS } from './backends/claude.js'
-import { assertOpenCodePublicFreeModel, OPENCODE_PUBLIC_CHAT_ENDPOINT } from './opencode-native-catalog.mjs'
+import { assertOpenCodePublicFreeModel, hasNativeOpenCodeFreeConfig, OPENCODE_PUBLIC_CHAT_ENDPOINT } from './opencode-native-catalog.mjs'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
@@ -72,6 +72,10 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
               invocation.env.OPENCODE_MODEL_API_KEY ||
               (endpoint && endpoint.href !== OPENCODE_PUBLIC_CHAT_ENDPOINT))
             return refuse(facts, 'The free OpenCode route must use its keyless public endpoint.')
+          let nativeConfig: unknown
+          try { nativeConfig = JSON.parse(invocation.env.OPENCODE_CONFIG_CONTENT ?? 'null') } catch { /* Non-JSON config cannot prove the pin. */ }
+          if (!hasNativeOpenCodeFreeConfig(nativeConfig, model))
+            return refuse(facts, 'OpenCode must pin both primary and auxiliary work to the exact keyless model.')
           try { await assertOpenCodePublicFreeModel(model, signal) } catch (error) {
             if (signal.aborted)
               throw new BackendError('The caller cancelled free OpenCode admission.', 'aborted', error, { providerDispatch: 'not_started' })
