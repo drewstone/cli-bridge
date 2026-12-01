@@ -296,6 +296,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
+        nativeStore: 'opencode',
         // Preserve the operator's existing proxy and trust roots. Keep the host
         // sanitizer in force; these names are not request-controlled.
         envPassthroughKeys,
@@ -340,7 +341,10 @@ export class OpencodeBackend implements NativeSessionBackend {
     try {
       if (child.pid !== undefined) {
         watch.pid = child.pid
-        yield runnerDelta(this.name, child.pid, spawned, req.mode ?? 'byob', cwd, req)
+        yield {
+          ...runnerDelta(this.name, child.pid, spawned, req.mode ?? 'byob', cwd, req),
+          ...(spawned.effectiveNativeStore && { effective_native_store: spawned.effectiveNativeStore }),
+        }
       }
       let internalSessionId: string | undefined
       const stderr = new BoundedDiagnosticBuffer()

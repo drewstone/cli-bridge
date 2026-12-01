@@ -319,7 +319,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       const source = nativeRedactors.get(`${input.snapshot.id}:${input.snapshot.requestDigest}`)
       const root = config.rawCaptureDir
       if (source?.withheld || !root) return { status: 'unavailable', reason: source?.withheld ?? 'native-capture-not-configured' }
-      return captureTerminalNativeFamily({ ...input, root,
+      return captureTerminalNativeFamily({ ...input, root, opencodeExecutable: config.opencodeBin,
         redact: (bytes) => {
           const exact = source?.binding
           if (!exact || exact.sessionId !== input.snapshot.sessionId || exact.cwd !== input.cwd || exact.profileDigest !== input.profileDigest) {

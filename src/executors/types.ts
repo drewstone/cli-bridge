@@ -65,7 +65,7 @@ export interface ExecutorSaturationSnapshot {
 
 export interface SpawnOpts {
   /** Ask the real host spawner to retain this harness's effective native-home binding. */
-  nativeStore?: 'codex' | 'claude-code'
+  nativeStore?: EffectiveNativeStore['harness']
   /** Abort startup when the owning durable run is cancelled before spawn completes. */
   signal?: AbortSignal
   /** Working directory inside the executor's filesystem. */

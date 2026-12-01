@@ -16,7 +16,7 @@ import { configuredJailBackend } from '../config.js'
 
 import { selectJailBackend } from '../jail/index.js'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { EffectiveNativeStore } from '../jail/types.js'
 import type { JailBackend } from '../jail/index.js'
 import { BackendError } from '../backends/types.js'
@@ -94,6 +94,14 @@ export async function applyJail(
 
 /** Called after host sanitization; jail mappings take precedence over launcher environment. */
 export function effectiveNativeStore(opts: SpawnOpts, command: JailedCommand, env: NodeJS.ProcessEnv | undefined): EffectiveNativeStore | undefined {
+  if (opts.nativeStore === 'opencode') {
+    const database = env?.OPENCODE_DB
+    if (!command.effectiveHome || !database || !isAbsolute(database)) return undefined
+    const root = join(realpathSync(command.effectiveHome), '.local', 'share', 'opencode')
+    const name = basename(database)
+    if (dirname(database) !== root || !/^bridge-session-[a-f0-9]{64}\.db$/u.test(name)) return undefined
+    return { harness: 'opencode', root, basis: 'host-jail', database: name }
+  }
   if (opts.nativeStore === 'claude-code') {
     const home = command.effectiveHome ?? env?.HOME
     const canonical = home && join(home, '.claude')

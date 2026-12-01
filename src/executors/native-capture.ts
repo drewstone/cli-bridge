@@ -6,12 +6,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import {
   BOUND_HARNESS_SESSION_READ_LIMITS as bounds,
   CODEX_HOME_RULE, STORES, claudeCodeRefForFile, codexRefForFile,
-  completeLinePrefix, locateDeclaredSessionFiles, readBoundHarnessSessions, readHeldSessionFile, readSessionInput, storeGlob,
+  completeLinePrefix, locateDeclaredSessionFiles, readBoundHarnessSessions, readHeldSessionFile,
+  readOpenCodeSessionExport, readSessionInput, storeGlob,
   type NativeSessionCopy,
 } from '@tangle-network/harness-sessions'
 import type { EffectiveNativeStore } from '../jail/types.js'
 import type { NativeRunCapture, RunSnapshot } from '../runs/types.js'
 import { isPrivateDirectory } from '../runtime/single-instance.js'
+import { exportBoundOpenCodeFamily } from './native-opencode-export.js'
 
 const READ_DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const CREATE_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
@@ -36,9 +38,10 @@ export interface NativeCaptureInput {
   processes: readonly NativeProcessTerminal[]
   /** Existing process wrapper invokes this only after every spawned child has closed. */
   root: string
+  opencodeExecutable?: string
   redact(bytes: Uint8Array): Uint8Array
 }
-export type NativeCaptureTarget = (input: Omit<NativeCaptureInput, 'root' | 'redact'>) => Promise<NativeRunCapture>
+export type NativeCaptureTarget = (input: Omit<NativeCaptureInput, 'root' | 'redact' | 'opencodeExecutable'>) => Promise<NativeRunCapture>
 
 /** The reader supplies native identity; this adapter only binds a child filename to its recorded parent folder. */
 function nativeRef(harness: 'codex' | 'claude-code', path: string) {
@@ -62,12 +65,12 @@ async function writePayload(root: string, name: string, bytes: Uint8Array) {
   return { path, sha256: digest(bytes), byteLength: bytes.byteLength }
 }
 
-/** No source bytes or private values are written before the exact redactor transforms them. */
+/** The durable capture spool receives only the exact redactor's output. */
 export async function captureTerminalNativeFamily(input: NativeCaptureInput): Promise<NativeRunCapture> {
   const unavailable = (reason: string): NativeRunCapture => ({ status: 'unavailable', reason })
-  if (!['codex', 'claude-code'].includes(input.backend)) return unavailable('unsupported-native-harness')
+  const harness = input.backend
+  if (harness !== 'codex' && harness !== 'claude-code' && harness !== 'opencode') return unavailable('unsupported-native-harness')
   if (process.platform !== 'linux') return unavailable('unsupported-descriptor-relative-host')
-  const harness = input.backend as 'codex' | 'claude-code'
   const { store, snapshot } = input
   if (!input.cwd || !input.profileDigest || !snapshot.sessionId || input.nativeSessionIds.length !== 1 ||
     !input.processIds.length || input.processIds.length !== input.processes.length || !store || store.harness !== harness || store.basis !== 'host-jail') {
@@ -94,30 +97,44 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     if (!isPrivateDirectory(root)) return unavailable('native-spool-is-not-private')
     home = await open(cwd, READ_DIRECTORY)
     const uid = (await home.stat()).uid
-    const directories = harness === 'codex' ? CODEX_HOME_RULE.sessionDirs : ['projects']
-    const patterns = harness === 'codex' ? [storeGlob(CODEX_HOME_RULE.rollout)] : STORES['claude-code.projects-jsonl'].files.map((glob) => storeGlob(glob))
-    const located = await locateDeclaredSessionFiles({ home, uid, maxEntries: bounds.maxFiles,
-      stores: directories.map((directory) => ({ store: directory, root: `${relativeStore}/${directory}`,
-        matches: (path: string) => patterns.some((pattern) => pattern.test(harness === 'codex' ? path.split('/').at(-1)! : path)) })) })
-    files = located.files
-    const inventory = files.map((file) => {
-      const path = file.path.slice(relativeStore.length + 1)
-      return { path, nativeSessionId: nativeRef(harness, path).nativeSessionId, handle: file.handle, store: file.store }
-    })
+    const inventory: Array<{ path: string; nativeSessionId: string; parentNativeSessionId: string | null; read(limit: number): Promise<Uint8Array> }> = []
+    const missingReasons: string[] = []
+    if (harness === 'opencode') {
+      if (store.harness !== 'opencode' || !input.opencodeExecutable) return unavailable('native-execution-binding-unavailable')
+      const exports = await exportBoundOpenCodeFamily({ home, uid, relativeStore, database: store.database,
+        nativeSessionId: input.nativeSessionIds[0]!, nativeExecutable: input.opencodeExecutable, cwd })
+      for (const { bytes, ...entry } of exports) inventory.push({ ...entry, read: async () => bytes })
+    } else {
+      const directories = harness === 'codex' ? CODEX_HOME_RULE.sessionDirs : ['projects']
+      const patterns = harness === 'codex' ? [storeGlob(CODEX_HOME_RULE.rollout)] : STORES['claude-code.projects-jsonl'].files.map((glob) => storeGlob(glob))
+      const located = await locateDeclaredSessionFiles({ home, uid, maxEntries: bounds.maxFiles,
+        stores: directories.map((directory) => ({ store: directory, root: `${relativeStore}/${directory}`,
+          matches: (path: string) => patterns.some((pattern) => pattern.test(harness === 'codex' ? path.split('/').at(-1)! : path)) })) })
+      files = located.files
+      missingReasons.push(...located.rejected)
+      for (const file of files) {
+        const path = file.path.slice(relativeStore.length + 1)
+        const { nativeSessionId, parentNativeSessionId } = nativeRef(harness, path)
+        inventory.push({ path, nativeSessionId, parentNativeSessionId, read: (limit) => readHeldSessionFile(file.handle, limit) })
+      }
+    }
     const id = randomUUID()
     const provenance: Array<{ path: string; nativeSessionId: string; parentNativeSessionId: string | null; sourceSha256: string; sourceByteLength: number; retainedSha256: string; retainedByteLength: number; payload: string; redacted: boolean; truncated: boolean }> = []
-    const missingReasons = [...located.rejected]
     let total = 0
     let family: Awaited<ReturnType<typeof readBoundHarnessSessions>> | undefined
     try {
       family = await readBoundHarnessSessions({ nativeSessionId: input.nativeSessionIds[0]!, files: inventory,
         validatePath: (path) => { if (!inventory.some((file) => file.path === path)) throw new Error('Native file was not in the held host inventory') },
-        parse: (text, file) => readSessionInput(harness, { text }, { ...nativeRef(harness, file.path), label: file.path }, { corruption: 'strict' }),
+        parse: (text, file) => harness === 'opencode'
+          ? readOpenCodeSessionExport(text, { nativeSessionId: file.nativeSessionId, label: file.path })
+          : readSessionInput(harness, { text }, { ...nativeRef(harness, file.path), label: file.path }, { corruption: 'strict' }),
         read: async (file) => {
           const source = inventory.find((entry) => entry.path === file.path)!
-          const bytes = await readHeldSessionFile(source.handle, Math.min(bounds.maxFileBytes, bounds.maxTotalBytes - total))
+          const limit = Math.min(bounds.maxFileBytes, bounds.maxTotalBytes - total)
+          const bytes = await source.read(limit)
+          if (bytes.byteLength > limit) throw new Error('Native file exceeds the capture bound')
           total += bytes.length
-          const length = await completeLinePrefix(bytes, bytes.length)
+          const length = harness === 'opencode' ? bytes.length : await completeLinePrefix(bytes, bytes.length)
           const sourceSha256 = digest(bytes)
           if (length !== bytes.length) missingReasons.push(`native_incomplete_final_line:${file.path}`)
           const prefix = bytes.subarray(0, length)
@@ -125,12 +142,12 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
           // Preserve the reader-owned native basename, including Claude's agent-<id> child attribution.
           const payload = `${id}-${provenance.length}/${basename(file.path)}`
           const labels = Buffer.from(JSON.stringify({ payload, path: file.path, nativeSessionId: file.nativeSessionId,
-            parentNativeSessionId: nativeRef(harness, file.path).parentNativeSessionId }))
+            parentNativeSessionId: source.parentNativeSessionId }))
           if (!Buffer.from(input.redact(labels)).equals(labels)) throw new Error('Private native labels cannot become retained identities')
           const directory = join(root, dirname(payload))
           written.push(directory)
           await writePayload(root, payload, retained).catch(async (error: unknown) => { await rm(directory, { recursive: true, force: true }); throw error })
-          provenance.push({ path: file.path, nativeSessionId: file.nativeSessionId, parentNativeSessionId: nativeRef(harness, file.path).parentNativeSessionId,
+          provenance.push({ path: file.path, nativeSessionId: file.nativeSessionId, parentNativeSessionId: source.parentNativeSessionId,
             sourceSha256, sourceByteLength: bytes.length,
             retainedSha256: digest(retained), retainedByteLength: retained.byteLength, payload,
             redacted: !Buffer.from(retained).equals(prefix), truncated: length !== bytes.length })
@@ -138,15 +155,21 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
         },
       })
     } catch { missingReasons.push('native-family-integrity-unverified') }
+    if (harness === 'opencode' && family?.files.length !== inventory.length)
+      missingReasons.push('native-opencode-export-family-incomplete')
     const familyVerified = !!family && !missingReasons.length
+    const format = harness === 'codex' ? 'codex.rollout-jsonl'
+      : harness === 'claude-code' ? 'claude-code.projects-jsonl' : 'opencode.session-export'
+    const storeRootName = harness === 'codex' ? '.codex'
+      : harness === 'claude-code' ? '.claude' : STORES[format].root
     const copy: NativeSessionCopy = {
-      harness, format: harness === 'codex' ? 'codex.rollout-jsonl' : 'claude-code.projects-jsonl',
+      harness, format,
       executionId: snapshot.executionId ?? snapshot.id, attempt: 1, nativeSessionId: input.nativeSessionIds[0]!,
       copy: 'settled', capturedAt: new Date().toISOString(),
       // Preserve an actual single-child receipt; multiple children have individual receipts below.
       process: input.processes.length === 1 ? { pid: input.processes[0]!.pid, exitedAt: input.processes[0]!.closedAt,
         exitCode: input.processes[0]!.exitCode, signal: input.processes[0]!.signal } : { pid: null, exitedAt: null, exitCode: null, signal: null },
-      files: provenance.map((file) => ({ path: file.payload, store: harness === 'codex' ? '.codex' : '.claude', storePath: `${harness === 'codex' ? '.codex' : '.claude'}/${file.path}`, sizeBytes: file.retainedByteLength,
+      files: provenance.map((file) => ({ path: file.payload, store: storeRootName, storePath: `${storeRootName}/${file.path}`, sizeBytes: file.retainedByteLength,
         sha256: file.retainedSha256, method: file.truncated ? 'byte-prefix' : 'atomic-file', truncated: file.truncated })),
       complete: familyVerified && !provenance.some((file) => file.redacted),
       missingReasons: [...new Set([...missingReasons, ...(provenance.some((file) => file.redacted) ? ['native-original-bytes-redacted'] : [])])],
