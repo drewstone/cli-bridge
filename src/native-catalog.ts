@@ -4,6 +4,7 @@ import { localHarnesses, type Config } from './config.js'
 import { detectLocalSeats, type LocalSeat } from './local-seats.js'
 import type { ModelEntry } from './model-entry.js'
 import { CLAUDE_SETTING_SOURCE_FLAGS } from './backends/claude.js'
+import { assertOpenCodePublicFreeModel, OPENCODE_PUBLIC_CHAT_ENDPOINT } from './opencode-native-catalog.mjs'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
@@ -63,8 +64,20 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
           facts.provider = null
           if (!facts.fix && descriptor) facts.fix = [descriptor[0], ...descriptor[3]].join(' ')
         }
-        // Subscriptions-only refuses per-token spend; a route the harness's own catalog prices at zero spends nothing.
+        // A cached native free price and the live public quote must agree before launch.
         if (!facts.provider || facts.status !== 'authenticated' || (facts.authMode !== 'subscription' && facts.authMode !== 'free')) refuse(facts)
+        if (facts.authMode === 'free' && facts.provider === 'opencode') {
+          const model = nativeModel(invocation.model)
+          if (!model || invocation.env.OPENCODE_API_KEY || invocation.env.OPENCODE_AUTH_CONTENT ||
+              invocation.env.OPENCODE_MODEL_API_KEY ||
+              (endpoint && endpoint.href !== OPENCODE_PUBLIC_CHAT_ENDPOINT))
+            return refuse(facts, 'The free OpenCode route must use its keyless public endpoint.')
+          try { await assertOpenCodePublicFreeModel(model, signal) } catch (error) {
+            if (signal.aborted)
+              throw new BackendError('The caller cancelled free OpenCode admission.', 'aborted', error, { providerDispatch: 'not_started' })
+            refuse(facts, `OpenCode did not confirm the current zero rate for ${model}.`)
+          }
+        }
         checked = true
       }
       request.subscriptionAdmission = { check, require() {

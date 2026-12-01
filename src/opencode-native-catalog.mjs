@@ -1,4 +1,6 @@
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+const fields = (value, names) => !!value && Object.keys(value).every((key) => names.includes(key))
+export const OPENCODE_PUBLIC_CHAT_ENDPOINT = 'https://opencode.ai/inference/openai/v1'
 
 /** Read the single exact row from `opencode models <provider> --verbose`. */
 export function readOpenCodeCatalogModel(output, provider, model) {
@@ -12,7 +14,40 @@ export function readOpenCodeCatalogModel(output, provider, model) {
 /** A new price field or tier needs an explicit interpretation before admission. */
 export function openCodeCatalogModelIsFree(row) {
   const cost = object(row?.cost), cache = object(cost?.cache)
-  return !!cost && Object.keys(cost).every((key) => ['input', 'output', 'cache'].includes(key)) &&
-    (cost.cache === undefined || !!cache && Object.keys(cache).every((key) => ['read', 'write'].includes(key))) &&
+  return fields(cost, ['input', 'output', 'cache']) &&
+    (cost.cache === undefined || fields(cache, ['read', 'write'])) &&
     [cost.input, cost.output, cache?.read ?? 0, cache?.write ?? 0].every((value) => value === 0)
+}
+
+/** The effective native route must be OpenCode's own keyless chat endpoint. */
+export function isNativeOpenCodeFreeModel(row, exact) {
+  const api = object(row?.api)
+  return row?.id === exact && row.providerID === 'opencode' && row.status === 'active' &&
+    api?.id === exact && api.url === OPENCODE_PUBLIC_CHAT_ENDPOINT && api.npm === '@ai-sdk/openai-compatible' &&
+    fields(object(row.headers), []) && fields(object(row.options), []) && openCodeCatalogModelIsFree(row)
+}
+
+/** A bundled zero rate alone cannot authorize a turn after its model is retired. */
+export async function assertOpenCodePublicFreeModel(exact, signal) {
+  if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(exact)) throw new Error('OpenCode requires an exact native model id')
+  const deadline = AbortSignal.timeout(10_000)
+  const response = await fetch('https://opencode.ai/inference/v1/models', {
+    credentials: 'omit', redirect: 'error', cache: 'no-store',
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  })
+  if (!response.ok) throw new Error('OpenCode model catalog is unavailable')
+  const list = object(await response.json())?.data
+  if (!Array.isArray(list)) throw new Error('OpenCode model catalog is unrecognized')
+  const matching = list.filter((value) => object(value)?.id === exact)
+  const row = matching.length === 1 ? matching[0] : undefined
+  const cost = object(row?.cost), text = object(cost?.text)
+  const input = object(text?.input), output = object(text?.output), cache = object(input?.cache)
+  if (row?.owned_by !== 'opencode' || row.type !== 'chat' ||
+      object(object(row.api)?.['chat-completions'])?.base_url !== OPENCODE_PUBLIC_CHAT_ENDPOINT ||
+      !fields(cost, ['text']) || !fields(text, ['input', 'output']) ||
+      !fields(input, ['price', 'cache']) || input.price !== 0 ||
+      !fields(output, ['price']) || output.price !== 0 ||
+      (input.cache !== undefined && (!fields(cache, ['read', 'write']) || !Object.values(cache).every((rate) => rate === 0)))) {
+    throw new Error(`OpenCode did not confirm a zero rate for the exact native model ${exact}`)
+  }
 }

@@ -8,7 +8,7 @@ import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
-import { openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
+import { isNativeOpenCodeFreeModel, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
 
 export interface LocalSeat {
   harness: typeof localHarnesses[number][1]
@@ -165,7 +165,8 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   // (`opencode/*-free` needs no login). That route spends nothing, so it is ready as a free route.
   if (mode === 'unknown' && model) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
-    if (listed.code === 0 && openCodeCatalogModelIsFree(readOpenCodeCatalogModel(listed.stdout, provider, model)))
+    const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
+    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row))
       Object.assign(seat, { provider, status: 'authenticated', authMode: 'free', source: 'native_catalog',
         fix: `opencode models ${provider} --verbose --pure` })
   }
