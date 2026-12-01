@@ -19,13 +19,16 @@ export function nativeOpenCodeFreeConfig(exact) {
 }
 
 export function hasNativeOpenCodeFreeConfig(config, exact) {
-  const actual = object(config)
+  let actual = object(config)
+  if (typeof config === 'string') {
+    try { actual = object(JSON.parse(config)) } catch { return false }
+  }
   if (!actual || !exactModelId.test(exact)) return false
   const expected = nativeOpenCodeFreeConfig(exact)
   return actual.model === expected.model && actual.small_model === expected.small_model &&
     isDeepStrictEqual(actual.enabled_providers, expected.enabled_providers) &&
     isDeepStrictEqual(object(actual.provider)?.opencode, expected.provider.opencode) &&
-    isDeepStrictEqual(object(actual.agent)?.title, expected.agent.title)
+    object(object(actual.agent)?.title)?.disable === true
 }
 
 /** Read the single exact row from `opencode models <provider> --verbose`. */
