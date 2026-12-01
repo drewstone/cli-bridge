@@ -4,7 +4,9 @@ import { localHarnesses, type Config } from './config.js'
 import { detectLocalSeats, type LocalSeat } from './local-seats.js'
 import type { ModelEntry } from './model-entry.js'
 import { CLAUDE_SETTING_SOURCE_FLAGS } from './backends/claude.js'
-import { assertOpenCodePublicFreeModel, hasNativeOpenCodeScopedConfig, OPENCODE_PUBLIC_CHAT_ENDPOINT, OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER } from './opencode-native-catalog.mjs'
+import {
+  assertOpenCodePublicFreeModel, hasNativeOpenCodeScopedConfig, OPENCODE_PUBLIC_CHAT_ENDPOINT, OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER,
+} from './opencode-native-catalog.mjs'
 import { probeNativeStatus } from './lib/native-status.js'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>

@@ -8,7 +8,9 @@ import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
-import { isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
+import {
+  isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel,
+} from './opencode-native-catalog.mjs'
 
 export interface LocalSeat {
   harness: typeof localHarnesses[number][1]

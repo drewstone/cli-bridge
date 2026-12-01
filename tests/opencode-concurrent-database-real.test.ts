@@ -111,7 +111,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await writeFile(join(configHome, 'opencode.json'), JSON.stringify({
       provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
     }))
-    await expect(check(env)).rejects.toMatchObject({ type: 'subscription_required' })
+    await expect(check(env)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
   }, 90_000)
 
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {
