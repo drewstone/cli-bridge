@@ -25,7 +25,7 @@ import type { SessionRecord } from '../sessions/store.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import {
   admitNativeSubscription,
-  pinFreeOpenCodeTurn,
+  pinProtectedOpenCodeTurn,
   profileExecutionIdentity,
   provisionProfileWorkspace,
   resolveAgentProfile,
@@ -291,7 +291,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         ...(outputCap ? { [OUTPUT_TOKEN_FLAG_ENV]: String(outputCap.cap) } : {}),
         ...(plainCapConfigDir !== undefined ? { OPENCODE_CONFIG_DIR: plainCapConfigDir } : {}),
       }
-      pinFreeOpenCodeTurn(req, model, childEnv)
+      pinProtectedOpenCodeTurn(req, model, childEnv)
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       spawned = await this.spawner(this.opts.bin, args, {

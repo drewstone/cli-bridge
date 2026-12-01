@@ -4,31 +4,42 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const fields = (value, names) => !!value && Object.keys(value).every((key) => names.includes(key))
 const exactModelId = /^[a-z0-9][a-z0-9._-]{0,127}$/u
 export const OPENCODE_PUBLIC_CHAT_ENDPOINT = 'https://opencode.ai/inference/openai/v1'
+export const OPENCODE_ZAI_PLAN_PROVIDER = 'zai-coding-plan'
+export const OPENCODE_ZAI_PLAN_ENDPOINT = 'https://api.z.ai/api/coding/paas/v4'
 
 /** Keep OpenCode's automatic summary model and explicit selections on the admitted route. */
-export function nativeOpenCodeFreeConfig(exact) {
-  if (!exactModelId.test(exact)) throw new Error('OpenCode requires an exact native model id')
-  const model = `opencode/${exact}`
+export function nativeOpenCodeScopedConfig(provider, exact) {
+  if (!exactModelId.test(exact) || !['opencode', OPENCODE_ZAI_PLAN_PROVIDER].includes(provider))
+    throw new Error('OpenCode requires an exact protected native route')
+  const model = `${provider}/${exact}`
   return {
     model,
     small_model: model,
-    enabled_providers: ['opencode'],
-    provider: { opencode: { whitelist: [exact] } },
+    enabled_providers: [provider],
+    provider: { [provider]: { whitelist: [exact] } },
     agent: { title: { disable: true } },
   }
 }
 
-export function hasNativeOpenCodeFreeConfig(config, exact) {
+export function nativeOpenCodeFreeConfig(exact) {
+  return nativeOpenCodeScopedConfig('opencode', exact)
+}
+
+export function hasNativeOpenCodeScopedConfig(config, provider, exact) {
   let actual = object(config)
   if (typeof config === 'string') {
     try { actual = object(JSON.parse(config)) } catch { return false }
   }
-  if (!actual || !exactModelId.test(exact)) return false
-  const expected = nativeOpenCodeFreeConfig(exact)
+  if (!actual || !exactModelId.test(exact) || !['opencode', OPENCODE_ZAI_PLAN_PROVIDER].includes(provider)) return false
+  const expected = nativeOpenCodeScopedConfig(provider, exact)
   return actual.model === expected.model && actual.small_model === expected.small_model &&
     isDeepStrictEqual(actual.enabled_providers, expected.enabled_providers) &&
-    isDeepStrictEqual(object(actual.provider)?.opencode, expected.provider.opencode) &&
+    isDeepStrictEqual(object(actual.provider)?.[provider], expected.provider[provider]) &&
     object(object(actual.agent)?.title)?.disable === true
+}
+
+export function hasNativeOpenCodeFreeConfig(config, exact) {
+  return hasNativeOpenCodeScopedConfig(config, 'opencode', exact)
 }
 
 /** Read the single exact row from `opencode models <provider> --verbose`. */
@@ -48,12 +59,21 @@ export function openCodeCatalogModelIsFree(row) {
     [cost.input, cost.output, cache?.read ?? 0, cache?.write ?? 0].every((value) => value === 0)
 }
 
+function isNativeOpenCodeEndpoint(row, provider, exact, endpoint) {
+  const api = object(row?.api)
+  return row?.id === exact && row.providerID === provider && row.status === 'active' &&
+    api?.id === exact && api.url === endpoint && api.npm === '@ai-sdk/openai-compatible' &&
+    fields(object(row.headers), []) && fields(object(row.options), [])
+}
+
 /** The effective native route must be OpenCode's own keyless chat endpoint. */
 export function isNativeOpenCodeFreeModel(row, exact) {
-  const api = object(row?.api)
-  return row?.id === exact && row.providerID === 'opencode' && row.status === 'active' &&
-    api?.id === exact && api.url === OPENCODE_PUBLIC_CHAT_ENDPOINT && api.npm === '@ai-sdk/openai-compatible' &&
-    fields(object(row.headers), []) && fields(object(row.options), []) && openCodeCatalogModelIsFree(row)
+  return isNativeOpenCodeEndpoint(row, 'opencode', exact, OPENCODE_PUBLIC_CHAT_ENDPOINT) && openCodeCatalogModelIsFree(row)
+}
+
+/** A plan key or provider name alone cannot attest a substituted API endpoint. */
+export function isNativeOpenCodeZaiPlanModel(row, exact) {
+  return isNativeOpenCodeEndpoint(row, OPENCODE_ZAI_PLAN_PROVIDER, exact, OPENCODE_ZAI_PLAN_ENDPOINT)
 }
 
 /** A bundled zero rate alone cannot authorize a turn after its model is retired. */
