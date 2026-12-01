@@ -6,7 +6,7 @@ import { join, posix, resolve } from 'node:path'
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import type { JailSpec } from '../jail/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
-import { nativeOpenCodeFreeConfig } from '../opencode-native-catalog.mjs'
+import { nativeOpenCodeScopedConfig, OPENCODE_ZAI_PLAN_PROVIDER } from '../opencode-native-catalog.mjs'
 import type {
   AgentProfile,
   AgentProfileModelHints,
@@ -185,13 +185,16 @@ export function provisionProfileWorkspace(
 const OPENCODE_PROFILE_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
 
 /** Bind before the effective-environment probe freezes the very same launch. */
-export function pinFreeOpenCodeTurn(req: ChatRequest, model: string | null, env: NodeJS.ProcessEnv): void {
-  if (!req.subscriptionAdmission || !model?.startsWith('opencode/')) return
+export function pinProtectedOpenCodeTurn(req: ChatRequest, model: string | null, env: NodeJS.ProcessEnv): void {
+  if (!req.subscriptionAdmission || !model) return
+  const [provider, exact, extra] = model.split('/')
+  if (!['opencode', OPENCODE_ZAI_PLAN_PROVIDER].includes(provider)) return
+  if (!exact || extra !== undefined) throw new BackendError('OpenCode requires one exact protected model', 'capability_denied')
   const parsed: unknown = JSON.parse(env[OPENCODE_PROFILE_CONFIG_ENV] ?? '{}')
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
     throw new BackendError('The native OpenCode config must be an object', 'capability_denied')
   const config = parsed as Record<string, unknown>
-  const pin = nativeOpenCodeFreeConfig(model.slice('opencode/'.length))
+  const pin = nativeOpenCodeScopedConfig(provider, exact)
   const value = JSON.stringify({
     ...config,
     ...pin,

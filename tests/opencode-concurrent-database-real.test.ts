@@ -1,12 +1,12 @@
 /** Real OpenCode SQLite and Linux filesystem jail; no provider or model is called. */
 import Database from 'better-sqlite3'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
-import { pinFreeOpenCodeTurn } from '../src/backends/profile-support.js'
+import { pinProtectedOpenCodeTurn } from '../src/backends/profile-support.js'
 import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
 import { hostSpawner } from '../src/executors/host.js'
@@ -78,13 +78,40 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await createNativeCatalog(config).admit(req, 'opencode', AbortSignal.timeout(30_000))
     await expect(req.subscriptionAdmission!.check({ cwd, model: req.model, env, executor: 'host' }))
       .rejects.toThrow('pin both primary and auxiliary work')
-    pinFreeOpenCodeTurn(req, freeModel!, env)
+    pinProtectedOpenCodeTurn(req, freeModel!, env)
     await req.subscriptionAdmission!.check({ cwd, model: req.model, env, executor: 'host' })
     req.subscriptionAdmission!.require()
     expect(existsSync(req.jailSpec!.root)).toBe(false)
     const started = await query(req, 'CREATE TABLE bridge_cold_admitted (value TEXT)')
     expect(started.code, started.stderr).toBe(0)
     expect(existsSync(database.OPENCODE_DB!)).toBe(true)
+  }, 90_000)
+
+  it('admits the native Z.ai Coding Plan only at the exact protected endpoint', async () => {
+    const isolated = join(root, 'zai-plan-admission')
+    const data = join(isolated, 'data', 'opencode'), configHome = join(isolated, 'config', 'opencode')
+    await Promise.all([mkdir(data, { recursive: true }), mkdir(configHome, { recursive: true })])
+    await writeFile(join(data, 'auth.json'), JSON.stringify({ 'zai-coding-plan': { type: 'api', key: 'test-plan-credential' } }), { mode: 0o600 })
+    const nativeModel = 'zai-coding-plan/glm-5.3-flash'
+    const req = { ...request('zai-admission'), model: `opencode/${nativeModel}` }
+    const env = {
+      HOME: isolated, PATH: process.env.PATH, LANG: 'C.UTF-8',
+      XDG_DATA_HOME: join(isolated, 'data'), XDG_CONFIG_HOME: join(isolated, 'config'),
+      XDG_CACHE_HOME: join(isolated, 'cache'), OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+    }
+    const config = loadConfig({ BRIDGE_BACKENDS: 'opencode', BRIDGE_SUBSCRIPTIONS_ONLY: '1', OPENCODE_BIN: BIN, BRIDGE_DATA_DIR: join(isolated, 'bridge') })
+    const catalog = createNativeCatalog(config)
+    await catalog.admit(req, 'opencode', AbortSignal.timeout(45_000))
+    const check = (environment: NodeJS.ProcessEnv) => req.subscriptionAdmission!.check({ cwd, model: req.model, env: environment, executor: 'host' })
+    await expect(check(env)).rejects.toThrow('pin both primary and auxiliary work')
+    pinProtectedOpenCodeTurn(req, nativeModel, env)
+    await check(env)
+    req.subscriptionAdmission!.require()
+    await expect(check({ ...env, ZAI_API_KEY: 'per-token-test-override' })).rejects.toThrow('native credential and exact endpoint')
+    await writeFile(join(configHome, 'opencode.json'), JSON.stringify({
+      provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
+    }))
+    await expect(check(env)).rejects.toMatchObject({ type: 'subscription_required' })
   }, 90_000)
 
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {

@@ -7,7 +7,7 @@ import type { ChatRequest, NativeSession } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
 import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec } from './opencode.js'
-import { admitNativeSubscription, pinFreeOpenCodeTurn, profileExecutionIdentity, provisionProfileWorkspace, resolveAgentProfile,
+import { admitNativeSubscription, pinProtectedOpenCodeTurn, profileExecutionIdentity, provisionProfileWorkspace, resolveAgentProfile,
   resolveRequestedReasoningEffort } from './profile-support.js'
 import { materializeMcpServersForOpencode, resolveMcpServers } from './profile-mcp.js'
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
@@ -91,7 +91,7 @@ export async function startOpencodeNativeSession(
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
     }
-    pinFreeOpenCodeTurn(req, spec, env)
+    pinProtectedOpenCodeTurn(req, spec, env)
     const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
     const invocation = { env, args, envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS, flags: provisioned.flags,
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }

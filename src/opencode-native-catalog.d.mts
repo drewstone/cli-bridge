@@ -12,3 +12,8 @@ export interface NativeOpenCodeFreeConfig {
 }
 export function nativeOpenCodeFreeConfig(exact: string): NativeOpenCodeFreeConfig;
 export function hasNativeOpenCodeFreeConfig(config: unknown, exact: string): boolean;
+export const OPENCODE_ZAI_PLAN_PROVIDER: 'zai-coding-plan';
+export const OPENCODE_ZAI_PLAN_ENDPOINT: string;
+export function isNativeOpenCodeZaiPlanModel(row: Record<string, unknown> | undefined, exact: string): boolean;
+export function nativeOpenCodeScopedConfig(provider: string, exact: string): NativeOpenCodeFreeConfig;
+export function hasNativeOpenCodeScopedConfig(config: unknown, provider: string, exact: string): boolean;

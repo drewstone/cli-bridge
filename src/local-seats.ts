@@ -8,7 +8,7 @@ import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
-import { isNativeOpenCodeFreeModel, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
+import { isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
 
 export interface LocalSeat {
   harness: typeof localHarnesses[number][1]
@@ -28,7 +28,7 @@ export interface LocalSeat {
  * Native provider ids of flat-rate coding plans that a subscription pays for and a plan key authenticates.
  * Their per-token API siblings (`zai`, `moonshotai`) are other providers. Named here, never inferred from a key.
  */
-const PLAN_KEYED_PROVIDERS: ReadonlySet<string> = new Set(['zai-coding-plan', 'kimi-for-coding'])
+const PLAN_KEYED_PROVIDERS: ReadonlySet<string> = new Set([OPENCODE_ZAI_PLAN_PROVIDER, 'kimi-for-coding'])
 
 export interface LocalSeatOptions {
   cwd?: string
@@ -156,9 +156,13 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   if (mode === 'api_key' && PLAN_KEYED_PROVIDERS.has(provider)) {
     Object.assign(seat, { authMode: 'subscription', credential: 'plan_key' })
     // `--pure`: the turn's config loads Bridge plugins, whose cold start outlasts the probe timeout.
-    const listed = await probe(['models', provider, '--pure'])
+    const verifyEndpoint = provider === OPENCODE_ZAI_PLAN_PROVIDER && model !== undefined
+    const listed = await probe(['models', provider, '--pure', ...(verifyEndpoint ? ['--verbose'] : [])])
     const ids = listed.stdout.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '').split('\n').map((line) => line.trim())
-    if (listed.code === 0 && ids.some((id) => model ? id === `${provider}/${model}` : id.startsWith(`${provider}/`)))
+    const admitted = verifyEndpoint
+      ? isNativeOpenCodeZaiPlanModel(readOpenCodeCatalogModel(listed.stdout, provider, model), model)
+      : ids.some((id) => model ? id === `${provider}/${model}` : id.startsWith(`${provider}/`))
+    if (listed.code === 0 && admitted)
       Object.assign(seat, { status: 'authenticated', source: 'native_catalog', fix: `opencode models ${provider} --pure` })
   }
   // With no stored credential, OpenCode can still serve a model its own catalog prices at zero
