@@ -51,6 +51,20 @@ export function newRunnerWatch(): RunnerWatch {
   return { openTools: new Map(), drained: false }
 }
 
+/** Temporary mounts and argument rewrites belong to the one process that registers them. */
+async function* runWithAttemptJail(
+  backend: NativeResumeBackend, req: ChatRequest, session: SessionRecord | null, signal: AbortSignal, watch: RunnerWatch,
+): AsyncIterable<ChatDelta> {
+  const baseJail = req.jailSpec
+  if (baseJail) req.jailSpec = { ...baseJail }
+  try {
+    // Keep the request itself so the backend can publish the materialization receipt.
+    yield* backend.runRunner(req, session, signal, watch)
+  } finally {
+    req.jailSpec = baseJail
+  }
+}
+
 /**
  * The retained record of a started runner, which a restarted bridge reads to kill
  * and drain it. It keeps the turn's role:system texts, chunked under the retained-string bound.
@@ -75,7 +89,7 @@ export async function* chatContinuing(
 ): AsyncIterable<ChatDelta> {
   const watch = newRunnerWatch()
   try {
-    yield* backend.runRunner(req, session, signal, watch)
+    yield* runWithAttemptJail(backend, req, session, signal, watch)
   } catch (error) {
     if (signal.aborted || !watch.exit || !watch.drained || !watch.nativeSessionId || watch.pid === undefined) throw error
     yield* continueTurn(backend, req, session,
@@ -132,7 +146,7 @@ export async function* continueTurn(
   const watch = newRunnerWatch()
   watch.lastActivityCall = interruption.lastActivityCall
   watch.textBounded = interruption.textBounded
-  for await (const delta of backend.runRunner(resumed, resumedSession, signal, watch)) {
+  for await (const delta of runWithAttemptJail(backend, resumed, resumedSession, signal, watch)) {
     yield { ...delta,
       ...(delta.tool_calls ? { tool_calls: delta.tool_calls.map((call) => ({ ...call, id: own(call.id) })) } : {}),
       ...(delta.tool_results ? { tool_results: delta.tool_results.map((result) => ({ ...result, id: own(result.id) })) } : {}) }
