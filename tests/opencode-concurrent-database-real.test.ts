@@ -134,13 +134,19 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
       expect(native.model).toBe(nativeModel)
       expect(native.enabled_providers).toEqual(['zai-coding-plan'])
       expect(existsSync(join(launch.jail.root, '.local/share/opencode/auth.json'))).toBe(false)
-      const { baseURL, apiKey } = native.provider['zai-coding-plan'].options
+      const { baseURL } = native.provider['zai-coding-plan'].options
       expect(baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
-      const wrongModel = await fetch(`${baseURL}/chat/completions`, { method: 'POST',
-        headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'different-model' }), signal: AbortSignal.timeout(3_000) })
-      expect(wrongModel.status).toBe(403)
-      await wrongModel.body?.cancel()
+      // Debug config redacts credentials. Make the real jailed client use its own scoped config.
+      const probe = `const { baseURL, apiKey } = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).provider['zai-coding-plan'].options;
+        fetch(baseURL + '/chat/completions', { method: 'POST',
+          headers: { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'different-model' }), signal: AbortSignal.timeout(5000) })
+          .then(response => { process.stdout.write(String(response.status)); return response.body?.cancel() })
+          .catch(() => { process.exitCode = 1 })`
+      const wrongModel = await processResult(await hostSpawner(process.execPath, ['--eval', probe],
+        { cwd, jail: launch.jail, stdio: ['ignore', 'pipe', 'pipe'], env: launch.env }))
+      expect(wrongModel.code, wrongModel.stderr).toBe(0)
+      expect(wrongModel.stdout).toBe('403')
     } finally { await launch.close() }
     await writeFile(join(configHome, 'opencode.json'), JSON.stringify({
       provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
