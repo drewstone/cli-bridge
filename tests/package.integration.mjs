@@ -38,6 +38,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   await writeFile(join(root, 'consumer.mts'), `
     import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from 'cli-bridge';
     import { detectLocalSeats, type LocalSeat } from 'cli-bridge/native-seats';
+    import { openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from 'cli-bridge/opencode-native-catalog';
     import { HubClient } from '@tangle-network/hub-sdk';
     const config = { ...loadConfig({ BRIDGE_DATA_DIR: './state', BRIDGE_BACKENDS: '' }), port: 0 };
     const run = async (): Promise<BridgeServer> => startServer({ config, cwd: process.cwd(), handleSignals: false, quiet: true,
@@ -47,6 +48,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     void run;
     const seats: Promise<LocalSeat[]> = detectLocalSeats({ config });
     void seats;
+    const zeroPrice: boolean = openCodeCatalogModelIsFree(readOpenCodeCatalogModel('', 'opencode', 'example'));
+    void zeroPrice;
     const options: LocalModelOptions = { config, cwd: process.cwd() };
     const catalog: Promise<ModelEntry[]> = listLocalModels(options);
     void catalog;
@@ -67,8 +70,17 @@ test('packed production install embeds isolated HTTP services and runs the exist
     import { join } from 'node:path';
     import { loadConfig, startServer, detectLocalSeats as rootSeatProbe, listLocalModels } from 'cli-bridge';
     import { detectLocalSeats } from 'cli-bridge/native-seats';
+    import { openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from 'cli-bridge/opencode-native-catalog';
     import { HubClient } from '@tangle-network/hub-sdk';
     const bearer = randomBytes(32).toString('hex');
+    const model = 'opencode/example';
+    const catalog = (cost) => model + '\\n' + JSON.stringify({ cost }, null, 2) + '\\n';
+    const free = (output) => openCodeCatalogModelIsFree(readOpenCodeCatalogModel(output, 'opencode', 'example'));
+    const zero = catalog({ input: 0, output: 0, cache: { read: 0, write: 0 } });
+    assert.equal(free(zero), true);
+    assert.equal(free(catalog({ input: 0, output: 0, cache: { read: 0.01 } })), false);
+    assert.equal(free(catalog({ input: 0, output: 0, highContext: { input: 1 } })), false);
+    assert.equal(free(zero + zero), false);
     const events = ['SIGINT', 'SIGTERM', 'exit', 'uncaughtException', 'unhandledRejection'];
     const before = events.map((event) => process.listeners(event));
     const open = (directory, port = 0) => startServer({ config: { ...loadConfig({
