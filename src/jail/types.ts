@@ -82,10 +82,17 @@ export interface JailAuthSource {
 }
 
 /** Host-visible native state observed where the executor applies the real launch mapping. */
-export interface EffectiveNativeStore {
+interface EffectiveHomeNativeStore {
   readonly harness: 'codex' | 'claude-code'
   readonly root: string
   readonly basis: 'host-jail' | 'host-environment'
+}
+
+export type EffectiveNativeStore = EffectiveHomeNativeStore | {
+  readonly harness: 'opencode'
+  readonly root: string
+  readonly basis: 'host-jail'
+  readonly database: string
 }
 
 export interface JailWrap {
