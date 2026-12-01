@@ -20,6 +20,7 @@ import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
+import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
 
@@ -49,11 +50,11 @@ export async function startOpencodeNativeSession(
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
   const profile = resolveAgentProfile(req, session) as { permissions?: Record<string, unknown>; tools?: Record<string, boolean> } | null
 
-  const cleanups: Array<() => void> = []
-  const cleanup = (): void => {
+  const cleanups: Array<() => void | Promise<void>> = []
+  const cleanup = async (): Promise<void> => {
     const failures: unknown[] = []
     for (const release of cleanups.splice(0).reverse()) {
-      try { release() } catch (error) { failures.push(error) }
+      try { await release() } catch (error) { failures.push(error) }
     }
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'opencode native session file cleanup failed')
@@ -84,7 +85,7 @@ export async function startOpencodeNativeSession(
     const socketPath = join(socketRoot.path, 's')
     const password = randomBytes(24).toString('hex')
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...opencodePlanParentEnv(req, spec),
       ...provisioned.env,
       ...opencodeDatabaseEnv(req, session),
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
@@ -97,14 +98,16 @@ export async function startOpencodeNativeSession(
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }
     await admitNativeSubscription(req, invocation)
     req.subscriptionAdmission?.require()
+    const codingPlan = await openCodeCodingPlanLaunch(req, spec, env)
+    if (codingPlan) cleanups.push(codingPlan.close)
     spawned = await options.spawner(process.execPath, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
       envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS,
       cwd,
-      env,
+      env: codingPlan?.env ?? env,
       ...(req.session_id ? { sessionId: req.session_id } : {}),
-      ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+      ...(req.jailSpec ? { jail: codingPlan?.jail ?? req.jailSpec } : {}),
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
@@ -142,7 +145,7 @@ export async function startOpencodeNativeSession(
       const owned = spawned
       await terminateSpawned(owned).finally(() => owned.release())
     }
-    if (!sessionOwnsFiles) cleanup()
+    if (!sessionOwnsFiles) await cleanup()
     throw error
   }
 }
