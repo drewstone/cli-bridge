@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
+import { pinFreeOpenCodeTurn } from '../src/backends/profile-support.js'
 import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
 import { hostSpawner } from '../src/executors/host.js'
@@ -75,6 +76,9 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     })
     expect(existsSync(req.jailSpec!.root)).toBe(false)
     await createNativeCatalog(config).admit(req, 'opencode', AbortSignal.timeout(30_000))
+    await expect(req.subscriptionAdmission!.check({ cwd, model: req.model, env, executor: 'host' }))
+      .rejects.toThrow('pin both primary and auxiliary work')
+    pinFreeOpenCodeTurn(req, freeModel!, env)
     await req.subscriptionAdmission!.check({ cwd, model: req.model, env, executor: 'host' })
     req.subscriptionAdmission!.require()
     expect(existsSync(req.jailSpec!.root)).toBe(false)

@@ -4,7 +4,8 @@ import { localHarnesses, type Config } from './config.js'
 import { detectLocalSeats, type LocalSeat } from './local-seats.js'
 import type { ModelEntry } from './model-entry.js'
 import { CLAUDE_SETTING_SOURCE_FLAGS } from './backends/claude.js'
-import { assertOpenCodePublicFreeModel, OPENCODE_PUBLIC_CHAT_ENDPOINT } from './opencode-native-catalog.mjs'
+import { assertOpenCodePublicFreeModel, hasNativeOpenCodeFreeConfig, OPENCODE_PUBLIC_CHAT_ENDPOINT } from './opencode-native-catalog.mjs'
+import { probeNativeStatus } from './lib/native-status.js'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
@@ -72,6 +73,15 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
               invocation.env.OPENCODE_MODEL_API_KEY ||
               (endpoint && endpoint.href !== OPENCODE_PUBLIC_CHAT_ENDPOINT))
             return refuse(facts, 'The free OpenCode route must use its keyless public endpoint.')
+          if (!hasNativeOpenCodeFreeConfig(invocation.env.OPENCODE_CONFIG_CONTENT, model))
+            return refuse(facts, 'OpenCode must pin both primary and auxiliary work to the exact keyless model.')
+          const effective = await probeNativeStatus(config.opencodeBin, ['debug', 'config', '--pure'], {
+            cwd: invocation.cwd, env: { ...invocation.env, OPENCODE_DB: ':memory:' }, timeoutMs: 10_000, signal,
+          })
+          if (signal.aborted)
+            throw new BackendError('The caller cancelled free OpenCode admission.', 'aborted', signal.reason, { providerDispatch: 'not_started' })
+          if (effective.code !== 0 || !hasNativeOpenCodeFreeConfig(effective.stdout, model))
+            return refuse(facts, 'OpenCode resolved a different native provider or auxiliary model.')
           try { await assertOpenCodePublicFreeModel(model, signal) } catch (error) {
             if (signal.aborted)
               throw new BackendError('The caller cancelled free OpenCode admission.', 'aborted', error, { providerDispatch: 'not_started' })

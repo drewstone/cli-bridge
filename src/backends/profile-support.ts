@@ -6,6 +6,7 @@ import { join, posix, resolve } from 'node:path'
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import type { JailSpec } from '../jail/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
+import { nativeOpenCodeFreeConfig } from '../opencode-native-catalog.mjs'
 import type {
   AgentProfile,
   AgentProfileModelHints,
@@ -182,6 +183,24 @@ export function provisionProfileWorkspace(
 
 /** The environment variable opencode merges as its final local config layer. */
 const OPENCODE_PROFILE_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
+
+/** Bind before the effective-environment probe freezes the very same launch. */
+export function pinFreeOpenCodeTurn(req: ChatRequest, model: string | null, env: NodeJS.ProcessEnv): void {
+  if (!req.subscriptionAdmission || !model?.startsWith('opencode/')) return
+  const parsed: unknown = JSON.parse(env[OPENCODE_PROFILE_CONFIG_ENV] ?? '{}')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new BackendError('The native OpenCode config must be an object', 'capability_denied')
+  const config = parsed as Record<string, unknown>
+  const pin = nativeOpenCodeFreeConfig(model.slice('opencode/'.length))
+  const value = JSON.stringify({
+    ...config,
+    ...pin,
+    provider: { ...config.provider as object, ...pin.provider },
+    agent: { ...config.agent as object, ...pin.agent },
+  })
+  if (exceedsHostEnvValueLimit(value)) throw new BackendError('The pinned OpenCode config exceeds the native environment limit', 'capability_denied')
+  env[OPENCODE_PROFILE_CONFIG_ENV] = value
+}
 
 /** Disable cwd opencode config/context, agents, skills, commands and tools while preserving global config.
  * Qualified through opencode debug config/agent; external skill directories have a separate control.
