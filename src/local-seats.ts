@@ -8,6 +8,7 @@ import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
+import { openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from './opencode-native-catalog.mjs'
 
 export interface LocalSeat {
   harness: typeof localHarnesses[number][1]
@@ -164,7 +165,7 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   // (`opencode/*-free` needs no login). That route spends nothing, so it is ready as a free route.
   if (mode === 'unknown' && model) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
-    if (listed.code === 0 && opencodeFreeModel(listed.stdout, provider, model))
+    if (listed.code === 0 && openCodeCatalogModelIsFree(readOpenCodeCatalogModel(listed.stdout, provider, model)))
       Object.assign(seat, { provider, status: 'authenticated', authMode: 'free', source: 'native_catalog',
         fix: `opencode models ${provider} --verbose --pure` })
   }
@@ -235,21 +236,6 @@ function kimiPlanKey(entry: Record<string, unknown>): boolean {
   return entry.type === 'kimi' && entry.has_api_key === true && entry.status === 'connected'
     && !!endpoint && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash
     && `${endpoint.origin}${endpoint.pathname.replace(/\/+$/u, '')}` === KIMI_CODE_PLAN_ENDPOINT
-}
-
-/**
- * True when `opencode models <provider> --verbose` prices `<provider>/<model>` at zero for input,
- * output and cache. The command prints each model's id line, then its catalog entry as a JSON
- * object whose closing brace is the first unindented `}`. Anything unparsable is not free.
- */
-function opencodeFreeModel(output: string, provider: string, model: string): boolean {
-  const lines = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '').split('\n').map((line) => line.trimEnd())
-  const start = lines.indexOf(`${provider}/${model}`), end = start < 0 ? -1 : lines.indexOf('}', start + 1)
-  if (start < 0 || lines[start + 1] !== '{' || end < 0) return false
-  try {
-    const cost = object(object(JSON.parse(lines.slice(start + 1, end + 1).join('\n'))).cost), cache = object(cost.cache)
-    return [cost.input, cost.output, cache.read ?? 0, cache.write ?? 0].every((value) => value === 0)
-  } catch { return false }
 }
 
 /** Read Gemini's selected native auth mode without retrieving a key from its keychain. */
