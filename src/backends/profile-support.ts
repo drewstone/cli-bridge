@@ -188,7 +188,7 @@ const OPENCODE_PROFILE_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
 export function pinProtectedOpenCodeTurn(req: ChatRequest, model: string | null, env: NodeJS.ProcessEnv): void {
   if (!req.subscriptionAdmission || !model) return
   const [provider, exact, extra] = model.split('/')
-  if (!['opencode', OPENCODE_ZAI_PLAN_PROVIDER].includes(provider)) return
+  if (provider !== 'opencode' && provider !== OPENCODE_ZAI_PLAN_PROVIDER) return
   if (!exact || extra !== undefined) throw new BackendError('OpenCode requires one exact protected model', 'capability_denied')
   const parsed: unknown = JSON.parse(env[OPENCODE_PROFILE_CONFIG_ENV] ?? '{}')
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
