@@ -3,6 +3,7 @@ import { privateCopyRedactor } from './executors/raw-capture.js'
 import { preparePrivateMcp, type PrivateRunRedactionObserver } from './private-mcp.js'
 import { captureTerminalNativeFamily } from './executors/native-capture.js'
 import { createHostServiceBindings } from './host-services.js'
+import { hostRequestJail } from './jail/host-request.js'
 /**
  * cli-bridge server entry — Hono on Node.
  *
@@ -230,6 +231,10 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
   const retained = new RetainedSessionService({ store: sessions, registry, runs, changes,
+    prepareNativeCoordination: (request, backend) => {
+      request.jailSpec = hostRequestJail(request, backend, jailEnv)
+      return hostServices.prepareCoordination(request, backend, true)
+    },
     admitSubscription: async (request, backend, signal) => {
       await nativeCatalog.admit(request, backend, signal)
       await resolveProfileResources(request, resolveAgentProfile(request, null), backend, signal)

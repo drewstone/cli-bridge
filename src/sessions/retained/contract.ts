@@ -32,6 +32,7 @@ const retainedPiProcessControlEnvironmentNames = new Set([
 const retainedMetadataBehavioralKeys = new Set([
   'agent_profile',
   'mcp',
+  'runtime_attachments',
   'execution',
   'env',
   'context',
@@ -127,6 +128,8 @@ export const retainedPublicRecordSchema = z.custom<Record<string, unknown>>(
   { message: 'object exceeds retained request bounds' },
 )
 
+export const retainedRuntimeAttachmentsSchema = z.strictObject({ mcp: retainedPublicRecordSchema })
+
 const credentialAssignmentPattern = /^\s*([A-Za-z][A-Za-z0-9_-]{0,255})\s*[:=]\s*\S/u
 
 export type RetainedExecution = z.infer<typeof retainedExecutionSchema>
@@ -150,6 +153,13 @@ export function parseSafePublicRecord(value: unknown, label: string): Record<str
   if (credentialKey !== undefined) throw new Error(`${label} contains a credential-bearing key at ${credentialKey}`)
   if (containsSecretShapedValue(parsed.data)) throw new Error(`${label} contains a secret-shaped value`)
   return parsed.data
+}
+
+export function parseSafeRetainedRuntimeAttachments(value: unknown): { mcp: Record<string, unknown> } {
+  const { mcp } = retainedRuntimeAttachmentsSchema.parse(value)
+  return {
+    mcp: parseSafeRetainedMcp({ mcpServers: mcp }, 'runtime attachment MCP configuration').mcpServers as Record<string, unknown>,
+  }
 }
 
 /**
@@ -207,15 +217,19 @@ export function parseSafeRetainedMetadata(value: unknown): Record<string, unknow
   const mcp = source.mcp === undefined
     ? undefined
     : parseSafeRetainedMcp(source.mcp, 'retained metadata MCP configuration')
+  const attachments = source.runtime_attachments === undefined
+    ? undefined
+    : parseSafeRetainedRuntimeAttachments(source.runtime_attachments)
   if (profile !== undefined && !isBoundedJsonValue(profile)) {
     throw new Error('retained metadata exceeds retained request bounds')
   }
   const withoutProfile = Object.fromEntries(
-    Object.entries(source).filter(([key]) => key !== 'agent_profile' && key !== 'mcp'),
+    Object.entries(source).filter(([key]) => key !== 'agent_profile' && key !== 'mcp' && key !== 'runtime_attachments'),
   )
   const parsed = parseSafePublicRecord(withoutProfile, 'retained metadata')
   if (profile !== undefined) parsed.agent_profile = profile
   if (mcp !== undefined) parsed.mcp = mcp
+  if (attachments !== undefined) parsed.runtime_attachments = attachments
   return parsed
 }
 
