@@ -51,6 +51,7 @@ import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
+import { codexExecOutputSchema } from './codex.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
 import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { withResolvedResources } from '../profile-resources.js'
@@ -90,6 +91,8 @@ interface ClaudeStreamResult {
   session_id: string
   is_error?: boolean
   result?: string
+  /** Present when `claude --json-schema` constrained the turn. The analyst parses this value. */
+  structured_output?: unknown
   usage?: ClaudeNativeUsage
   total_cost_usd?: number
 }
@@ -414,6 +417,7 @@ export class ClaudeBackend implements Backend {
     if (mcpMaterialized) {
       registerJailReadable(req.jailSpec, dirname(mcpMaterialized.configPath))
     }
+    const findingsSchema = codexExecOutputSchema(req)
     const args = this.buildArgs(req, session, mode, mcpMaterialized, {
       userTextForArgv: userFitsInArgv ? userText : undefined,
       profilePrompt,
@@ -521,6 +525,8 @@ export class ClaudeBackend implements Backend {
       // becomes a `keepalive` ChatDelta that the SSE writer renders as
       // a numbered keepalive frame.
       const progressIntervalMs = Math.max(10, Number(process.env.CLAUDE_PROGRESS_MS ?? 30_000))
+      let schemaText = ''
+      let structuredCompletion: string | undefined
       for await (const event of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
         if (event.kind === 'progress') {
           yield { keepalive: { source: 'claude', elapsedMs: event.elapsedMs } }
@@ -555,7 +561,9 @@ export class ClaudeBackend implements Backend {
           const content = a.message?.content ?? []
           for (const block of content) {
             if (block.type === 'text') {
-              yield { content: a.isApiErrorMessage ? (apiError = sanitizeUpstreamErrorDetail(block.text)) : block.text }
+              const text = a.isApiErrorMessage ? (apiError = sanitizeUpstreamErrorDetail(block.text)) : block.text
+              if (a.isApiErrorMessage || findingsSchema === undefined) yield { content: text }
+              else schemaText += text
             } else if (block.type === 'tool_use') {
               // claude-code-cli emits `tool_use` for its own built-in
               // tools (Read, Bash, Edit, ToolSearch, ...) and for any
@@ -599,6 +607,8 @@ export class ClaudeBackend implements Backend {
           usage = claudeResultUsage(result) ?? usage
           if (result.is_error || result.subtype !== 'success')
             sawError ??= sanitizeUpstreamErrorDetail(result.result || apiError)
+          if (findingsSchema !== undefined && result.structured_output !== undefined && result.structured_output !== null)
+            structuredCompletion = JSON.stringify(result.structured_output)
           // The native result is provisional. Continue parsing trailing usage and errors.
           continue
         }
@@ -617,9 +627,13 @@ export class ClaudeBackend implements Backend {
       if (!terminal && closed.signal !== null) watch.exit = closed.signal
       await assertSuccessfulHarnessExit(spawned, 'claude', () => stderr.render())
       if (terminal) {
+        const schemaCompletion = structuredCompletion ?? (findingsSchema !== undefined && schemaText ? schemaText : undefined)
+        if (schemaCompletion) yield { content: schemaCompletion }
         yield {
           finish_reason: emittedAnyToolCall ? 'tool_calls' : 'stop',
-          ...(typeof terminal.result === 'string' ? { final_text: terminal.result } : {}),
+          ...(schemaCompletion !== undefined || typeof terminal.result === 'string'
+            ? { final_text: schemaCompletion ?? terminal.result }
+            : {}),
           internal_session_id: terminal.session_id ?? internalSessionId,
           ...nativeStore,
         }
@@ -802,6 +816,17 @@ export class ClaudeBackend implements Backend {
     const modelArg = this.extractModel(req.model)?.replace(/^anthropic\//u, '') ?? null
     if (modelArg) {
       args.push('--model', modelArg)
+    }
+
+    // The same profile field Codex passes to `exec --output-schema`. Claude
+    // Code constrains the turn with `--json-schema`; the inner schema is the
+    // argument, and a prose result stays prose for the analyst to reject.
+    const findingsSchema = codexExecOutputSchema(req)
+    if (findingsSchema !== undefined) {
+      const schemaArg = JSON.stringify(findingsSchema)
+      if (Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
+        throw new BackendError('Claude findings schema exceeds the argument limit', 'not_configured')
+      args.push('--json-schema', schemaArg)
     }
 
     return args
