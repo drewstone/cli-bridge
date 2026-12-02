@@ -161,6 +161,7 @@ describe('CodexBackend tool-call translation', () => {
     const backend = new CodexBackend({ bin: 'codex', timeoutMs: 5_000, spawner })
     await collect(backend.chat({
       ...request(),
+      model: 'codex/gpt-6.2-astra',
       agent_profile: {
         name: 'trace analyst',
         harness: 'codex',
