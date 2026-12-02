@@ -893,7 +893,7 @@ Embedded hosts may pass `startServer({ mcpSecrets: { get: async key => /* host v
 Declare references in `agent_profile.mcp.<name>.env` or `.headers` as
 `{ "kind": "secret-ref", "key": "tool-account", "format": "bearer" }` (omit `format`
 for raw values). The HTTP API accepts references only; it cannot install a resolver.
-Claude and Codex local execution resolve these references into private temporary
+Claude, Codex, and OpenCode local execution resolve these references into private temporary
 configs, removed after the turn. Missing bindings, sandbox execution, other backends,
 and references in argv fail before dispatch. Native stdout/stderr are filtered for
 exact admitted credential bytes before parsing, durable deltas, and raw capture;

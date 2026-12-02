@@ -71,7 +71,7 @@ export async function startOpencodeNativeSession(
     }
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools, req.session_id)
+      profile?.permissions, profile?.tools)
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))

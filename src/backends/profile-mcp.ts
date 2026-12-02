@@ -28,6 +28,7 @@ import { RUNTIME_COORDINATION_ENV_NAME } from '../sessions/retained/contract.js'
 import { resolveAgentProfile, requireMaterializationCwd } from './profile-support.js'
 import { privateMcpCredentials, resolvePrivateMcpValue } from '../private-mcp.js'
 import { privateHostServiceMcp } from '../host-services.js'
+import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 
 export function resolveMcpServers(
   req: ChatRequest,
@@ -105,7 +106,7 @@ export function resolveMcpServers(
  * server spawn needs.
  *
  * Public values pass through unchanged. A trusted embedded host may resolve env/header
- * references through its secret provider into private Claude/Codex configs; unresolved
+ * references through its secret provider into a supported private harness config; unresolved
  * references are refused. Runtime coordination headers use their separate in-memory bearer.
  *
  * `args` is refused for a second, stronger reason: those strings become the MCP server's argv,
@@ -883,7 +884,6 @@ export function materializeMcpServersForOpencode(
   specs: Record<string, McpServerSpec> | null,
   callerPermissions?: Record<string, unknown> | null,
   profileTools?: Record<string, boolean> | null,
-  sessionId?: string,
 ): MaterializedMcpConfig {
   const opencodeMcp: Record<string,
     | { type: 'local'; command: string[]; environment?: Record<string, string>; enabled?: boolean; timeout?: number }
@@ -912,7 +912,6 @@ export function materializeMcpServersForOpencode(
   }
   const serverNames = Object.keys(opencodeMcp)
 
-  const dir = privateRunDir('opencode', sessionId)
   // Headless benchmark and automation runs must never block on an
   // interactive permission prompt, so every tool defaults to `allow`.
   const headlessPermission: Record<string, 'allow' | 'ask' | 'deny'> = {
@@ -950,21 +949,20 @@ export function materializeMcpServersForOpencode(
       }
     }
   }
-  let configPath: string
+  const root = createPrivateTemporaryRoot(tmpdir(), '.cli-bridge-opencode-mcp-')
+  const cleanup = () => {
+    try { root.cleanup() } catch { /* The startup reaper retries the registered root. */ }
+  }
   try {
-    configPath = writePrivateJson(dir, 'opencode.json', {
+    const configPath = writePrivateJson(root.path, 'opencode.json', {
       $schema: 'https://opencode.ai/config.json',
       permission: headlessPermission,
       mcp: opencodeMcp,
     })
+    return { configPath, serverNames, cleanup }
   } catch (error) {
-    rmSync(dir, { recursive: true, force: true })
+    cleanup()
     throw error
-  }
-  return {
-    configPath,
-    serverNames,
-    cleanup: cleanupDir(dir),
   }
 }
 

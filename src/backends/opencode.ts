@@ -220,7 +220,6 @@ export class OpencodeBackend implements NativeSessionBackend {
         resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }),
         profileForControls?.permissions,
         profileForControls?.tools,
-        req.session_id,
       )
     } catch (error) {
       provisioned.cleanup?.()

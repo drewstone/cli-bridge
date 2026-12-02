@@ -7,6 +7,7 @@ import { RUNTIME_COORDINATION_ENV_NAME } from './sessions/retained/contract.js'
 // A cloned request retains its attachment identity. Neither the values nor the provider enter JSON.
 const credentials = new WeakMap<object, Map<string, string>>()
 const protectedValues = new WeakMap<object, Set<string>>()
+const privateMcpBackends = new Set(['claude', 'claude-code', 'codex', 'opencode'])
 
 export function privateMcpCredentials(request: ChatRequest): ReadonlyMap<string, string> | undefined {
   return request.runtime_attachments && credentials.get(request.runtime_attachments)
@@ -40,7 +41,7 @@ export function protectExecutionValues(request: ChatRequest, values: readonly st
   }
 }
 
-/** Resolve only declared MCP references for an embedded host's private Claude/Codex config. */
+/** Resolve only declared MCP references into a supported harness's private local config. */
 export async function preparePrivateMcp(
   request: ChatRequest,
   provider: AgentProfileSecretProvider | undefined,
@@ -66,8 +67,8 @@ export async function preparePrivateMcp(
   }
   if (!references.size) return
   if (!provider) throw new BackendError('This Bridge has no host-owned MCP secret provider', 'not_configured')
-  if (!['claude', 'claude-code', 'codex'].includes(backend) || request.execution?.kind === 'sandbox')
-    throw new BackendError(`Private MCP credentials require a local Claude or Codex private config; backend ${JSON.stringify(backend)} is unsupported`, 'not_configured')
+  if (!privateMcpBackends.has(backend) || request.execution?.kind === 'sandbox')
+    throw new BackendError(`Private MCP credentials require a local Claude, Codex, or OpenCode private config; backend ${JSON.stringify(backend)} is unsupported for this execution`, 'not_configured')
   const values = new Map<string, string>()
   for (const [key, { header }] of references) {
     signal.throwIfAborted()
@@ -91,7 +92,7 @@ export function resolvePrivateMcpValue(
   destination?: { backend: string; privateMcpConfig: boolean; secrets?: ReadonlyMap<string, string> },
 ): string | undefined {
   if (value?.kind !== 'secret-ref' || !destination?.secrets?.has(value.key)) return
-  if (!destination.privateMcpConfig || !['claude', 'claude-code', 'codex'].includes(destination.backend))
+  if (!destination.privateMcpConfig || !privateMcpBackends.has(destination.backend))
     throw new BackendError('MCP credentials cannot be written to a nonprivate backend config', 'parse_error')
   const raw = destination.secrets.get(value.key)!
   return value.format === 'bearer' ? `Bearer ${raw}` : raw
