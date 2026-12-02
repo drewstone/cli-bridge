@@ -32,13 +32,16 @@ test('packed production install embeds isolated HTTP services and runs the exist
   const packed = JSON.parse((await command(npm, ['pack', '--ignore-scripts', '--json', '--pack-destination', root], source)).stdout)[0]
   await writeFile(join(root, 'package.json'), '{"private":true,"type":"module"}\n')
   await command(npm, ['install', '--omit=dev', '--no-audit', '--no-fund', '--package-lock=false', join(root, packed.filename)], root)
-  const manifest = JSON.parse(await readFile(join(root, 'node_modules/cli-bridge/package.json'), 'utf8'))
+  const manifest = JSON.parse(await readFile(join(root, 'node_modules/@tangle-network/cli-bridge/package.json'), 'utf8'))
+  assert.equal(packed.name, '@tangle-network/cli-bridge')
+  assert.equal(manifest.repository.url, 'git+https://github.com/drewstone/cli-bridge.git', 'npm provenance binds this exact repository')
+  assert.ok(packed.files.some((file) => file.path === manifest.bin['cli-bridge'].replace(/^\.\//, '')), 'the binary ships in the tarball')
   assert.ok(manifest.dependencies.tsx, 'the existing loader must be installed in production')
   assert.equal(manifest.devDependencies?.tsx, undefined)
   await writeFile(join(root, 'consumer.mts'), `
-    import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from 'cli-bridge';
-    import { detectLocalSeats, type LocalSeat } from 'cli-bridge/native-seats';
-    import { assertOpenCodePublicFreeModel, isNativeOpenCodeFreeModel, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from 'cli-bridge/opencode-native-catalog';
+    import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from '@tangle-network/cli-bridge';
+    import { detectLocalSeats, type LocalSeat } from '@tangle-network/cli-bridge/native-seats';
+    import { assertOpenCodePublicFreeModel, isNativeOpenCodeFreeModel, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from '@tangle-network/cli-bridge/opencode-native-catalog';
     import { HubClient } from '@tangle-network/hub-sdk';
     const config = { ...loadConfig({ BRIDGE_DATA_DIR: './state', BRIDGE_BACKENDS: '' }), port: 0 };
     const run = async (): Promise<BridgeServer> => startServer({ config, cwd: process.cwd(), handleSignals: false, quiet: true,
@@ -71,9 +74,9 @@ test('packed production install embeds isolated HTTP services and runs the exist
     import { createServer } from 'node:net';
     import { once } from 'node:events';
     import { join } from 'node:path';
-    import { loadConfig, startServer, detectLocalSeats as rootSeatProbe, listLocalModels } from 'cli-bridge';
-    import { detectLocalSeats } from 'cli-bridge/native-seats';
-    import { isNativeOpenCodeFreeModel, OPENCODE_PUBLIC_CHAT_ENDPOINT, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from 'cli-bridge/opencode-native-catalog';
+    import { loadConfig, startServer, detectLocalSeats as rootSeatProbe, listLocalModels } from '@tangle-network/cli-bridge';
+    import { detectLocalSeats } from '@tangle-network/cli-bridge/native-seats';
+    import { isNativeOpenCodeFreeModel, OPENCODE_PUBLIC_CHAT_ENDPOINT, openCodeCatalogModelIsFree, readOpenCodeCatalogModel } from '@tangle-network/cli-bridge/opencode-native-catalog';
     import { HubClient } from '@tangle-network/hub-sdk';
     const bearer = randomBytes(32).toString('hex');
     const model = 'opencode/example';
@@ -200,7 +203,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   const port = listener.address().port
   await new Promise((accept, reject) => listener.close((error) => error ? reject(error) : accept()))
   const state = join(root, 'standalone')
-  const inventory = await execute(process.execPath, [join(root, 'node_modules/cli-bridge', manifest.bin['cli-bridge']), '--seats', '--json'], {
+  const inventory = await execute(process.execPath, [join(root, 'node_modules/@tangle-network/cli-bridge', manifest.bin['cli-bridge']), '--seats', '--json'], {
     cwd: root, timeout: 30_000, maxBuffer: 65536,
     env: { ...process.env, BRIDGE_DATA_DIR: state, ...Object.fromEntries(
       Object.keys(nativeHarnesses).map((name) => [name.toUpperCase() + '_BIN', join(root, 'missing-' + name)]),
@@ -209,7 +212,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   const seats = JSON.parse(inventory.stdout)
   assert.deepEqual(seats.map((seat) => seat.harness).sort(), Object.values(nativeHarnesses).sort())
   assert.ok(seats.every((seat) => seat.status === 'missing'))
-  const child = spawn(process.execPath, [join(root, 'node_modules/cli-bridge', manifest.bin['cli-bridge'])], {
+  const child = spawn(process.execPath, [join(root, 'node_modules/@tangle-network/cli-bridge', manifest.bin['cli-bridge'])], {
     cwd: root, env: { ...process.env, BRIDGE_DATA_DIR: state, BRIDGE_BACKENDS: '',
       BRIDGE_PORT: String(port), BRIDGE_HOST: '127.0.0.1', BRIDGE_TRACE: 'off',
       BRIDGE_ASYNC_DURABLE_WRITES: 'true' }, stdio: ['ignore', 'pipe', 'pipe'],

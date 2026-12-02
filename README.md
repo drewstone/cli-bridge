@@ -17,12 +17,14 @@ Supported backends:
 
 Personal productivity tool. Single-user by default. Loopback-only by default. No ambition to be a shared proxy.
 
-Install a reviewed source revision with `npm install https://github.com/drewstone/cli-bridge/archive/<commit>.tar.gz`;
-the npm registry package named `cli-bridge` belongs to another project. The artifact
+Install the published package with `npm install --global @tangle-network/cli-bridge`.
+To run a specific reviewed commit instead, install its source tarball with
+`npm install https://github.com/drewstone/cli-bridge/archive/<commit>.tar.gz`.
+The unscoped npm package `cli-bridge` belongs to another project. The package
 includes the existing TypeScript server and its runtime loader, so it needs no
-repository build or development dependencies. `cli-bridge` starts the normal server.
+repository build or development dependencies. The `cli-bridge` command starts the normal server.
 
-Applications may import `{ loadConfig, startServer }` from `cli-bridge` and call
+Applications may import `{ loadConfig, startServer }` from `@tangle-network/cli-bridge` and call
 `await startServer({ config: { ...loadConfig(env), port: 0 }, cwd: workspace, handleSignals: false, quiet: true })`.
 `cwd` pins baseline model discovery to that workspace and the backend's default settings policy. Fresh admission uses each final invocation's cwd, environment and flags.
 The returned `{ url, close }` is ready to serve; `await close()` stops only that
@@ -125,7 +127,16 @@ without verified subscription admission.
 
 Local Beelink gate (set `TOUCHED_INTEGRATION_TEST` to the affected integration test file; the gate installs from the frozen pnpm lockfile): `beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'pnpm typecheck && pnpm exec vitest run "$1"' _ "${TOUCHED_INTEGRATION_TEST:?set touched integration test path}"`. Live inference still runs locally through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
 
-## Install
+## Releasing
+
+`.github/workflows/publish.yml` publishes `@tangle-network/cli-bridge` to npm through trusted publishing, with provenance.
+1. Bump `version` in `package.json` in a pull request and merge it.
+2. Tag the merge commit on `main` as `v<version>` and push the tag: `git tag v0.3.1 <merge sha> && git push origin v0.3.1`.
+3. The workflow installs from the frozen lockfile, runs `pnpm typecheck` and `pnpm test:package`, refuses a tag that does not equal `v` plus the `package.json` version, and runs `npm publish --provenance`.
+
+The workflow holds no npm token. npm accepts its publish only while the package's trusted publisher on npmjs.com names this repository and `publish.yml`.
+
+## Install from source
 
 ```bash
 git clone https://github.com/drewstone/cli-bridge.git
