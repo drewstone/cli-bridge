@@ -96,6 +96,7 @@ export interface ClaudeNativeUsage {
 }
 
 const MAX_UPSTREAM_ERROR_DETAIL_CHARS = 512
+export const CLAUDE_ARGV_LIMIT_BYTES = 120 * 1024
 
 /** Claude Code computes this amount locally from token prices, not a billing receipt.
  * https://code.claude.com/docs/en/costs#using-the-usage-command */
@@ -324,8 +325,7 @@ export class ClaudeBackend implements Backend {
 
     const stdinInput = this.composeStdinInput(req, session, profilePrompt)
     const userText = stdinInput.messages[0]?.content ?? ''
-    const PROMPT_ARGV_LIMIT = 120 * 1024
-    const userFitsInArgv = Buffer.byteLength(userText, 'utf8') <= PROMPT_ARGV_LIMIT
+    const userFitsInArgv = Buffer.byteLength(userText, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
 
     // Materialize MCP servers (if any) into a temp config file BEFORE
     // building args — buildArgs needs the path. Tracked so we can clean
@@ -663,8 +663,7 @@ export class ClaudeBackend implements Backend {
     ].filter((value): value is string => Boolean(value))
     if (systemBlocks.length > 0) {
       const merged = systemBlocks.join('\n\n')
-      const APPEND_LIMIT = 120 * 1024
-      if (Buffer.byteLength(merged, 'utf8') <= APPEND_LIMIT) {
+      if (Buffer.byteLength(merged, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES) {
         args.push('--append-system-prompt', merged)
       }
     }
@@ -793,12 +792,10 @@ export class ClaudeBackend implements Backend {
 
     // Mirror of `buildArgs`'s decision: if system content fits the
     // argv cap, it lives in --append-system-prompt and stdin gets
-    // ONLY userText. Otherwise wrap (fallback). Keep the threshold
-    // in lock-step with `APPEND_LIMIT` in buildArgs.
-    const APPEND_LIMIT = 120 * 1024
+    // ONLY userText. Otherwise wrap (fallback).
     const systemMerged = systemBlocks.join('\n\n')
     const systemFitsInArgv = systemBlocks.length === 0
-      || Buffer.byteLength(systemMerged, 'utf8') <= APPEND_LIMIT
+      || Buffer.byteLength(systemMerged, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
     const content = systemFitsInArgv
       ? userText
       : `[SYSTEM INSTRUCTIONS]\n${systemMerged}\n\n[USER]\n${userText}`

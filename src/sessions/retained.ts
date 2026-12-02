@@ -7,6 +7,7 @@
  */
 
 import {
+  agentOutputSchema,
   AgentEnvironmentCapabilitiesSchema,
   canonicalCandidateDigest,
   type AgentEnvironmentCapabilities,
@@ -217,6 +218,22 @@ export class RetainedSessionService {
       healthProbeTimeoutMs: this.healthProbeTimeoutMs,
       signal,
     })
+    if (providerOptions?.outputSchema !== undefined) {
+      if (!agentOutputSchema.safeParse(providerOptions.outputSchema).success) {
+        throw new RetainedSessionError(
+          'retained outputSchema must be a bounded JSON object schema',
+          400,
+          'invalid_request_error',
+        )
+      }
+      if (capabilities.structuredOutput?.jsonSchema !== true) {
+        throw new RetainedSessionError(
+          'this retained backend does not enforce a native JSON schema',
+          501,
+          'capability_denied',
+        )
+      }
+    }
     const mode = input.mode ?? 'byob'
     if (!backend.nativeModes.includes(mode)) {
       throw new RetainedSessionError(

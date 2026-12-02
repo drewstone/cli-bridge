@@ -49,6 +49,7 @@ export class ClaudeNativeSession implements NativeSession {
     private readonly sessionId: string,
     private readonly ackTimeoutMs: number,
     cleanup: () => void,
+    readonly outputSchemaDigest?: string,
   ) {
     this.life = new NativeChild(spawned, {
       names: { process: 'claude', session: 'claude native session' },

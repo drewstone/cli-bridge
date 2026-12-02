@@ -21,6 +21,8 @@ const stub = String.raw`
 const fs = require('node:fs'), path = require('node:path'), readline = require('node:readline')
 if (process.argv.includes('--version')) { console.log('2.1.326 (Claude Code)'); process.exit(0) }
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+const schemaIndex = process.argv.indexOf('--json-schema')
+const schema = schemaIndex < 0 ? null : JSON.parse(process.argv[schemaIndex + 1])
 const session = '00000000-0000-4000-8000-000000000372'
 let pending = null, n = 0
 emit({ type: 'system', subtype: 'init', session_id: session, model: 'claude-sonnet' })
@@ -40,9 +42,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const allowed = message.response.subtype === 'success' && message.response.response.behavior === 'allow'
     if (allowed) fs.writeFileSync(path.join(process.cwd(), pending.file), 'written')
     const text = allowed ? 'WROTE' : 'REFUSED'
+    const structured = schema?.properties?.written?.type === 'boolean' && pending.file !== 'missing-schema-output'
+      ? { structured_output: pending.file === 'invalid-schema-output' ? [] : { written: allowed } } : {}
     emit({ type: 'assistant', uuid: 'a-' + n, message: { id: 'm-' + n, model: 'claude-sonnet', content: [{ type: 'text', text }] } })
     emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false,
-      usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0 })
+      usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0, ...structured })
     pending = null
   }
 })
@@ -128,11 +132,12 @@ describe('retained Claude session: who answers a permission prompt', () => {
     for (const id of open.splice(0)) await call(`/v1/sessions/${id}/close`, {})
   })
 
-  const session = async (policy?: string) => {
+  const session = async (policy?: string, providerOptions?: Record<string, unknown>) => {
     const id = `permission-policy-${++counter}`
     open.push(id)
     const cwd = await mkdtemp(join(root, 'work-'))
-    const created = await call('/v1/sessions', { id, model: MODEL, cwd, ...(policy ? { interaction_policy: policy } : {}) })
+    const created = await call('/v1/sessions', { id, model: MODEL, cwd, ...(policy ? { interaction_policy: policy } : {}),
+      ...(providerOptions ? { provider_options: providerOptions } : {}) })
     expect(created.status, await created.clone().text()).toBeLessThan(300)
     return { id, cwd }
   }
@@ -152,7 +157,35 @@ describe('retained Claude session: who answers a permission prompt', () => {
   it('advertises Claude native sessions for claude-code', async () => {
     const document = await (await call(`/v1/capabilities?model=${encodeURIComponent(MODEL)}`)).json() as Record<string, any>
     expect(document.interactions?.kinds).toContain('permission')
+    expect(document.structuredOutput).toEqual({ jsonSchema: true })
   })
+
+  it('binds a native schema at session admission and refuses a missing structured result', async () => {
+    const schema = { type: 'object', properties: { written: { type: 'boolean' } },
+      required: ['written'], additionalProperties: false }
+    const { id, cwd } = await session('unattended-allow', { outputSchema: schema })
+    const runId = await turn(id, 'schema-result')
+    const { events, status } = await settle(runId, cwd)
+    expect(status).toBe('done')
+    expect(events.filter((event) => event.event?.event?.type === 'structured_output'))
+      .toMatchObject([{ runId }])
+    expect(kinds(events).filter((event) => event.type === 'raw' && event.event?.type === 'structured_output'))
+      .toMatchObject([{ event: { data: { schemaDigest: canonicalCandidateDigest(schema), value: { written: true } } } }])
+    const override = await call(`/v1/sessions/${id}/turns`, {
+      message: 'write forbidden', turn_id: 'schema-override', run_id: 'schema-override',
+      provider_options: { outputSchema: schema },
+    })
+    expect(override.status).toBe(400)
+    expect(existsSync(join(cwd, 'forbidden'))).toBe(false)
+    await call(`/v1/sessions/${id}/close`, {})
+    for (const outcome of ['missing-schema-output', 'invalid-schema-output']) {
+      const rejected = await session('unattended-allow', { outputSchema: schema })
+      const refused = await settle(await turn(rejected.id, outcome), rejected.cwd)
+      expect(refused.status).toBe('error')
+      expect(kinds(refused.events).some((event) => event.type === 'raw' && event.event?.type === 'structured_output')).toBe(false)
+      await call(`/v1/sessions/${rejected.id}/close`, {})
+    }
+  }, 60_000)
 
   it('answers every prompt with allow under a session unattended-allow policy', async () => {
     const { id, cwd } = await session('unattended-allow')
