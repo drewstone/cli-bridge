@@ -35,6 +35,7 @@ import {
   retainedExecutionSchema,
   retainedPublicRecordSchema,
   snapshotRetainedAgentProfile,
+  takeRuntimeCoordinationBearer,
   type RetainedExecution,
 } from './contract.js'
 import { commitCompletedTurn, recoverFailedTurnAdmission } from './turn-commit.js'
@@ -589,6 +590,7 @@ export class RetainedTurnRunner {
         ? { acquireDeadlineMs: resolveHostAcquireDeadlineMs(config.execution.acquireTimeoutMs) }
         : {}),
       ...(config.env ? { env: config.env } : {}),
+      ...(config.runtimeCoordinationBearer ? { runtimeCoordinationBearer: config.runtimeCoordinationBearer } : {}),
       ...(config.context ? { context: config.context } : {}),
       ...(config.providerOptions ? { providerOptions: config.providerOptions } : {}),
       ...(config.profile !== undefined ? { agent_profile: config.profile as ChatRequest['agent_profile'] } : {}),
@@ -646,9 +648,11 @@ export class RetainedTurnRunner {
       )
     }
     const execution = parseRetainedExecution(input.execution ?? record.metadata.execution)
+    // The reserved coordination bearer belongs to this live turn, never the retained environment.
+    const coordination = takeRuntimeCoordinationBearer(input.env)
     let env: Record<string, string> | undefined
     try {
-      const rawEnv = input.env ?? record.metadata.env
+      const rawEnv = coordination.env ?? record.metadata.env
       env = rawEnv === undefined ? undefined : parseSafeRetainedEnv(rawEnv)
     } catch (error) {
       throw new RetainedSessionError(
@@ -705,6 +709,7 @@ export class RetainedTurnRunner {
     return {
       ...(execution ? { execution } : {}),
       ...(env ? { env } : {}),
+      ...(coordination.bearer ? { runtimeCoordinationBearer: coordination.bearer } : {}),
       ...(Object.keys(context).length > 0 ? { context } : {}),
       ...(Object.keys(providerOptions).length > 0 ? { providerOptions } : {}),
       ...(profile !== undefined ? { profile } : {}),
@@ -718,6 +723,8 @@ export class RetainedTurnRunner {
 interface RetainedRequestConfig {
   execution?: RetainedExecution
   env?: Record<string, string>
+  /** Live Runtime coordination only. Excluded from retained metadata and request digests. */
+  runtimeCoordinationBearer?: string
   context?: Record<string, unknown>
   providerOptions?: Record<string, unknown>
   profile?: unknown
