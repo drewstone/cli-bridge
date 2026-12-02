@@ -28,6 +28,7 @@ import {
   retainedExecutionSchema,
   retainedInputPartSchema,
   retainedPublicRecordSchema,
+  retainedRuntimeAttachmentsSchema,
   RETAINED_MAX_CWD_LENGTH,
   RETAINED_MAX_JSON_ARRAY_LENGTH,
   RETAINED_MAX_TEXT_LENGTH,
@@ -68,7 +69,7 @@ const createSchema = z.strictObject({
   interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
   agent_profile: boundedJsonSchema.optional(),
   mcp: boundedJsonRecordSchema.optional(),
-  runtime_attachments: z.strictObject({ mcp: boundedJsonRecordSchema }).optional(),
+  runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),
   metadata: boundedJsonRecordSchema.optional(),
   execution: retainedExecutionSchema.optional(),
   env: retainedEnvSchema.optional(),
@@ -93,7 +94,7 @@ const turnSchema = z.strictObject({
   metadata: boundedJsonRecordSchema.optional(),
   execution: retainedExecutionSchema.optional(),
   env: retainedEnvSchema.optional(),
-  runtime_attachments: z.strictObject({ mcp: boundedJsonRecordSchema }).optional(),
+  runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),
 })
 
 const steerSchema = z.strictObject({

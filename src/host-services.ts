@@ -155,10 +155,13 @@ export function createHostServiceBindings(bearerRequired: boolean, quiet = false
       audit('register', [input.runId], input.url)
       return revoke
     },
-    async prepareCoordination(request: ChatRequest, backend: string): Promise<() => void> {
+    async prepareCoordination(request: ChatRequest, backend: string, requirePrivateRelay = false): Promise<() => void> {
       const attachments = Object.entries(request.runtime_attachments?.mcp ?? {}).filter(([, server]) =>
         Object.values(server.headers ?? {}).some((value) => value.kind === 'secret-ref' && value.key === RUNTIME_COORDINATION_ENV_NAME))
       const spec = attachments.length ? await relaySpec(request, backend, backendChoice) : undefined
+      if (requirePrivateRelay && (!bearerRequired || !spec)) {
+        return refused('Retained Runtime coordination requires an authenticated Bridge and a trusted private relay')
+      }
       if (!spec) return () => {}
       return bindEach(attachments, ([alias, server]) => {
         const authorization = Object.entries(server.headers ?? {}).filter(([name]) => name.toLowerCase() === 'authorization')

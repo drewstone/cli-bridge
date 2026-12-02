@@ -30,6 +30,7 @@ import { renderTurnInput, type RetainedTurnInput } from './schema.js'
 import {
   parseSafeCallerMetadata,
   parseSafeRetainedMcp,
+  parseSafeRetainedRuntimeAttachments,
   parseSafePublicRecord,
   parseSafeRetainedEnv,
   retainedExecutionSchema,
@@ -40,11 +41,10 @@ import {
 } from './contract.js'
 import { commitCompletedTurn, recoverFailedTurnAdmission } from './turn-commit.js'
 import type { TurnLaneOptions, TurnLanes } from './turn-lane.js'
-import { ENVIRONMENT_ID, RetainedSessionError, type RetainedTurnResult } from './types.js'
+import { ENVIRONMENT_ID, RetainedSessionError, type RetainedSessionServiceOptions, type RetainedTurnResult } from './types.js'
 import type { RetainedContextTransfers } from './context-transfer.js'
 
-export interface RetainedTurnRunnerOptions {
-  admitSubscription?: (request: ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
+export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination'> {
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
@@ -86,6 +86,8 @@ export class RetainedTurnRunner {
   private readonly contextTransfers: RetainedContextTransfers
   private readonly changes: RetainedTurnRunnerOptions['changes']
   private readonly admitSubscription: RetainedTurnRunnerOptions['admitSubscription']
+  private readonly prepareNativeCoordination: RetainedTurnRunnerOptions['prepareNativeCoordination']
+  private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
   private readonly finalizations = new Map<string, Promise<void>>()
 
@@ -100,6 +102,7 @@ export class RetainedTurnRunner {
     this.contextTransfers = options.contextTransfers
     this.changes = options.changes
     this.admitSubscription = options.admitSubscription
+    this.prepareNativeCoordination = options.prepareNativeCoordination
   }
 
   async beginTurn(id: string, input: RetainedTurnInput, options: RetainedBeginTurnOptions = {}): Promise<RetainedTurnResult> {
@@ -383,6 +386,7 @@ export class RetainedTurnRunner {
       }
     }
     let releaseNativeAttachment: (() => void) | null = null
+    let releaseCoordination: (() => void) | undefined
     let native: NativeSession | null = existingNative
     let nativeOwnedByRun = false
     try {
@@ -406,11 +410,32 @@ export class RetainedTurnRunner {
         nativeSessionId: () => this.store.getRetained(id)?.internalId ?? run.nativeSession()?.providerSessionId() ?? null,
       }, run)
       try {
+        const coordination = request.runtimeCoordinationBearer === undefined ? undefined : canonicalCandidateDigest({
+          bearer: request.runtimeCoordinationBearer,
+          attachments: request.runtime_attachments ?? null,
+        })
         if (!native) {
+          if (coordination !== undefined) {
+            if (!this.prepareNativeCoordination) {
+              throw new RetainedSessionError('retained Runtime coordination is unavailable', 501, 'capability_denied')
+            }
+            releaseCoordination = await this.prepareNativeCoordination(request, backend.name)
+          }
           native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal)
           run.setNativeControl(native)
           nativeOwnedByRun = true
+          if (releaseCoordination && coordination !== undefined) {
+            const release = releaseCoordination
+            this.nativeCoordination.set(native, coordination)
+            void native.whenClosed().then(release, release).catch(() => {
+              console.error('[cli-bridge] unable to release a retained coordination binding')
+            })
+            releaseCoordination = undefined
+          }
         } else {
+          if (this.nativeCoordination.get(native) !== coordination) {
+            throw new RetainedSessionError('the live native session has a different Runtime coordination binding', 409, 'capability_denied')
+          }
           await admitNativeContinuation(request, native, existingControl)
           run.setNativeControl(native)
           nativeOwnedByRun = true
@@ -486,6 +511,7 @@ export class RetainedTurnRunner {
         },
       )
     } catch (error) {
+      releaseCoordination?.()
       releaseNativeAttachment?.()
       return recoverFailedTurnAdmission({
         store: this.store,
@@ -632,14 +658,10 @@ export class RetainedTurnRunner {
     // over the persisted create value for the spawn this turn may trigger.
     let runtimeAttachments: Record<string, unknown> | undefined
     try {
-      const rawAttachments = input.runtime_attachments?.mcp
-        ?? (record.metadata.runtime_attachments as { mcp?: unknown } | undefined)?.mcp
+      const rawAttachments = input.runtime_attachments ?? record.metadata.runtime_attachments
       runtimeAttachments = rawAttachments === undefined
         ? undefined
-        : parseSafeRetainedMcp(
-            { mcpServers: rawAttachments },
-            'runtime attachment MCP configuration',
-          ).mcpServers as Record<string, unknown>
+        : parseSafeRetainedRuntimeAttachments(rawAttachments).mcp
     } catch (error) {
       throw new RetainedSessionError(
         error instanceof Error ? error.message : String(error),

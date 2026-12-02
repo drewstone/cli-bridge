@@ -37,6 +37,7 @@ import {
   parseSafeCallerMetadata,
   parseSafeRetainedMcp,
   parseSafeRetainedEnv,
+  parseSafeRetainedRuntimeAttachments,
   parseSafePublicRecord,
   snapshotRetainedAgentProfile,
 } from './retained/contract.js'
@@ -114,6 +115,7 @@ export class RetainedSessionService {
       contextTransfers: this.contextTransfers,
       changes: options.changes,
       admitSubscription: options.admitSubscription,
+      prepareNativeCoordination: options.prepareNativeCoordination,
     })
     this.control = new RetainedControl(this.store, this.runs, this.state)
     this.events = new RetainedEvents(this.store, this.runs, this.state)
@@ -196,10 +198,7 @@ export class RetainedSessionService {
       mcp = input.mcp === undefined ? undefined : parseSafeRetainedMcp(input.mcp)
       runtimeAttachments = input.runtime_attachments === undefined
         ? undefined
-        : parseSafeRetainedMcp(
-            { mcpServers: input.runtime_attachments.mcp },
-            'runtime attachment MCP configuration',
-          ).mcpServers as Record<string, unknown>
+        : parseSafeRetainedRuntimeAttachments(input.runtime_attachments).mcp
       context = input.context === undefined ? undefined : parseSafePublicRecord(input.context, 'retained context')
       providerOptions = input.provider_options === undefined
         ? undefined
