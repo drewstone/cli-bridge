@@ -3,8 +3,8 @@
 import { withResolvedResources } from '../profile-resources.js'
 import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { registerJailReadable } from '../jail/index.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
 import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend,
@@ -61,6 +61,27 @@ export interface CodexBackendOptions {
 
 /** Bound on each app-server request of a retained session. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 30_000
+
+/**
+ * The JSON Schema Codex `exec --output-schema` should constrain, taken from
+ * the analyst profile's `response_format`. The OpenAI envelope stays off the
+ * file: Codex wants the schema of the final response itself.
+ */
+export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown> | undefined {
+  const metadata = req.agent_profile?.model?.metadata
+  if (metadata === undefined || typeof metadata !== 'object') return undefined
+  const extraBody = (metadata as { extraBody?: unknown }).extraBody
+  if (extraBody === undefined || typeof extraBody !== 'object') return undefined
+  const format = (extraBody as { response_format?: unknown }).response_format
+  if (format === undefined || typeof format !== 'object') return undefined
+  const typed = format as { type?: unknown; json_schema?: unknown }
+  if (typed.type !== 'json_schema' || typed.json_schema === undefined || typeof typed.json_schema !== 'object') {
+    return undefined
+  }
+  const schema = (typed.json_schema as { schema?: unknown }).schema
+  if (schema === undefined || typeof schema !== 'object' || Array.isArray(schema)) return undefined
+  return schema as Record<string, unknown>
+}
 
 export class CodexBackend implements NativeSessionBackend {
   readonly name = 'codex'
@@ -235,13 +256,26 @@ export class CodexBackend implements NativeSessionBackend {
     signal: AbortSignal,
     watch: RunnerWatch,
   ): AsyncIterable<ChatDelta> {
-    const { cwd, spawned, releaseState } = await this.launch(req, session, signal, {
+    const outputSchema = codexExecOutputSchema(req)
+    const schemaDir = outputSchema === undefined ? undefined : mkdtempSync(join(tmpdir(), 'codex-output-schema-'))
+    const schemaPath = schemaDir === undefined ? undefined : join(schemaDir, 'schema.json')
+    const head = ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox']
+    if (schemaPath !== undefined) head.push('--output-schema', schemaPath)
+    let launched: Awaited<ReturnType<CodexBackend['launch']>>
+    try {
+      if (outputSchema !== undefined && schemaPath !== undefined) writeFileSync(schemaPath, JSON.stringify(outputSchema))
+      launched = await this.launch(req, session, signal, {
       // `codex exec resume <id> <prompt>` if we have one, else `codex exec <prompt>`. --json emits JSONL events.
-      head: ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox'],
+      head,
       ...(session?.internalId ? { resume: session.internalId } : {}),
       tail: () => ['--', this.flattenPrompt(resolvePromptMessages(req, session, 'codex'))],
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    } catch (error) {
+      if (schemaDir !== undefined) rmSync(schemaDir, { recursive: true, force: true })
+      throw error
+    }
+    const { cwd, spawned, releaseState } = launched
     const child = spawned.child
     const releaseSpawner = spawned.release
     const nativeStore = spawned.effectiveNativeStore ? { effective_native_store: spawned.effectiveNativeStore } : {}
@@ -405,7 +439,11 @@ export class CodexBackend implements NativeSessionBackend {
         // A continuation needs proof the whole tree is gone: a scope that cgroup.kill emptied.
         watch.drained = await finishProcess() === 'stopped' && spawned.scope !== undefined
       } finally {
-        try { releaseSpawner() } finally { releaseState() }
+        try { releaseSpawner() } finally {
+          try { releaseState() } finally {
+            if (schemaDir !== undefined) rmSync(schemaDir, { recursive: true, force: true })
+          }
+        }
       }
     }
   }
