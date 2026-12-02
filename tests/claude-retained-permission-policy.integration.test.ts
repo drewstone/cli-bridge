@@ -166,14 +166,14 @@ describe('retained Claude session: who answers a permission prompt', () => {
     const { id, cwd } = await session('unattended-allow', { outputSchema: schema })
     const runId = await turn(id, 'schema-result')
     const { events, status } = await settle(runId, cwd)
-    expect(status).toBe('completed')
+    expect(status).toBe('done')
     expect(events.filter((event) => event.event?.event?.type === 'structured_output'))
       .toMatchObject([{ runId }])
     expect(kinds(events).filter((event) => event.type === 'raw' && event.event?.type === 'structured_output'))
       .toMatchObject([{ event: { data: { schemaDigest: canonicalCandidateDigest(schema), value: { written: true } } } }])
     for (const outcome of ['missing-schema-output', 'invalid-schema-output']) {
       const refused = await settle(await turn(id, outcome), cwd)
-      expect(refused.status).toBe('failed')
+      expect(refused.status).toBe('error')
       expect(kinds(refused.events).some((event) => event.type === 'raw' && event.event?.type === 'structured_output')).toBe(false)
     }
     const override = await call(`/v1/sessions/${id}/turns`, {
