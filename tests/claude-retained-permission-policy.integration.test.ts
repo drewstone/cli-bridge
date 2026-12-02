@@ -171,17 +171,20 @@ describe('retained Claude session: who answers a permission prompt', () => {
       .toMatchObject([{ runId }])
     expect(kinds(events).filter((event) => event.type === 'raw' && event.event?.type === 'structured_output'))
       .toMatchObject([{ event: { data: { schemaDigest: canonicalCandidateDigest(schema), value: { written: true } } } }])
-    for (const outcome of ['missing-schema-output', 'invalid-schema-output']) {
-      const refused = await settle(await turn(id, outcome), cwd)
-      expect(refused.status).toBe('error')
-      expect(kinds(refused.events).some((event) => event.type === 'raw' && event.event?.type === 'structured_output')).toBe(false)
-    }
     const override = await call(`/v1/sessions/${id}/turns`, {
       message: 'write forbidden', turn_id: 'schema-override', run_id: 'schema-override',
       provider_options: { outputSchema: schema },
     })
     expect(override.status).toBe(400)
     expect(existsSync(join(cwd, 'forbidden'))).toBe(false)
+    await call(`/v1/sessions/${id}/close`, {})
+    for (const outcome of ['missing-schema-output', 'invalid-schema-output']) {
+      const rejected = await session('unattended-allow', { outputSchema: schema })
+      const refused = await settle(await turn(rejected.id, outcome), rejected.cwd)
+      expect(refused.status).toBe('error')
+      expect(kinds(refused.events).some((event) => event.type === 'raw' && event.event?.type === 'structured_output')).toBe(false)
+      await call(`/v1/sessions/${rejected.id}/close`, {})
+    }
   }, 60_000)
 
   it('answers every prompt with allow under a session unattended-allow policy', async () => {
