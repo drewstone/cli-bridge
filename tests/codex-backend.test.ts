@@ -142,6 +142,44 @@ describe('CodexBackend tool-call translation', () => {
     }
   })
 
+  it('passes a profile findings schema to codex exec --output-schema', async () => {
+    let written: unknown
+    const spawner: Spawner = async (bin, args, opts) => {
+      const index = args.indexOf('--output-schema')
+      if (index >= 0) written = JSON.parse(readFileSync(args[index + 1] ?? '', 'utf8'))
+      return codexSpawner([THREAD, MESSAGE_ITEM, TURN_DONE])(bin, args, opts)
+    }
+    const schema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['answer', 'findings'],
+      properties: {
+        answer: { type: 'string' },
+        findings: { type: 'array' },
+      },
+    }
+    const backend = new CodexBackend({ bin: 'codex', timeoutMs: 5_000, spawner })
+    await collect(backend.chat({
+      ...request(),
+      agent_profile: {
+        name: 'trace analyst',
+        harness: 'codex',
+        model: {
+          default: 'gpt-6.2-astra',
+          metadata: {
+            extraBody: {
+              response_format: {
+                type: 'json_schema',
+                json_schema: { name: 'trace_analysis_report', schema, strict: true },
+              },
+            },
+          },
+        },
+      },
+    } as ChatRequest, null, new AbortController().signal))
+    expect(written).toEqual(schema)
+  })
+
   it('reports finish_reason stop when no tool item appears', async () => {
     const backend = new CodexBackend({
       bin: 'codex',
