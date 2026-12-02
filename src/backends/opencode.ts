@@ -25,6 +25,7 @@ import type { SessionRecord } from '../sessions/store.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import {
   admitNativeSubscription,
+  contextTransferRoute,
   pinProtectedOpenCodeTurn,
   profileExecutionIdentity,
   provisionProfileWorkspace,
@@ -50,14 +51,24 @@ import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } fro
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { nativeReasoningControl } from '@tangle-network/agent-interface'
+import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
 import type { AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
+import { withResolvedResources } from '../profile-resources.js'
 import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-budget.js'
 export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
+import {
+  OPENCODE_NATIVE_IMPORT_VERSIONS,
+  OpencodeContextTransfer,
+  opencodeSeriesStoreEnv,
+  qualifiedOpenCodeVersion,
+  validateOpenCodeContextTransfer,
+} from './opencode-context-transfer.js'
+import type { PreparedContextTransfer } from './types.js'
 
 type UsageReceipt = NonNullable<ChatDelta['usage']>
 
@@ -68,6 +79,8 @@ export interface OpencodeBackendOptions {
   spawner?: Spawner
   /** The operator's jail settings, which a retained session resolves its jail from. */
   jailEnv?: NodeJS.ProcessEnv
+  /** Retained host state. Native import and its later resume share a store under here. */
+  stateDir?: string
 }
 
 /** The operator's proxy and trust roots, kept through the host sanitizer; these names are not request-controlled. */
@@ -76,6 +89,16 @@ export const OPENCODE_ENV_PASSTHROUGH_KEYS: readonly string[] = ['HTTPS_PROXY', 
 /** opencode's install root under $HOME, which an fs-jail hides (see `runRunner`). */
 export function opencodeInstallDir(): string {
   return process.env.OPENCODE_INSTALL_DIR || join(homedir(), '.opencode')
+}
+
+function opencodeTransferChatRequest(request: ContextTransferRequest): ChatRequest {
+  const cwd = request.workspace?.cwd
+  if (!cwd) throw new BackendError('OpenCode native context import requires an explicit existing host workspace cwd', 'capability_denied')
+  return {
+    model: contextTransferRoute(request),
+    messages: [], agent_profile: request.profile, session_id: request.plan.destination.sessionId,
+    cwd: workspaceCwdPathForBase(cwd, 'host', 'OpenCode context transfer'), mode: 'byob',
+  }
 }
 
 /** opencode's own `provider/model` spec from `opencode/<provider>/<model>`; null for the bare route. */
@@ -100,6 +123,8 @@ export class OpencodeBackend implements NativeSessionBackend {
   // `tool_choice: "none"` turn carries zero ambient action tools in its model requests.
   readonly textOnlyToolChoice = true
   private readonly spawner: Spawner
+  private installedVersion: string | undefined
+  private nativeImportProtocolQualified = false
   constructor(private readonly opts: OpencodeBackendOptions) {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.spawner = opts.spawner ?? scopedHostSpawner
@@ -111,7 +136,62 @@ export class OpencodeBackend implements NativeSessionBackend {
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
-    return versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
+    const health = await versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
+    // The installed import protocol was qualified at these versions. A different
+    // binary needs its own proof before advertisement.
+    this.installedVersion = health.version
+    this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedOpenCodeVersion(health.version) !== undefined
+    return health
+  }
+
+  contextTransferAvailable(): boolean {
+    return Boolean(this.opts.stateDir) && this.nativeImportProtocolQualified
+  }
+
+  validateContextTransfer(request: ContextTransferRequest): void {
+    if (!this.opts.stateDir) {
+      throw new BackendError('OpenCode native context import requires the retained host executor state directory', 'capability_denied')
+    }
+    const profile = validateOpenCodeContextTransfer(request)
+    const req = opencodeTransferChatRequest(request)
+    const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, null), opencodeModelSpec(req.model) ?? undefined)
+    profileExecutionIdentity(req, null, 'opencode', variant)
+    assertWorkspacePlanSupported(materializeProfile(withResolvedResources(profile), 'opencode', { skip: ['mcp'], binds: [] }))
+  }
+
+  async prepareContextTransfer(
+    request: ContextTransferRequest,
+    _environmentId: string,
+    signal: AbortSignal,
+  ): Promise<PreparedContextTransfer> {
+    this.validateContextTransfer(request)
+    const installed = qualifiedOpenCodeVersion(this.installedVersion)
+    if (!this.contextTransferAvailable() || !installed || !this.opts.stateDir) {
+      throw new BackendError(
+        `installed OpenCode native import protocol has not been qualified (installed: ${this.installedVersion ?? 'unknown'}; qualified: ${[...OPENCODE_NATIVE_IMPORT_VERSIONS].join(', ')})`,
+        'capability_denied',
+      )
+    }
+    const req = opencodeTransferChatRequest(request)
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd)
+    const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, null), opencodeModelSpec(req.model) ?? undefined)
+    const provisioned = provisionProfileWorkspace(req, null, 'opencode', cwd, profileExecutionIdentity(req, null, 'opencode', variant))
+    try {
+      signal.throwIfAborted()
+      return new OpencodeContextTransfer({
+        bin: this.opts.bin,
+        spawner: this.spawner,
+        cwd: cwd ?? process.cwd(),
+        request,
+        version: installed,
+        stateDir: this.opts.stateDir,
+        receipt: provisioned.receipt,
+        release: () => { provisioned.cleanup?.() },
+      })
+    } catch (error) {
+      provisioned.cleanup?.()
+      throw error
+    }
   }
 
   nativeCapabilities() {
@@ -284,8 +364,8 @@ export class OpencodeBackend implements NativeSessionBackend {
       const childEnv = {
         ...opencodePlanParentEnv(req, model),
         OPENCODE_RUN_TIMEOUT_SECONDS: String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000)),
-        // Keep one native wrapper store for the entire resumable session.
-        ...(req.session_id ? { OPENCODE_RUNTIME_ID: req.session_id.replace(/[^A-Za-z0-9_.-]/g, '-') } : {}),
+        // The same store the native import wrote: wrapper series id, and XDG when this host retains state.
+        ...(req.session_id ? opencodeSeriesStoreEnv(req.session_id, this.opts.stateDir) : {}),
         ...provisioned.env,
         ...opencodeDatabaseEnv(req, session),
         ...(mcpMaterialized ? { OPENCODE_CONFIG: mcpMaterialized.configPath } : {}),
