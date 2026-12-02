@@ -18,7 +18,12 @@ import { StringDecoder } from 'node:string_decoder'
 import type { NativeModelFacts } from '../native-catalog.js'
 import { nativeObject, nativeIdentifier as safeNativeId } from '../lib/native-state.js'
 
-export const CODEX_NATIVE_IMPORT_VERSION = 'codex-cli 0.164.0'
+/**
+ * Codex versions whose public app-server import protocol (thread/start, thread/resume,
+ * thread/inject_items) passed tests/codex-context-transfer-real.test.ts. Add a version only
+ * after that test passes against it (the pinned devDependency, or CLI_BRIDGE_CODEX_CONFORMANCE_BIN).
+ */
+export const CODEX_NATIVE_IMPORT_VERSIONS: ReadonlySet<string> = new Set(['codex-cli 0.164.0', 'codex-cli 0.172.0'])
 
 const MAX_RPC_LINE_BYTES = 8 * 1024 * 1024
 const RPC_TIMEOUT_MS = 30_000
