@@ -27,6 +27,7 @@ import { ModeNotSupportedError, type BridgeMode } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import {
   admitNativeSubscription,
+  contextTransferRoute,
   resolveAgentProfile,
   profileExecutionIdentity,
   provisionProfileWorkspace,
@@ -50,7 +51,17 @@ import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
-import { nativeReasoningControl } from '@tangle-network/agent-interface'
+import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
+import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
+import { withResolvedResources } from '../profile-resources.js'
+import {
+  CLAUDE_NATIVE_IMPORT_VERSIONS,
+  ClaudeContextTransfer,
+  claudeConfigDir,
+  qualifiedClaudeVersion,
+  validateClaudeContextTransfer,
+} from './claude-context-transfer.js'
+import type { PreparedContextTransfer } from './types.js'
 
 interface ClaudeStreamInit {
   type: 'system'
@@ -234,6 +245,8 @@ export class ClaudeBackend implements Backend {
   private readonly anthropicBaseUrl: string | null
   private readonly prefix: string
   protected readonly spawner: Spawner
+  private installedVersion: string | undefined
+  private nativeImportProtocolQualified = false
 
   constructor(opts: ClaudeBackendOptions) {
     this.name = opts.harness ?? 'claude'
@@ -250,7 +263,61 @@ export class ClaudeBackend implements Backend {
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
-    return versionHealth(this.name, this.bin, this.spawner, this.anthropicBaseUrl ? `via ${this.anthropicBaseUrl}` : undefined, signal)
+    const health = await versionHealth(this.name, this.bin, this.spawner, this.anthropicBaseUrl ? `via ${this.anthropicBaseUrl}` : undefined, signal)
+    // The installed resume protocol was qualified at these versions. A different
+    // binary needs its own proof before advertisement.
+    this.installedVersion = health.version
+    this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedClaudeVersion(health.version) !== undefined
+    return health
+  }
+
+  contextTransferAvailable(): boolean {
+    return this.nativeImportProtocolQualified && claudeConfigDir() !== undefined
+  }
+
+  validateContextTransfer(request: ContextTransferRequest): void {
+    if (!claudeConfigDir()) {
+      throw new BackendError('Claude Code native context import requires HOME or CLAUDE_CONFIG_DIR', 'capability_denied')
+    }
+    const profile = validateClaudeContextTransfer(request)
+    const req = claudeTransferChatRequest(request)
+    const variant = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, null))
+    profileExecutionIdentity(req, null, 'claude-code', variant)
+    assertWorkspacePlanSupported(materializeProfile(withResolvedResources(profile), 'claude-code', { skip: ['mcp'], binds: [] }))
+  }
+
+  async prepareContextTransfer(
+    request: ContextTransferRequest,
+    _environmentId: string,
+    signal: AbortSignal,
+  ): Promise<PreparedContextTransfer> {
+    this.validateContextTransfer(request)
+    const installed = qualifiedClaudeVersion(this.installedVersion)
+    const configDir = claudeConfigDir()
+    if (!this.contextTransferAvailable() || !installed || !configDir) {
+      throw new BackendError(
+        `installed Claude Code native import protocol has not been qualified (installed: ${this.installedVersion ?? 'unknown'}; qualified: ${[...CLAUDE_NATIVE_IMPORT_VERSIONS].join(', ')})`,
+        'capability_denied',
+      )
+    }
+    const req = claudeTransferChatRequest(request)
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd)
+    const variant = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, null))
+    const provisioned = provisionProfileWorkspace(req, null, 'claude-code', cwd, profileExecutionIdentity(req, null, 'claude-code', variant))
+    try {
+      signal.throwIfAborted()
+      return new ClaudeContextTransfer({
+        cwd: cwd ?? req.cwd ?? process.cwd(),
+        request,
+        version: installed,
+        configDir,
+        receipt: provisioned.receipt,
+        release: () => { provisioned.cleanup?.() },
+      })
+    } catch (error) {
+      provisioned.cleanup?.()
+      throw error
+    }
   }
 
   /** One turn; it continues once in the same native session when its runner dies (see `chatContinuing`). */
@@ -353,6 +420,12 @@ export class ClaudeBackend implements Backend {
     })
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env }
+    // Resume reads the same directory the importer wrote. A caller that already
+    // named CLAUDE_CONFIG_DIR keeps it; otherwise the child uses ~/.claude.
+    if (!childEnv.CLAUDE_CONFIG_DIR) {
+      const configDir = claudeConfigDir(childEnv)
+      if (configDir) childEnv.CLAUDE_CONFIG_DIR = configDir
+    }
     for (const key of PARENT_SESSION_ENV_KEYS) delete childEnv[key]
     if (this.anthropicBaseUrl) {
       childEnv.ANTHROPIC_BASE_URL = this.anthropicBaseUrl
@@ -815,5 +888,15 @@ export class ClaudeBackend implements Backend {
       return rest.length > 0 ? rest : null
     }
     return null
+  }
+}
+
+function claudeTransferChatRequest(request: ContextTransferRequest): ChatRequest {
+  const cwd = request.workspace?.cwd
+  if (!cwd) throw new BackendError('Claude Code native context import requires an explicit existing host workspace cwd', 'capability_denied')
+  return {
+    model: contextTransferRoute(request),
+    messages: [], agent_profile: request.profile, session_id: request.plan.destination.sessionId,
+    cwd: workspaceCwdPathForBase(cwd, 'host', 'Claude Code context transfer'), mode: 'byob',
   }
 }

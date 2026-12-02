@@ -17,7 +17,7 @@ import {
   portableContextPlanDigest, portableConversationContextDigest,
   type AgentProfile, type ContextTransferRequest,
 } from '@tangle-network/agent-interface'
-import { ClaudeBackend } from '../src/backends/claude.js'
+import { ClaudeNativeBackend } from '../src/backends/claude-native-start.js'
 import { BackendRegistry } from '../src/backends/registry.js'
 import { hostSpawner } from '../src/executors/host.js'
 import type { Spawner } from '../src/executors/types.js'
@@ -149,6 +149,7 @@ describe.skipIf(!enabled)('real Claude Code native context consumer', () => {
         HOME: fixtureHome,
         CLAUDE_CONFIG_DIR: configDir,
         PATH: process.env.PATH,
+        ANTHROPIC_BASE_URL: endpoint,
         ANTHROPIC_API_KEY: 'public-loopback-fixture',
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -164,7 +165,7 @@ describe.skipIf(!enabled)('real Claude Code native context consumer', () => {
     let runs: RunRegistry | undefined
     const startReceiver = (): Hono => {
       store = new SessionStore(join(directory, 'store'))
-      const registry = new BackendRegistry().register(new ClaudeBackend({
+      const registry = new BackendRegistry().register(new ClaudeNativeBackend({
         bin, harness: 'claude-code', timeoutMs: 90_000, anthropicBaseUrl: endpoint, spawner,
       }))
       runs = new RunRegistry({ replayRetentionMs: 60_000, identityRetentionMs: 60_000 })
