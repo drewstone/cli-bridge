@@ -41,7 +41,7 @@ import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth } from './codex-auth.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentCapabilities, type ContextTransferRequest } from '@tangle-network/agent-interface'
-import { CODEX_NATIVE_IMPORT_VERSION, CodexContextTransfer, validateCodexContextTransfer } from './codex-context-transfer.js'
+import { CODEX_NATIVE_IMPORT_VERSIONS, CodexContextTransfer, validateCodexContextTransfer } from './codex-context-transfer.js'
 import { CODEX_DISABLED_FEATURE_ARGS, assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { CodexNativeSession } from './codex-native-session.js'
@@ -83,9 +83,10 @@ export class CodexBackend implements NativeSessionBackend {
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
     const health = await versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
-    // The actual installed public protocol and restart path were qualified at
-    // this version. A different binary needs its own proof before advertisement.
-    this.nativeImportProtocolQualified = health.state === 'ready' && health.version === CODEX_NATIVE_IMPORT_VERSION
+    // The installed public protocol and restart path were qualified at these
+    // versions. A different binary needs its own proof before advertisement.
+    this.nativeImportProtocolQualified = health.state === 'ready' && health.version !== undefined
+      && CODEX_NATIVE_IMPORT_VERSIONS.has(health.version)
     return health
   }
 
@@ -135,7 +136,7 @@ export class CodexBackend implements NativeSessionBackend {
     signal: AbortSignal,
   ): Promise<PreparedContextTransfer> {
     this.validateContextTransfer(request)
-    if (!this.contextTransferAvailable()) throw new BackendError(`installed Codex native import protocol has not been qualified (requires ${CODEX_NATIVE_IMPORT_VERSION})`, 'capability_denied')
+    if (!this.contextTransferAvailable()) throw new BackendError(`installed Codex native import protocol has not been qualified (qualified: ${[...CODEX_NATIVE_IMPORT_VERSIONS].join(', ')})`, 'capability_denied')
     const stateDir = this.opts.stateDir
     if (!stateDir) throw new BackendError('Codex native context import requires the retained host executor state directory', 'capability_denied')
     const req = codexTransferChatRequest(request)
