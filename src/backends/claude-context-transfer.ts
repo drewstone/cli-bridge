@@ -133,7 +133,7 @@ function claudeTranscriptRecords(
   const messages = request.plan.context.messages
   let previous: string | null = null
   let lastUser = ''
-  const records = messages.map((message, index) => {
+  const records: Record<string, unknown>[] = messages.map((message, index): Record<string, unknown> => {
     if (message.role !== 'user' && message.role !== 'assistant') {
       throw new BackendError('Claude Code native context import cannot represent this selected message role', 'capability_denied')
     }
