@@ -94,6 +94,7 @@ describe.skipIf(!enabled)('real Claude Code native context consumer', () => {
     const fixtureHome = join(directory, 'home')
     const configDir = join(fixtureHome, '.claude')
     mkdirSync(workspace, { mode: 0o700 })
+    mkdirSync(fixtureHome, { mode: 0o700 })
     mkdirSync(configDir, { mode: 0o700 })
     vi.stubEnv('HOME', fixtureHome)
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir)
