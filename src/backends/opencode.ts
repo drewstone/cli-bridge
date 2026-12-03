@@ -23,6 +23,7 @@ import { BackendError, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
+import { OPENCODE_MODEL_SIGNAL, OpencodeModelObservations } from './opencode-model-observations.js'
 import {
   admitNativeSubscription,
   contextTransferRoute,
@@ -459,6 +460,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       let emittedToolCall = false
       // The turn ended because the provider stopped a completion at the output cap.
       let sawNativeLength = false
+      const modelObservations = new OpencodeModelObservations()
       // Calls already reported at their start, so their finished part carries only the outcome.
       const startedTools = new Set<string>()
       let toolSession: string | null = null
@@ -487,6 +489,14 @@ export class OpencodeBackend implements NativeSessionBackend {
         let ev: Record<string, unknown>
         try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
 
+        const type = String(ev.type ?? '')
+        if (type === OPENCODE_MODEL_SIGNAL) {
+          // The plugin sees all sessions. It cannot select the session this run owns.
+          const model = modelObservations.observe(ev, internalSessionId)
+          if (model) yield { provider_models: [model] }
+          continue
+        }
+
         // opencode emits a mix of event types. Session id comes early
         // on a session.created / session.started event, or as a top
         // level session field on many events.
@@ -497,7 +507,6 @@ export class OpencodeBackend implements NativeSessionBackend {
           yield { internal_session_id: internalSessionId }
         }
 
-        const type = String(ev.type ?? '')
         if (type === RETRY_SIGNAL_TYPE) {
           const refusal = longRetryWait(ev)
           if (refusal === null) continue
@@ -524,6 +533,8 @@ export class OpencodeBackend implements NativeSessionBackend {
         // Every step ends on a receipt; the turn's last one gives a reason other than `tool-calls`.
         let stepReason: unknown
         if (isStepReceipt(ev)) {
+          const model = modelObservations.observe(ev, internalSessionId)
+          if (model) yield { provider_models: [model] }
           stepReason = (ev.part as { reason?: unknown } | undefined)?.reason
           if (stepReason !== 'tool-calls') sawTerminal = true
           // The provider stopped the completion at the request's output cap.
@@ -973,13 +984,23 @@ function providerStatus(value: unknown): number | undefined {
  */
 const RETRY_SIGNAL_TYPE = 'cli-bridge.opencode-retry'
 const TOOL_START_SIGNAL_TYPE = 'cli-bridge.opencode-tool-start'
-const SIGNAL_PLUGIN = `// Written by cli-bridge for this turn. Prints what \`run --format json\` omits: opencode's retry
-// status, and each tool call when it starts.
+const SIGNAL_PLUGIN = `// Written by cli-bridge for this turn. Prints retry status, tool starts, and native assistant model metadata.
 export const CliBridgeSignals = async () => {
   const started = new Set()
   return {
     event: async ({ event }) => {
       const props = event?.properties
+      const info = props?.info
+      if (event?.type === 'message.updated' && info?.role === 'assistant' && !info.error) {
+        process.stdout.write(JSON.stringify({
+          type: ${JSON.stringify(OPENCODE_MODEL_SIGNAL)},
+          sessionID: info.sessionID,
+          messageID: info.id,
+          providerID: info.providerID,
+          modelID: info.modelID,
+        }) + '\\n')
+        return
+      }
       if (event?.type === 'session.status' && props?.status?.type === 'retry') {
         process.stdout.write(JSON.stringify({
           type: ${JSON.stringify(RETRY_SIGNAL_TYPE)},
