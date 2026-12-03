@@ -8,6 +8,7 @@ import {
   assertOpenCodePublicFreeModel, hasNativeOpenCodeScopedConfig, OPENCODE_PUBLIC_CHAT_ENDPOINT, OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER,
 } from './opencode-native-catalog.mjs'
 import { probeNativeStatus } from './lib/native-status.js'
+import { openCodeDataHome } from './lib/opencode-native-auth.js'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
@@ -58,11 +59,15 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
         const endpoint = invocation.endpoint && URL.canParse(invocation.endpoint) ? new URL(invocation.endpoint) : undefined
         if (invocation.endpoint && (!endpoint || endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash)) refuse(generic)
         if (invocation.executor !== 'host') refuse(generic, 'Subscription readiness must be checked in the actual native executor.')
-        const facts = await context(invocation.cwd, signal, invocation.env, invocation.flags)({ id: invocation.model, backend, object: 'model',
-          provider: invocation.provider ?? requestedProvider ?? descriptor?.[4] ?? null }).catch((reason: unknown) => {
-          // Only this request's own abort rejects the context: a cancellation, never a subscription refusal.
-          throw new BackendError(`The caller's request signal cancelled ${backend} subscription admission (${failureText(reason)}).`, 'aborted', reason, { providerDispatch: 'not_started' })
-        })
+        const provider = invocation.provider ?? requestedProvider ?? descriptor?.[4] ?? null
+        const codingPlan = backend === 'opencode' && provider === OPENCODE_ZAI_PLAN_PROVIDER
+        // Probe the host credential used by the proxy, while checking the child's effective config below.
+        const probeEnv = codingPlan ? { ...invocation.env, XDG_DATA_HOME: openCodeDataHome() } : invocation.env
+        const facts = await context(invocation.cwd, signal, probeEnv, invocation.flags)({ id: invocation.model, backend, object: 'model', provider })
+          .catch((reason: unknown) => {
+            // Only this request's own abort rejects the context: a cancellation, never a subscription refusal.
+            throw new BackendError(`The caller's request signal cancelled ${backend} subscription admission (${failureText(reason)}).`, 'aborted', reason, { providerDispatch: 'not_started' })
+          })
         if (requestedProvider && facts.provider !== requestedProvider) {
           facts.provider = null
           if (!facts.fix && descriptor) facts.fix = [descriptor[0], ...descriptor[3]].join(' ')
@@ -70,22 +75,23 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
         // A cached native free price and the live public quote must agree before launch.
         if (!facts.provider || facts.status !== 'authenticated' || (facts.authMode !== 'subscription' && facts.authMode !== 'free')) refuse(facts)
         const keyless = facts.authMode === 'free' && facts.provider === 'opencode'
-        const codingPlan = backend === 'opencode' && facts.provider === OPENCODE_ZAI_PLAN_PROVIDER && facts.credential === 'plan_key'
+        if (codingPlan && (facts.authMode !== 'subscription' || facts.credential !== 'plan_key'))
+          refuse(facts, 'The protected OpenCode route requires a native Coding Plan key enrolled on the Bridge host.')
         if (keyless || codingPlan) {
-          const model = nativeModel(invocation.model), provider = keyless ? 'opencode' : OPENCODE_ZAI_PLAN_PROVIDER
+          const model = nativeModel(invocation.model), protectedProvider = keyless ? 'opencode' : OPENCODE_ZAI_PLAN_PROVIDER
           const allowedEndpoint = keyless ? OPENCODE_PUBLIC_CHAT_ENDPOINT : OPENCODE_ZAI_PLAN_ENDPOINT
           if (!model || invocation.env.OPENCODE_API_KEY || invocation.env.OPENCODE_AUTH_CONTENT ||
               invocation.env.OPENCODE_MODEL_API_KEY || (codingPlan && invocation.env.ZAI_API_KEY) ||
               (endpoint && endpoint.href !== allowedEndpoint))
             return refuse(facts, 'The protected OpenCode route must use its native credential and exact endpoint.')
-          if (!hasNativeOpenCodeScopedConfig(invocation.env.OPENCODE_CONFIG_CONTENT, provider, model))
+          if (!hasNativeOpenCodeScopedConfig(invocation.env.OPENCODE_CONFIG_CONTENT, protectedProvider, model))
             return refuse(facts, 'OpenCode must pin both primary and auxiliary work to the exact admitted model.')
           const effective = await probeNativeStatus(config.opencodeBin, ['debug', 'config', '--pure'], {
             cwd: invocation.cwd, env: { ...invocation.env, OPENCODE_DB: ':memory:' }, timeoutMs: 10_000, signal,
           })
           if (signal.aborted)
             throw new BackendError('The caller cancelled OpenCode route admission.', 'aborted', signal.reason, { providerDispatch: 'not_started' })
-          if (effective.code !== 0 || !hasNativeOpenCodeScopedConfig(effective.stdout, provider, model))
+          if (effective.code !== 0 || !hasNativeOpenCodeScopedConfig(effective.stdout, protectedProvider, model))
             return refuse(facts, 'OpenCode resolved a different native provider or auxiliary model.')
           if (keyless) {
             try { await assertOpenCodePublicFreeModel(model, signal) } catch (error) {

@@ -1,17 +1,16 @@
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { configuredJailBackend } from '../config.js'
-import { backendHome } from '../jail/auth-preserve.js'
 import { selectJailBackend } from '../jail/index.js'
 import { resolveJailRoot } from '../jail/types.js'
-import { nativeJson, nativeObject, readNativeState } from '../lib/native-state.js'
+import { nativeJson, nativeObject } from '../lib/native-state.js'
+import { OPENCODE_NATIVE_AUTH_STORE, readOpenCodeNativeAuth } from '../lib/opencode-native-auth.js'
 import { OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER } from '../opencode-native-catalog.mjs'
 import { exceedsHostEnvValueLimit } from '../executors/host.js'
 import { DEFAULT_PI_INFERENCE_MAX_REQUEST_BYTES, startScopedInferenceProxy } from './pi-inference-transport.js'
 import { BackendError, type ChatRequest } from './types.js'
 
 const PLAN_PREFIX = `${OPENCODE_ZAI_PLAN_PROVIDER}/`
-const NATIVE_AUTH_STORE = 'opencode/auth.json'
 const PLAN_ENV = ['HOME', 'PATH', 'SHELL', 'TMPDIR', 'USER', 'LOGNAME', 'LANG', 'LC_ALL',
   'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS'] as const
 
@@ -40,13 +39,15 @@ export async function openCodeCodingPlanLaunch(req: ChatRequest, model: string |
     return refuse('OpenCode Coding Plan needs an enforced Linux filesystem and network jail.')
 
   const root = resolveJailRoot(spec.root, spec.projectDir)
-  const authPath = join(root, '.local/share', NATIVE_AUTH_STORE)
+  const authPath = join(root, '.local/share', OPENCODE_NATIVE_AUTH_STORE)
   const priorAuth = await lstat(authPath).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
     return undefined
   })
   if (priorAuth) return refuse('OpenCode Coding Plan needs a jail home without a preexisting native credential store.')
-  const credential = await readNativeState(join(env.XDG_DATA_HOME || join(env.HOME?.trim() || backendHome(), '.local/share'), NATIVE_AUTH_STORE))
+  // The child may use a private XDG directory for its retained session. Only
+  // the Bridge host's native login can fund this proxy.
+  const credential = await readOpenCodeNativeAuth()
     .then((store) => nativeObject(store[OPENCODE_ZAI_PLAN_PROVIDER]))
     .catch(() => refuse('The enrolled OpenCode Coding Plan credential could not be read.'))
   if (credential.type !== 'api' || typeof credential.key !== 'string' || !credential.key.trim())
