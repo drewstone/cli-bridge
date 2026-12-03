@@ -8,6 +8,7 @@ import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
+import { readOpenCodeNativeAuth } from './lib/opencode-native-auth.js'
 import {
   isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel,
 } from './opencode-native-catalog.mjs'
@@ -115,7 +116,7 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
           fact.status = 'authenticated'; fact.authMode = 'api_key'
         } else if (result.code === 1 && /Not logged in\b/u.test(output)) fact.status = 'signed_out'
       } else if (key === 'opencode' && result.code === 0) {
-        const store = await state(join(env.XDG_DATA_HOME || join(env.HOME?.trim() || backendHome(), '.local/share'), 'opencode/auth.json'))
+        const store = await readOpenCodeNativeAuth(env)
         // Inventory reports each stored provider credential on its own row, as model admission reads it.
         const providers = options.provider ? [options.provider] : Object.keys(store).filter((id) => nativeIdentifier(id) === id).sort()
         if (providers.length) return await Promise.all(providers.map(async (id) => settle(
@@ -168,8 +169,8 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
       Object.assign(seat, { status: 'authenticated', source: 'native_catalog', fix: `opencode models ${provider} --pure` })
   }
   // With no stored credential, OpenCode can still serve a model its own catalog prices at zero
-  // (`opencode/*-free` needs no login). That route spends nothing, so it is ready as a free route.
-  if (mode === 'unknown' && model) {
+  // (`opencode/*-free` needs no login). Z.ai Coding Plan still requires an enrolled plan key.
+  if (mode === 'unknown' && model && provider !== OPENCODE_ZAI_PLAN_PROVIDER) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
     const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
     if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row))

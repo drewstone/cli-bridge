@@ -1,7 +1,7 @@
 /** Real OpenCode SQLite and Linux filesystem jail; no provider or model is called. */
 import Database from 'better-sqlite3'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -92,7 +92,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     expect(existsSync(database.OPENCODE_DB!)).toBe(true)
   }, 90_000)
 
-  it('admits the native Z.ai Coding Plan only at the exact protected endpoint', async () => {
+  it('admits the native Z.ai Coding Plan only at the exact protected endpoint', async ({ onTestFinished }) => {
     const isolated = join(root, 'zai-plan-admission')
     const data = join(isolated, 'data', 'opencode'), configHome = join(isolated, 'config', 'opencode')
     await Promise.all([mkdir(data, { recursive: true }), mkdir(configHome, { recursive: true })])
@@ -105,15 +105,23 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
       XDG_DATA_HOME: join(isolated, 'data'), XDG_CONFIG_HOME: join(isolated, 'config'),
       XDG_CACHE_HOME: join(isolated, 'cache'), OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
     }
+    const sessionHome = join(isolated, 'session-data'), sessionData = join(sessionHome, 'opencode')
+    await mkdir(sessionData, { recursive: true })
+    const childEnv = { ...env, XDG_DATA_HOME: sessionHome }
+    vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
+    onTestFinished(() => vi.unstubAllEnvs())
     const config = loadConfig({ BRIDGE_BACKENDS: 'opencode', BRIDGE_SUBSCRIPTIONS_ONLY: '1', OPENCODE_BIN: BIN, BRIDGE_DATA_DIR: join(isolated, 'bridge') })
     const catalog = createNativeCatalog(config)
     await catalog.admit(req, 'opencode', AbortSignal.timeout(45_000))
     const check = (environment: NodeJS.ProcessEnv) => req.subscriptionAdmission!.check({ cwd, model: req.model, env: environment, executor: 'host' })
-    await expect(check(env)).rejects.toThrow('pin both primary and auxiliary work')
-    pinProtectedOpenCodeTurn(req, nativeModel, env)
-    await check(env)
+    await expect(check(childEnv)).rejects.toThrow('pin both primary and auxiliary work')
+    pinProtectedOpenCodeTurn(req, nativeModel, childEnv)
+    await rename(join(data, 'auth.json'), join(sessionData, 'auth.json'))
+    await expect(check(childEnv)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
+    await rename(join(sessionData, 'auth.json'), join(data, 'auth.json'))
+    await check(childEnv)
     req.subscriptionAdmission!.require()
-    await expect(check({ ...env, ZAI_API_KEY: 'per-token-test-override' })).rejects.toThrow('native credential and exact endpoint')
+    await expect(check({ ...childEnv, ZAI_API_KEY: 'per-token-test-override' })).rejects.toThrow('native credential and exact endpoint')
     const isolatedEnv = opencodePlanParentEnv(req, nativeModel, { ...env, ZAI_API_KEY: 'test-zai-env', OPENAI_API_KEY: 'test-openai-env' })
     expect(isolatedEnv).not.toHaveProperty('ZAI_API_KEY')
     expect(isolatedEnv).not.toHaveProperty('OPENAI_API_KEY')
@@ -121,11 +129,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     req.jailSpec = { ...req.jailSpec!, network: 'relay', vendorHosts: ['api.z.ai'], passThroughHosts: ['api.z.ai:443'],
       authSources: [{ source: data, jailRel: '.local/share/opencode', mode: 'seed-writable', only: ['auth.json'] },
         { source: configHome, jailRel: '.config/opencode', mode: 'seed-writable' }] }
-    const sessionHome = join(isolated, 'session-data')
-    await mkdir(sessionHome)
-    vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
-    const launch = await openCodeCodingPlanLaunch(req, nativeModel, { ...env, XDG_DATA_HOME: sessionHome })
-      .finally(() => vi.unstubAllEnvs())
+    const launch = await openCodeCodingPlanLaunch(req, nativeModel, childEnv)
     expect(launch).toBeDefined()
     if (!launch) throw new Error('Coding Plan did not produce a protected launch')
     try {
@@ -158,7 +162,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await writeFile(join(configHome, 'opencode.json'), JSON.stringify({
       provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
     }))
-    await expect(check(env)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
+    await expect(check(childEnv)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
   }, 90_000)
 
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {
