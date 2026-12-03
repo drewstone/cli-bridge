@@ -129,7 +129,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     expect(launch).toBeDefined()
     if (!launch) throw new Error('Coding Plan did not produce a protected launch')
     try {
-      expect(launch.env.XDG_DATA_HOME).toBe(sessionHome)
+      expect(launch.env).toHaveProperty('XDG_DATA_HOME', sessionHome)
       expect(launch.jail.authSources).toEqual([])
       expect(launch.jail.vendorHosts).toEqual([])
       expect(launch.jail.passThroughHosts).toEqual([])
