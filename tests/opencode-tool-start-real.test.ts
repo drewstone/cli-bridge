@@ -89,6 +89,7 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
       XDG_CACHE_HOME: join(scratch, 'cache'),
       XDG_STATE_HOME: join(scratch, 'state'),
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        model: 'probe/m',
         provider: {
           probe: {
             npm: '@ai-sdk/openai-compatible',
@@ -115,7 +116,7 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
       cwd,
       session_id: 'tool-start-real',
       mode: 'byob',
-      model: 'opencode/probe/m',
+      model: 'opencode',
       messages: [{ role: 'user', content: 'wait for the command' }],
       agent_profile: { name: 'worker', harness: 'opencode', prompt: { instructions: ['Run the command you are asked to run.'] } },
     } as ChatRequest
@@ -130,9 +131,11 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
 
     const calls: Array<{ id: string; at: number }> = []
     const results: Array<{ id: string; at: number; output?: string }> = []
+    const providerModels: string[] = []
     let finish: string | undefined
     for await (const delta of backend.chat(req, null, new AbortController().signal)) {
       recorder.observe(delta)
+      providerModels.push(...(delta.provider_models ?? []))
       for (const call of delta.tool_calls ?? []) calls.push({ id: call.id, at: Date.now() })
       for (const result of delta.tool_results ?? []) results.push({ id: result.id, at: Date.now(), ...(result.output ? { output: result.output } : {}) })
       if (delta.finish_reason !== undefined) finish = delta.finish_reason
@@ -145,6 +148,8 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
     // Reported at its start: the sleep still had most of its time to run.
     expect(results[0]!.at - calls[0]!.at).toBeGreaterThanOrEqual((SLEEP_S - 1) * 1000)
     expect(finish).not.toBe('error')
+    // The bare route leaves model selection to OpenCode. Its observed model is reported once.
+    expect(providerModels).toEqual(['probe/m'])
 
     // One model-call span per step, each written live, before the request span.
     recorder.end()
