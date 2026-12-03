@@ -109,7 +109,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await mkdir(sessionData, { recursive: true })
     const childEnv = { ...env, XDG_DATA_HOME: sessionHome }
     vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
-    onTestFinished(() => vi.unstubAllEnvs())
+    onTestFinished(() => { vi.unstubAllEnvs() })
     const config = loadConfig({ BRIDGE_BACKENDS: 'opencode', BRIDGE_SUBSCRIPTIONS_ONLY: '1', OPENCODE_BIN: BIN, BRIDGE_DATA_DIR: join(isolated, 'bridge') })
     const catalog = createNativeCatalog(config)
     await catalog.admit(req, 'opencode', AbortSignal.timeout(45_000))
