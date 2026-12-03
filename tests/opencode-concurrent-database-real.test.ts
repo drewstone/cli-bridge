@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
 import { pinProtectedOpenCodeTurn } from '../src/backends/profile-support.js'
@@ -121,8 +121,15 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     req.jailSpec = { ...req.jailSpec!, network: 'relay', vendorHosts: ['api.z.ai'], passThroughHosts: ['api.z.ai:443'],
       authSources: [{ source: data, jailRel: '.local/share/opencode', mode: 'seed-writable', only: ['auth.json'] },
         { source: configHome, jailRel: '.config/opencode', mode: 'seed-writable' }] }
-    const launch = (await openCodeCodingPlanLaunch(req, nativeModel, env))!
+    const sessionHome = join(isolated, 'session-data')
+    await mkdir(sessionHome)
+    vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
+    const launch = await openCodeCodingPlanLaunch(req, nativeModel, { ...env, XDG_DATA_HOME: sessionHome })
+      .finally(() => vi.unstubAllEnvs())
+    expect(launch).toBeDefined()
+    if (!launch) throw new Error('Coding Plan did not produce a protected launch')
     try {
+      expect(launch.env.XDG_DATA_HOME).toBe(sessionHome)
       expect(launch.jail.authSources).toEqual([])
       expect(launch.jail.vendorHosts).toEqual([])
       expect(launch.jail.passThroughHosts).toEqual([])
