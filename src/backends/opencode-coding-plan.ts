@@ -46,7 +46,11 @@ export async function openCodeCodingPlanLaunch(req: ChatRequest, model: string |
     return undefined
   })
   if (priorAuth) return refuse('OpenCode Coding Plan needs a jail home without a preexisting native credential store.')
-  const credential = await readNativeState(join(env.XDG_DATA_HOME || join(env.HOME?.trim() || backendHome(), '.local/share'), NATIVE_AUTH_STORE))
+  // The child may use a private XDG directory for its retained session. Only
+  // the Bridge host's native login can fund this proxy.
+  const operator = opencodePlanParentEnv(req, model)
+  const dataHome = operator.XDG_DATA_HOME || join(operator.HOME?.trim() || backendHome(), '.local/share')
+  const credential = await readNativeState(join(dataHome, NATIVE_AUTH_STORE))
     .then((store) => nativeObject(store[OPENCODE_ZAI_PLAN_PROVIDER]))
     .catch(() => refuse('The enrolled OpenCode Coding Plan credential could not be read.'))
   if (credential.type !== 'api' || typeof credential.key !== 'string' || !credential.key.trim())
