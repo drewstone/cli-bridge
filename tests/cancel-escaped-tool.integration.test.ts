@@ -4,7 +4,7 @@
  * sleep alive; the cgroup the bridge created is what ends it.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -46,6 +46,9 @@ class EscapedSleepBackend implements Backend {
     ].join('\n')
     const spawned = await hostSpawner('/bin/sh', ['-c', script], {
       stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    spawned.child.stderr?.on('data', (chunk: Buffer) => {
+      appendFileSync(`${this.pidFile}.err`, chunk)
     })
     const onAbort = (): void => {
       void terminateSpawned(spawned)
@@ -99,7 +102,7 @@ describe.skipIf(process.platform !== 'linux')('cancel stops a tool that called s
           await reader?.read()
           escaped = await waitForLivePid(pidFile)
           expect(processGroup(escaped), `run ${run} sleep did not leave the process group`).toBe(escaped)
-          expect(readFileSync(`/proc/${escaped}/cgroup`, 'utf8')).toContain('cli-bridge-')
+          expect(trackedByBridge(escaped), `run ${run} sleep is outside the bridge cgroup and pid namespace`).toBe(true)
           expect(alive(escaped), `run ${run} sleep exited before cancel`).toBe(true)
 
           const cancel = await app.request(`/v1/runs/${runId}/cancel?wait_ms=8000`, {
@@ -143,6 +146,13 @@ function alive(pid: number): boolean {
   }
 }
 
+function trackedByBridge(pid: number): boolean {
+  const cgroup = readFileSync(`/proc/${pid}/cgroup`, 'utf8')
+  if (cgroup.includes('cli-bridge-')) return true
+  const status = readFileSync(`/proc/${pid}/status`, 'utf8')
+  return /^NSpid:\s+\d+\s+\d+/mu.test(status)
+}
+
 function processGroup(pid: number): number {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
   const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
@@ -160,7 +170,13 @@ async function waitForLivePid(file: string): Promise<number> {
     }
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
-  throw new Error(`escaped tool pid was not written to ${file}`)
+  let detail = ''
+  try {
+    detail = readFileSync(`${file}.err`, 'utf8').trim()
+  } catch {
+    // The tool wrote no stderr.
+  }
+  throw new Error(`escaped tool pid was not written to ${file}${detail ? `: ${detail}` : ''}`)
 }
 
 function waitForAbort(signal: AbortSignal): Promise<void> {

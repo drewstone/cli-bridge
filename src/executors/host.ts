@@ -22,10 +22,11 @@
  * first use and replaced by `configureHostExecutor` when a server starts.
  */
 
-import { type ChildProcess } from 'node:child_process'
+import { spawnSync, type ChildProcess } from 'node:child_process'
 import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { readFileSync } from 'node:fs'
 import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
@@ -220,6 +221,70 @@ const CGROUP_HANDOFF = [
   'exec "$@"',
 ].join('; ')
 
+/**
+ * Arguments that put the command in a new pid namespace this bridge owns.
+ * Cached after the first probe. A cgroup is preferred; this is the path when
+ * the process cannot create one. Killing the namespace's pid 1 ends every
+ * process in it, including a tool that called setsid.
+ */
+let pidNamespaceArgs: readonly string[] | undefined
+
+function pidNamespaceLaunchArgs(): readonly string[] {
+  if (pidNamespaceArgs) return pidNamespaceArgs
+  const plain = ['--pid', '--fork', '--mount-proc', '--']
+  const mapped = ['--map-root-user', ...plain]
+  for (const args of [plain, mapped]) {
+    const probe = spawnSync('/usr/bin/unshare', [...args, '/bin/true'], { timeout: 2_000 })
+    if (probe.status === 0) {
+      pidNamespaceArgs = args
+      return args
+    }
+  }
+  throw new Error('the bridge could not create a cgroup or a pid namespace to track tool processes')
+}
+
+let cachedTrackMode: 'cgroup' | 'pid' | 'group' | undefined
+
+/** Prefer a cgroup. A pid namespace is the bridge-owned session when mkdir is refused. */
+function trackMode(): 'cgroup' | 'pid' | 'group' {
+  if (cachedTrackMode) return cachedTrackMode
+  if (process.platform !== 'linux') {
+    cachedTrackMode = 'group'
+    return cachedTrackMode
+  }
+  try {
+    const probe = createOwnedCgroup()
+    probe.remove()
+    cachedTrackMode = 'cgroup'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'ENOSYS' && code !== 'ENOENT') {
+      throw error
+    }
+    cachedTrackMode = 'pid'
+  }
+  return cachedTrackMode
+}
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function namespaceInitPid(outerPid: number): number | undefined {
+  try {
+    const text = readFileSync(`/proc/${outerPid}/task/${outerPid}/children`, 'utf8').trim()
+    const first = text.split(/\s+/u).find((value) => /^\d+$/u.test(value))
+    return first === undefined ? undefined : Number(first)
+  } catch {
+    return undefined
+  }
+}
+
 export const hostSpawner: Spawner = async (bin, args, opts) => {
   if (opts.probe) { hostProbes.inFlight += 1; hostProbes.started += 1 }
   else await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
@@ -228,17 +293,28 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
   let jailCleanup: (() => Promise<void> | void) | undefined
   let child: ChildProcess | undefined
   let owned: OwnedCgroup | undefined
+  let namespaceInit: number | undefined
   let stopPromise: Promise<void> | null = null
   const terminate = (): Promise<void> => {
     if (!child && !owned) return Promise.resolve()
     stopPromise ??= (async () => {
       if (child) await killTree(child)
+      if (namespaceInit !== undefined) {
+        try {
+          process.kill(namespaceInit, 'SIGKILL')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+        }
+      }
       if (owned) await owned.kill()
       const pid = child?.pid
       const exit = child?.exitCode ?? 'none'
       const signal = child?.signalCode ?? 'none'
       if (pid !== undefined && process.platform !== 'win32' && processGroupExists(pid)) {
         throw new Error(`host process group ${pid} is still alive after termination (exit=${exit} signal=${signal})`)
+      }
+      if (namespaceInit !== undefined && processExists(namespaceInit)) {
+        throw new Error(`pid namespace init ${namespaceInit} is still alive after termination (exit=${exit} signal=${signal})`)
       }
       if (owned?.populated()) {
         throw new Error(`owned cgroup ${owned.name} still has tasks after termination (exit=${exit} signal=${signal})`)
@@ -279,18 +355,21 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     opts.signal?.throwIfAborted()
     const env = withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, spawnPassthroughKeys(opts, jailed)), opts.lineageEnv)
     const nativeStore = effectiveNativeStore(opts, jailed, env)
-    // Linux: the command waits until this process has moved it into the cgroup
-    // cancel will kill. setsid happens after that, so the tool tree stays in
-    // the cgroup. Elsewhere, the detached process group is the only bound.
-    const tracked = process.platform === 'linux'
-    if (tracked) owned = createOwnedCgroup()
-    const command = tracked
+    // Linux tracks the command by a cgroup the bridge creates. A tool that
+    // calls setsid stays in that cgroup. When the cgroup cannot be created,
+    // the command runs in a pid namespace the bridge creates instead: killing
+    // its pid 1 ends every process in it. Elsewhere, the process group is the bound.
+    const mode = trackMode()
+    if (mode === 'cgroup') owned = createOwnedCgroup()
+    const command = mode === 'cgroup'
       ? {
           bin: '/bin/sh',
           args: ['-c', CGROUP_HANDOFF, 'cli-bridge', jailed.bin, ...jailed.args],
           env: { ...(env ?? process.env), CLI_BRIDGE_OWNED_CGROUP: owned!.name },
         }
-      : { bin: jailed.bin, args: jailed.args, env }
+      : mode === 'pid'
+        ? { bin: '/usr/bin/unshare', args: [...pidNamespaceLaunchArgs(), jailed.bin, ...jailed.args], env }
+        : { bin: jailed.bin, args: jailed.args, env }
     // detached: true → child is the leader of a new process group whose
     // pgid equals its pid. We do NOT call child.unref() — the bridge still
     // owns the child for the lifetime of the chat() call.
@@ -301,20 +380,24 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       env: command.env,
       detached: true,
     })
-    if (tracked) {
+    // Attach before any wait. A fast unshare failure emits 'exit' on nextTick.
+    let spawnError: Error | null = null
+    child.on('error', (err) => { spawnError = err })
+    child.once('exit', release)
+    child.once('error', release)
+    if (mode === 'cgroup') {
       if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
       owned!.adopt(child.pid)
     }
-    // Synchronous error capture — Node fires 'error' on nextTick for spawn
-    // failures (ENOENT/EACCES) which runs BEFORE the awaiter's microtask;
-    // if a backend attaches its listener after `await`, the event already
-    // happened. Capturing here guarantees we don't lose it.
-    let spawnError: Error | null = null
-    child.on('error', (err) => { spawnError = err })
-    // Auto-release the semaphore on exit/error, regardless of whether
-    // the backend remembered to call release(). Idempotent double-call.
-    child.once('exit', release)
-    child.once('error', release)
+    if (mode === 'pid') {
+      if (child.pid === undefined) throw new Error('host spawn did not return a pid for its namespace')
+      const deadline = Date.now() + 2_000
+      while (namespaceInit === undefined && Date.now() < deadline) {
+        namespaceInit = namespaceInitPid(child.pid)
+        if (namespaceInit === undefined) await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      if (namespaceInit === undefined) throw new Error('pid namespace did not start an init process')
+    }
     const result: SpawnResult = {
       child,
       effectiveNativeStore: nativeStore,
