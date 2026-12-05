@@ -1,7 +1,7 @@
 /**
  * Cancel through the bridge entry must stop a tool that left the process group.
  * The command is a setsid sleep. Killing the leader's process group leaves that
- * sleep alive; the cgroup the bridge created is what ends it.
+ * sleep alive; the cgroup or child subreaper the bridge created is what ends it.
  */
 
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -43,9 +43,15 @@ class EscapedSleepBackend implements Backend {
       '/usr/bin/setsid /bin/sh -c \'echo $$ > "$1"; exec /bin/sleep 120\' _ "$1" </dev/null &',
       'exec /bin/sleep 120',
     ].join('\n')
-    const spawned = await hostSpawner('/bin/sh', ['-c', script, 'tool', this.pidFile], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    let spawned
+    try {
+      spawned = await hostSpawner('/bin/sh', ['-c', script, 'tool', this.pidFile], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (error) {
+      appendFileSync(`${this.pidFile}.err`, error instanceof Error ? `${error.stack ?? error.message}\n` : String(error))
+      throw error
+    }
     spawned.child.stderr?.on('data', (chunk: Buffer) => {
       appendFileSync(`${this.pidFile}.err`, chunk)
     })
@@ -144,8 +150,9 @@ function alive(pid: number): boolean {
 function trackedByBridge(pid: number): boolean {
   const cgroup = readFileSync(`/proc/${pid}/cgroup`, 'utf8')
   if (cgroup.includes('cli-bridge-')) return true
-  const status = readFileSync(`/proc/${pid}/status`, 'utf8')
-  return /^NSpid:\s+\d+\s+\d+/mu.test(status)
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+  const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1])
+  return ppid !== 1
 }
 
 function processGroup(pid: number): number {

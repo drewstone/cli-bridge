@@ -412,7 +412,8 @@ export class OpencodeBackend implements NativeSessionBackend {
     if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
 
     // Ask the executor to stop what it owns. Host execution kills the cgroup
-    // the bridge created, so a tool that left the process group dies too.
+    // or the subreaper descendants the bridge created, so a tool that left
+    // the process group dies too.
     // Docker execution recycles the exclusive container slot because killing
     // the local `docker exec` client does not stop OpenCode inside it.
     const onAbort = (): void => { void terminateSpawned(spawned) }
