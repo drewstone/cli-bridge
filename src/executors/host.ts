@@ -330,7 +330,13 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
           env: { ...(env ?? process.env), CLI_BRIDGE_OWNED_CGROUP: owned!.name },
         }
       : mode === 'reaper'
-        ? { bin: subreaperHelper(), args: [jailed.bin, ...jailed.args], env }
+        ? {
+            // The helper execs this shell, which searches PATH. A direct execve of
+            // a bare name such as `pi` exits 127 and never starts the CLI.
+            bin: subreaperHelper(),
+            args: ['/bin/sh', '-c', 'exec "$@"', 'cli-bridge', jailed.bin, ...jailed.args],
+            env,
+          }
         : { bin: jailed.bin, args: jailed.args, env }
     // detached: true → child is the leader of a new process group whose
     // pgid equals its pid. We do NOT call child.unref() — the bridge still
