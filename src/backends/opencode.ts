@@ -411,9 +411,11 @@ export class OpencodeBackend implements NativeSessionBackend {
     const earlySpawnError = spawned.spawnError?.()
     if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
 
-    // Ask the executor to stop what it owns. Host execution uses a process
-    // group; Docker execution recycles the exclusive container slot because
-    // killing the local `docker exec` client does not stop OpenCode inside it.
+    // Ask the executor to stop what it owns. Host execution kills the cgroup
+    // or the subreaper descendants the bridge created, so a tool that left
+    // the process group dies too.
+    // Docker execution recycles the exclusive container slot because killing
+    // the local `docker exec` client does not stop OpenCode inside it.
     const onAbort = (): void => { void terminateSpawned(spawned) }
     signal.addEventListener('abort', onAbort, { once: true })
     // The spawner await above is exactly the window an early cancel can land

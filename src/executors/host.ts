@@ -2,11 +2,14 @@
  * Host spawner — node's `spawn` wrapped in a counting semaphore.
  *
  * Two layered protections:
- *   1. Detached process group (`detached: true`, kill(-pid)) so SIGTERM
- *      reaches the whole subtree — opencode/claude/kimi each fork helpers
- *      (model HTTP client, MCP servers, ripgrep, etc.) that would otherwise
- *      orphan to PID 1. Production evidence: 9+ orphan `opencode run`
- *      processes reparented to PID 1 with elapsed > 24h, each 300-600 MB.
+ *   1. A cgroup this bridge creates for the command. SIGTERM still goes to
+ *      the detached process group first. After that grace, cgroup.kill stops
+ *      every process the tool started, including one that called setsid and
+ *      left the group. When the process cannot create a cgroup, the command
+ *      is a child subreaper instead, and cancel kills the descendants that
+ *      reparent to it. A process group alone does not. Production evidence:
+ *      9+ orphan `opencode run` processes reparented to PID 1 with elapsed
+ *      > 24h, each 300-600 MB.
  *   2. Process-wide counting semaphore so parallel clients can't
  *      fork-bomb the host. Default cap 4; each `claude --print` is
  *      500MB-2GB resident, so 16 unchecked spawns OOM a 32GB box and
@@ -25,6 +28,8 @@ import { type ChildProcess } from 'node:child_process'
 import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
+import { killDescendants, subreaperHelper } from './subreaper.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
 import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
@@ -210,6 +215,37 @@ export function configureHostExecutor(limits: HostExecutorLimits): void {
   else processSemaphore = new HostSemaphore(limits)
 }
 
+/** Wait until adopt() has moved this process, then replace it with the command. */
+const CGROUP_HANDOFF = [
+  'name=$CLI_BRIDGE_OWNED_CGROUP',
+  'unset CLI_BRIDGE_OWNED_CGROUP',
+  'while ! grep -F -- "$name" /proc/self/cgroup >/dev/null 2>&1; do sleep 0.02; done',
+  'exec "$@"',
+].join('; ')
+
+let cachedTrackMode: 'cgroup' | 'reaper' | 'group' | undefined
+
+/** Prefer a cgroup. A child subreaper is the session when mkdir is refused. */
+function trackMode(): 'cgroup' | 'reaper' | 'group' {
+  if (cachedTrackMode) return cachedTrackMode
+  if (process.platform !== 'linux') {
+    cachedTrackMode = 'group'
+    return cachedTrackMode
+  }
+  try {
+    const probe = createOwnedCgroup()
+    probe.remove()
+    cachedTrackMode = 'cgroup'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'ENOSYS' && code !== 'ENOENT') {
+      throw error
+    }
+    cachedTrackMode = 'reaper'
+  }
+  return cachedTrackMode
+}
+
 export const hostSpawner: Spawner = async (bin, args, opts) => {
   if (opts.probe) { hostProbes.inFlight += 1; hostProbes.started += 1 }
   else await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
@@ -217,16 +253,36 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
   let releaseRequested = false
   let jailCleanup: (() => Promise<void> | void) | undefined
   let child: ChildProcess | undefined
+  let owned: OwnedCgroup | undefined
+  let reaper = false
   let stopPromise: Promise<void> | null = null
   const terminate = (): Promise<void> => {
-    if (!child) return Promise.resolve()
+    if (!child && !owned) return Promise.resolve()
     stopPromise ??= (async () => {
-      await killTree(child)
-      const pid = child.pid
-      if (pid !== undefined && process.platform !== 'win32' && processGroupExists(pid)) {
-        throw new Error(`host process group ${pid} is still alive after termination`)
+      const pid = child?.pid
+      // Descendants first, while this process is still alive to be their
+      // subreaper. Killing it first would reparent a setsid tool to init.
+      if (reaper && pid !== undefined) {
+        const left = await killDescendants(pid)
+        const exit = child?.exitCode ?? 'none'
+        const signal = child?.signalCode ?? 'none'
+        if (left.length > 0) {
+          throw new Error(`subreaper descendants ${left.join(',')} are still alive after termination (exit=${exit} signal=${signal})`)
+        }
       }
-      if (pid !== undefined && process.platform === 'win32' && child.exitCode === null && child.signalCode === null) {
+      if (child) await killTree(child)
+      if (owned) await owned.kill()
+      const exit = child?.exitCode ?? 'none'
+      const signal = child?.signalCode ?? 'none'
+      if (pid !== undefined && process.platform !== 'win32' && processGroupExists(pid)) {
+        throw new Error(`host process group ${pid} is still alive after termination (exit=${exit} signal=${signal})`)
+      }
+      if (owned?.populated()) {
+        throw new Error(`owned cgroup ${owned.name} still has tasks after termination (exit=${exit} signal=${signal})`)
+      }
+      owned?.remove()
+      owned = undefined
+      if (pid !== undefined && process.platform === 'win32' && child?.exitCode === null && child?.signalCode === null) {
         throw new Error(`host process ${pid} termination is unconfirmed`)
       }
     })().catch((error) => {
@@ -260,27 +316,48 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     opts.signal?.throwIfAborted()
     const env = withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, spawnPassthroughKeys(opts, jailed)), opts.lineageEnv)
     const nativeStore = effectiveNativeStore(opts, jailed, env)
+    // Linux tracks the command by a cgroup the bridge creates. A tool that
+    // calls setsid stays in that cgroup. When the cgroup cannot be created,
+    // the command is a child subreaper: a setsid tool is reparented to it,
+    // and cancel kills those descendants. Elsewhere, the process group is the bound.
+    const mode = trackMode()
+    reaper = mode === 'reaper'
+    if (mode === 'cgroup') owned = createOwnedCgroup()
+    const command = mode === 'cgroup'
+      ? {
+          bin: '/bin/sh',
+          args: ['-c', CGROUP_HANDOFF, 'cli-bridge', jailed.bin, ...jailed.args],
+          env: { ...(env ?? process.env), CLI_BRIDGE_OWNED_CGROUP: owned!.name },
+        }
+      : mode === 'reaper'
+        ? { bin: subreaperHelper(), args: [jailed.bin, ...jailed.args], env }
+        : { bin: jailed.bin, args: jailed.args, env }
     // detached: true → child is the leader of a new process group whose
-    // pgid equals its pid. kill(-pid, sig) reaches every descendant. We
-    // do NOT call child.unref() — the bridge still owns the child for
-    // the lifetime of the chat() call.
-    child = spawn(jailed.bin, jailed.args, {
+    // pgid equals its pid. We do NOT call child.unref() — the bridge still
+    // owns the child for the lifetime of the chat() call.
+    child = spawn(command.bin, command.args, {
       signal: opts.signal,
       stdio: opts.stdio ?? ['ignore', 'pipe', 'pipe'],
       cwd: opts.cwd,
-      env,
+      env: command.env,
       detached: true,
     })
-    // Synchronous error capture — Node fires 'error' on nextTick for spawn
-    // failures (ENOENT/EACCES) which runs BEFORE the awaiter's microtask;
-    // if a backend attaches its listener after `await`, the event already
-    // happened. Capturing here guarantees we don't lose it.
+    // Attach before any wait. A fast helper failure emits 'exit' on nextTick.
     let spawnError: Error | null = null
     child.on('error', (err) => { spawnError = err })
-    // Auto-release the semaphore on exit/error, regardless of whether
-    // the backend remembered to call release(). Idempotent double-call.
     child.once('exit', release)
     child.once('error', release)
+    if (mode === 'cgroup') {
+      if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
+      owned!.adopt(child.pid)
+    }
+    if (mode === 'reaper') {
+      await new Promise((resolve) => setImmediate(resolve))
+      if (spawnError) throw spawnError
+      if (child.exitCode !== null) {
+        throw new Error(`subreaper helper exited ${child.exitCode} before the command started`)
+      }
+    }
     const result: SpawnResult = {
       child,
       effectiveNativeStore: nativeStore,
