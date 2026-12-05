@@ -40,11 +40,10 @@ class EscapedSleepBackend implements Backend {
     signal: AbortSignal,
   ): AsyncIterable<ChatDelta> {
     const script = [
-      `/usr/bin/setsid /bin/sh -c 'echo $$ > ${shellQuote(this.pidFile)}; exec /bin/sleep 120' >/dev/null 2>&1 </dev/null &`,
-      'echo "leader:$$"',
+      '/usr/bin/setsid /bin/sh -c \'echo $$ > "$1"; exec /bin/sleep 120\' _ "$1" </dev/null &',
       'exec /bin/sleep 120',
     ].join('\n')
-    const spawned = await hostSpawner('/bin/sh', ['-c', script], {
+    const spawned = await hostSpawner('/bin/sh', ['-c', script, 'tool', this.pidFile], {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     spawned.child.stderr?.on('data', (chunk: Buffer) => {
@@ -132,10 +131,6 @@ describe.skipIf(process.platform !== 'linux')('cancel stops a tool that called s
     120_000,
   )
 })
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`
-}
 
 function alive(pid: number): boolean {
   try {
