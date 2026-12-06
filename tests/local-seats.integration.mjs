@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -20,7 +21,14 @@ async function pids(path) {
 }
 
 function exists(pid) {
-  try { process.kill(pid, 0); return true } catch (error) { if (error.code === 'ESRCH') return false; throw error }
+  try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return false; throw error }
+  // A killed process the process that adopted it has not reaped yet is a zombie: signal 0 still finds it, but it
+  // is dead. A loaded gate host can leave one past the settlement wait (deploy check of 61ac32a1 on beelink1).
+  if (process.platform !== 'linux') return true
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    return !['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0])
+  } catch { return false }
 }
 
 async function until(check, message) {
