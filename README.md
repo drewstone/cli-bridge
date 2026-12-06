@@ -191,8 +191,9 @@ sh scripts/install-harness.sh all
 `grok agent stdio` ([acp-agents.ts](src/backends/acp-agents.ts)). Enable `BRIDGE_BACKENDS=grok`
 (`cursor` is accepted as the same backend) and set `GROK_BIN` when `grok` is not on `PATH`.
 
-Send `grok/<model>`; `cursor/<model>` is an alias for existing callers, and `grok`, `grok/default`
-keep the agent's configured model. The model must be one the session's `configOptions` list
+Send `grok/<model>`; `cursor/<model>` is an alias for existing callers. `grok` keeps the agent's
+configured model; `grok/default` selects the model the session lists as `default` (Cursor's Auto
+under a Cursor key) and keeps the configured one where none is listed. The model must be one the session's `configOptions` list
 (`grok-4.7`, `composer-2.5`, `claude-opus-5-5`, `gpt-6.2-sol` and others under a Cursor key);
 another is refused before any prompt. `agent_profile.model.reasoningEffort` sets the session's
 `reasoning_effort` when the selected model offers that value.

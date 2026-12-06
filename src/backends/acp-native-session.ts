@@ -153,6 +153,9 @@ export async function applyAcpSessionConfig(
       const entry = record(option)
       return typeof entry?.value === 'string' ? [entry.value] : []
     }) : null
+    // `<agent>/default` takes the agent's own `default` model where it lists one (Cursor's Auto under a Cursor key),
+    // else leaves the model the agent's configuration names.
+    if (configId === 'model' && value === 'default' && !offered?.includes(value)) continue
     if (offered && !offered.includes(value)) {
       throw new BackendError(`${name} offers ${configId} ${offered.join(', ')} for this session, not ${JSON.stringify(value)}`,
         'not_configured', undefined, { providerDispatch: 'not_started' })

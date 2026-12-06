@@ -3,7 +3,8 @@
  * models, signed in with the enrolled Cursor key. Runs only inside an admitted Beelink gate:
  * `pnpm exec tsx tests/grok-real.integration.ts`. It proves, through the Bridge's HTTP API, a turn with the
  * profile's appended prompt, model and reasoning effort; usage; native resume after a Bridge restart under the
- * `cursor/` alias; a steer of a running retained turn; and cancellation that leaves no agent process.
+ * `cursor/` alias; the listed `default` model; a steer of a running retained turn; and cancellation that leaves no agent
+ * process.
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -118,6 +119,14 @@ try {
   const unknown = await call('/v1/chat/completions', { model: 'grok/no-such-model', cwd, messages: [{ role: 'user', content: 'must not run' }] })
   assert.ok(unknown.response.status >= 400, JSON.stringify(unknown.data))
   assert.match(JSON.stringify(unknown.data), /offers model/)
+
+  // `default` selects the model the session lists by that name (Cursor's Auto under a Cursor key), the model Fleet's
+  // Cursor lanes ran on.
+  const auto = await api('/v1/chat/completions', { model: 'cursor/default', cwd,
+    messages: [{ role: 'user', content: 'Reply with only the word OK. Do not use any tools.' }] })
+  assert.match(auto.choices[0].message.content as string, /OK/)
+  assert.ok(auto.usage?.prompt_tokens > 0, JSON.stringify(auto.usage))
+  receipt.auto = { usage: auto.usage }
 
   // Steer: a retained turn is running; the steer cancels its prompt and the agent answers the steer instead.
   const retained = `grok-steer-${randomBytes(3).toString('hex')}`, steered = `STEERED-${randomBytes(4).toString('hex')}`

@@ -20,7 +20,7 @@ const ALIASES: Record<string, readonly ModelSpec[]> = {
   'claude-code': ['sonnet', 'opus', 'haiku'].map((id) => ({ id })),
   'kimi-code': ['kimi-for-coding', 'kimi-k2.6'].map((id) => ({ id })),
   claudish: ['openrouter@deepseek/deepseek-r1', 'google@gemini-2.0-flash', 'zai@glm-4.6'].map((id) => ({ id })),
-  grok: [{ id: 'default', note: 'native configured model; grok/<model> (or cursor/<model>) selects one grok lists for the session' }],
+  grok: [{ id: 'default', note: "the session's listed `default` model (Cursor's Auto under a Cursor key), else the configured one; grok/<model> (or cursor/<model>) selects one grok lists for the session" }],
   codex: [{ id: 'default', note: 'native no-override wire route; concrete native model required for a canonical seat' }],
 }
 

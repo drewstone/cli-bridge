@@ -276,7 +276,8 @@ export class AcpBackend implements NativeSessionBackend {
         'not_configured',
       )
     }
-    return named && named !== 'default' ? named : null
+    // An agent with model control is handed `default` too: it selects that listed model or keeps its configured one.
+    return named && (named !== 'default' || this.controls.models) ? named : null
   }
 
   matches(model: string): boolean {
