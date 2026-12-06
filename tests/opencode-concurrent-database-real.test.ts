@@ -112,7 +112,8 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     onTestFinished(() => { vi.unstubAllEnvs() })
     const config = loadConfig({ BRIDGE_BACKENDS: 'opencode', BRIDGE_SUBSCRIPTIONS_ONLY: '1', OPENCODE_BIN: BIN, BRIDGE_DATA_DIR: join(isolated, 'bridge') })
     const catalog = createNativeCatalog(config)
-    await catalog.admit(req, 'opencode', AbortSignal.timeout(45_000))
+    // Every check() below reuses this signal; on a loaded gate host the rounds together passed 45 s.
+    await catalog.admit(req, 'opencode', AbortSignal.timeout(150_000))
     const check = (environment: NodeJS.ProcessEnv) => req.subscriptionAdmission!.check({ cwd, model: req.model, env: environment, executor: 'host' })
     await expect(check(childEnv)).rejects.toThrow('pin both primary and auxiliary work')
     pinProtectedOpenCodeTurn(req, nativeModel, childEnv)
@@ -163,7 +164,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
       provider: { 'zai-coding-plan': { options: { baseURL: 'https://api.z.ai/api/paas/v4' } } },
     }))
     await expect(check(childEnv)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
-  }, 90_000)
+  }, 180_000)
 
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {
     const a = request('node/a'), b = request('node?a')

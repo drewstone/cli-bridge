@@ -107,7 +107,8 @@ describe('every backend forwards lineage beside the jail', () => {
     const dir = join(__dirname, '..', 'src', 'backends')
     for (const file of readdirSync(dir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
       const source = readFileSync(join(dir, file), 'utf8')
-      const jails = source.split('{ jail: req.jailSpec }').length - 1
+      // A Coding Plan launch may substitute its own jail (`codingPlan?.jail ?? req.jailSpec`); it is still the request's jail forward.
+      const jails = source.match(/\{ jail: (?:\S+ \?\? )?req\.jailSpec \}/g)?.length ?? 0
       const lineages = source.split('{ lineageEnv: req.childLineage }').length - 1
       expect({ file, lineages }).toEqual({ file, lineages: jails })
     }

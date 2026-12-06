@@ -30,13 +30,19 @@ function workspace(): string {
   return d
 }
 
-/** Drive one chat turn far enough to reach jail registration, with a spawner that never runs. */
+/**
+ * Drive one chat turn far enough to reach jail registration, with a spawner that never runs. Each attempt
+ * registers its paths on its own copy of the request's jail (runner-continuation.ts), so the paths are read
+ * from the jail the spawner receives.
+ */
 async function registerPaths(req: ChatRequest, spec: JailSpec): Promise<string[]> {
   req.jailSpec = spec
+  let spawned: JailSpec | undefined
   const backend = new OpencodeBackend({
     bin: 'opencode',
     timeoutMs: 1_000,
-    spawner: () => {
+    spawner: (_bin, _args, opts) => {
+      spawned = opts.jail ?? undefined
       throw new Error('spawn refused: this test only exercises pre-spawn registration')
     },
   })
@@ -47,7 +53,8 @@ async function registerPaths(req: ChatRequest, spec: JailSpec): Promise<string[]
   } catch {
     /* expected: registration happens before the refused spawn */
   }
-  return spec.extraReadablePaths ?? []
+  expect(spawned).toBeDefined()
+  return spawned?.extraReadablePaths ?? []
 }
 
 describe('opencode fs-jail binary visibility', () => {

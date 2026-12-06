@@ -4106,6 +4106,7 @@ describe('retained Agent Interface sessions', () => {
     expect([...replayBody.matchAll(/data: (\{.*\})\r?\n/gu)].map(match => JSON.parse(match[1]!).sequence).every(sequence => sequence > events[0].sequence)).toBe(true)
   })
 
+  // 10,001 synchronous SQLite writes: 1-3 s alone, over vitest's default 5 s on a loaded gate host.
   it('prunes acknowledged interaction records but preserves unknown-effect tombstones', () => {
     const db = new Database(':memory:')
     createInteractionOperationSchema(db)
@@ -4186,7 +4187,7 @@ describe('retained Agent Interface sessions', () => {
       unknownBinding.interactionId,
     )).toMatchObject({ operationId: unknownOperation.operationId, phase: 'effect_unknown' })
     db.close()
-  })
+  }, 30_000)
 })
 
 describe('retained chat deltas', () => {
