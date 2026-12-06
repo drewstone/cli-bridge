@@ -16,8 +16,8 @@ describe.each([new LinuxBwrapJail(), new LinuxLandlockJail()])('$name Git reposi
       for (const role of ['planner', 'builder']) {
         const cwd = join(root, role)
         await mkdir(cwd)
-        const spec = hostRequestJail({ model: 'test', messages: [], cwd, agent_profile: { tags: [role] } }, 'claude-code', {
-          BRIDGE_JAIL_MODE: 'fs-jail', BRIDGE_JAIL_RW_PATHS: remote, BRIDGE_JAIL_RW_PROFILE_TAG: 'builder',
+        const spec = hostRequestJail({ model: 'test', messages: [], cwd, agent_profile: { tags: [role] } }, 'git', {
+          BRIDGE_JAIL_HOST_EGRESS_ENFORCED: '1', BRIDGE_JAIL_MODE: 'fs-jail', BRIDGE_JAIL_RW_PATHS: remote, BRIDGE_JAIL_RW_PROFILE_TAG: 'builder',
         })
         if (!spec) throw new Error('Missing enforced host jail')
         const git = async (...args: string[]) => {
