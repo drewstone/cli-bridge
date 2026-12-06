@@ -379,7 +379,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
 
   app.get('/', (c) => c.json({
     name: 'cli-bridge',
-    version: '0.3.0',
+    version: '0.4.0',
     scheme: 'bridge/<harness>/<model>',
     // Configured enforcement and trusted-port presence, never readiness or grant authority.
     hostPolicy,
