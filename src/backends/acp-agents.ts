@@ -82,3 +82,4 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
     session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
     steer: 'interrupt',
   },
+}
