@@ -58,9 +58,9 @@ const VENDOR_HOSTS: Record<string, readonly string[]> = {
   // during a turn (measured 2026-11-24 on Kimi Code 2.7.2); its telemetry host stays refused.
   'kimi-code': KIMI_HOSTS,
   kimi: KIMI_HOSTS,
-  // Cursor Agent calls api2.cursor.sh, then its agent endpoint agentn.global.api5.cursor.sh, for every
-  // turn (measured 2026-11-24, cursor-agent 2026.11.22).
-  cursor: ['api2.cursor.sh', 'agentn.global.api5.cursor.sh'],
+  // Grok 2.0.13 signed in with a Cursor key resolves api2.cursor.sh and api3.cursor.sh for a turn (measured
+  // 2026-12-06 by the DNS queries of one `grok -p` turn); an xAI-signed Grok's hosts are not measured.
+  grok: ['api2.cursor.sh', 'api3.cursor.sh'],
 }
 
 export function vendorHostsFor(backendName: string): string[] {

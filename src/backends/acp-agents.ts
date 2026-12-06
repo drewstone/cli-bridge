@@ -15,12 +15,16 @@
  *   each model call's usage as `_meta.usage` on an empty `agent_message_chunk`, none on the prompt
  *   result. A second `session/prompt` ends the running one, as Copilot's does. `--approval-mode yolo`
  *   runs every tool without asking.
- * - Grok CLI 1.0.88 (`grok agent stdio`) takes its route from `GROK_MODELS_BASE_URL` and its model
- *   entries and default from `~/.grok/config.toml` (a model only in `managed_config.toml` is lost on
- *   `session/resume`). Its model reaches MCP tools only through its own `use_tool` tool. It reports
- *   usage as `_meta.usage` on the prompt result. A second `session/prompt` waits behind the running
- *   one (`_x.ai/queue/changed`), so a steer cancels the running prompt first; the agent answers it
- *   `cancelled` and answers the steer about 0.4 s later. `--always-approve` runs every tool without asking.
+ * - Grok 2.0.13 (`grok agent stdio`, the agent-host that `grok` and `cursor-agent` both run since Cursor's
+ *   switch to Grok Build) signs in with a Cursor API key (`CURSOR_API_KEY`, which the Bridge reads from its
+ *   owner-only token file, lib/cursor-auth.ts), an xAI key or a stored `grok login`. One turn under a Cursor key
+ *   reaches api2.cursor.sh and api3.cursor.sh. Its `session/new` takes the profile's prompt as `_meta.rules`
+ *   (appended to its system prompt) and `_meta.systemPromptOverride` (replacing it); a resumed session keeps
+ *   them. `session/set_config_option` (`model`, `reasoning_effort`, a bare string value) selects the session's
+ *   model from the ones its `configOptions` list and that model's effort; an unlisted model is refused. It
+ *   reports usage as `_meta.usage` on the prompt result, naming reasoning `reasoningTokens` and cache writes
+ *   `cacheCreationTokens`. A second `session/prompt` waits behind the running one (`_x.ai/queue/changed`),
+ *   so a steer cancels the running prompt first. `--always-approve` runs every tool without asking.
  * - DeepSeek Harness 0.2.2-rc.1 (`dsh --profile acp`) takes its provider route and model from a profile
  *   patch, such as `~/.dsh/cordis.patch.yml`, and mounts stdio and HTTP MCP servers from `session/new`.
  *   Its ACP answers carry no token counts (`usage_update` is context occupancy, `used` and `size`, and
@@ -35,9 +39,11 @@
 import type { AcpHarnessName } from '../config.js'
 import type { AcpBackendOptions } from './acp.js'
 import { dshSessionUsage } from './dsh-usage.js'
+import { cursorEnvironment } from '../lib/cursor-auth.js'
 
 export type AcpAgentLaunch = Pick<AcpBackendOptions,
-  'acpArgs' | 'unattendedArgs' | 'env' | 'envPassthroughKeys' | 'mcpConfigArgs' | 'cumulativeUsage' | 'usageSource' | 'steer'>
+  'acpArgs' | 'unattendedArgs' | 'env' | 'envPassthroughKeys' | 'credentials' | 'mcpConfigArgs' | 'cumulativeUsage' | 'usageSource'
+  | 'steer' | 'aliases' | 'session'>
 
 export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
   hermes: { acpArgs: ['acp'], steer: { command: '/steer' } },
@@ -68,7 +74,11 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
   grok: {
     acpArgs: ['agent', 'stdio'],
     unattendedArgs: ['agent', '--always-approve', 'stdio'],
-    envPassthroughKeys: ['XAI_API_KEY', 'GROK_MODELS_BASE_URL', 'GROK_MODELS_LIST_URL', 'GROK_XAI_API_BASE_URL', 'GROK_MAX_RETRIES'],
+    envPassthroughKeys: ['CURSOR_API_KEY', 'XAI_API_KEY', 'GROK_HOME', 'GROK_MODELS_BASE_URL', 'GROK_MODELS_LIST_URL',
+      'GROK_XAI_API_BASE_URL', 'GROK_MAX_RETRIES'],
+    credentials: cursorEnvironment,
+    // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
+    aliases: ['cursor'],
+    session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
     steer: 'interrupt',
   },
-}

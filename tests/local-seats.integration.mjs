@@ -75,13 +75,14 @@ setInterval(() => {}, 1000);
   await until(() => owned.every((pid) => !exists(pid)), 'a readonly probe PID survived inventory settlement')
 })
 
-test('an enrolled Cursor token is a subscription seat only while its plan reading shows room', async (context) => {
-  const root = await mkdtemp(join(tmpdir(), 'bridge-seat-cursor-'))
+test('an enrolled Cursor token is a Grok subscription seat only while its plan reading shows room', async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-seat-grok-'))
   context.after(() => rm(root, { recursive: true, force: true }))
-  const bin = join(root, 'cursor-agent')
-  // Cursor's own status for the token it is handed; it names no plan, so the plan reading decides.
+  const bin = join(root, 'grok')
+  // Grok's own whoami for the Cursor token it is handed; it names no plan, so the plan reading decides.
   await writeFile(bin, `#!${process.execPath}
-if (process.argv.includes('--version')) { console.log('2026.11.22-fixture'); process.exit(0) }
+if (process.argv.includes('--version')) { console.log('grok 2.0.13-fixture'); process.exit(0) }
+if (process.argv.slice(2).join(' ') !== 'whoami --format json') process.exit(2)
 console.log(JSON.stringify({ status: 'authenticated', isAuthenticated: !!process.env.CURSOR_API_KEY }))
 `, { mode: 0o755 })
   const token = 'cursor-service-token-fixture'
@@ -90,7 +91,7 @@ console.log(JSON.stringify({ status: 'authenticated', isAuthenticated: !!process
   const readingFile = join(root, 'usage-cursor.json')
   const reading = (used, extra = {}) => writeFile(readingFile, JSON.stringify({ ok: true, plan: 'Ultra', windows: [{ label: '7d auto', used }], ...extra }))
   const seat = async (env = {}) => (await detectLocalSeats({
-    config: loadConfig({ BRIDGE_BACKENDS: 'cursor', CURSOR_BIN: bin }), harnesses: ['cursor'],
+    config: loadConfig({ BRIDGE_BACKENDS: 'cursor', GROK_BIN: bin }), harnesses: ['grok'],
     env: { PATH: process.env.PATH, HOME: root, CURSOR_API_KEY_FILE: tokenFile, ...env },
   }))[0]
   const planned = { CURSOR_PLAN_READING_FILE: readingFile }
@@ -103,6 +104,7 @@ console.log(JSON.stringify({ status: 'authenticated', isAuthenticated: !!process
   assert.equal(room.status, 'authenticated')
   assert.equal(room.authMode, 'subscription')
   assert.equal(room.credential, 'plan_key')
+  assert.equal(room.provider, 'cursor')
   assert.ok(!JSON.stringify(room).includes(token))
   await reading(0.95)
   assert.equal((await seat(planned)).authMode, 'api_key', 'a window past 90% may not cover the turn')
@@ -176,7 +178,7 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
   const loginState = JSON.stringify({ access_token: 'fixture-kimi-access', refresh_token: 'fixture-kimi-refresh',
     expires_at: Math.floor(Date.now() / 1000) + 60, scope: '', token_type: 'Bearer', expires_in: 3600 })
   await writeFile(login, loginState, { mode: 0o600 })
-  const missing = Object.fromEntries(['CLAUDE', 'CODEX', 'GEMINI', 'CURSOR', 'PI'].map((name) => [`${name}_BIN`, join(root, `missing-${name.toLowerCase()}`)]))
+  const missing = Object.fromEntries(['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI'].map((name) => [`${name}_BIN`, join(root, `missing-${name.toLowerCase()}`)]))
   const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'),
     XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.local/state'), BRIDGE_DATA_DIR: join(root, 'bridge'),
     // OpenCode answers from its bundled catalog, so the result does not depend on models.dev.

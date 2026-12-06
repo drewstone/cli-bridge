@@ -16,14 +16,20 @@
  *   → session/cancel {sessionId}               when the turn is cancelled
  *
  * The agent answers with the model its own configuration names: the model id is the bare backend
- * name (the harness id) or its alias, and `<name>/<model>` is refused. One bin per backend instance; how each
- * agent starts, takes MCP servers, reports usage and steers is in acp-agents.ts.
+ * name (the harness id) or its alias, and `<name>/<model>` is refused, unless the agent selects its model
+ * per session (`session.models`, Grok): then `<name>/<model>` sets that model and the profile's reasoning
+ * effort with `session/set_config_option`, and `<name>` or `<name>/default` keeps its configured one. One
+ * bin per backend instance; how each agent starts, takes MCP servers, reports usage and steers is in
+ * acp-agents.ts.
  */
 
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
-import { AcpNativeSession, acpChunkUsage, acpPromptUsage, acpUsageSince, type AcpSteer, type AcpUsage, type AcpUsageSource } from './acp-native-session.js'
+import {
+  AcpNativeSession, acpChunkUsage, acpPromptUsage, acpUsageSince, applyAcpSessionConfig,
+  type AcpSessionControls, type AcpSessionSetup, type AcpSteer, type AcpUsage, type AcpUsageSource,
+} from './acp-native-session.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import type { SessionRecord } from '../sessions/store.js'
@@ -33,6 +39,7 @@ import { terminateSpawned } from '../executors/process-tree.js'
 import { contentToText } from './content.js'
 import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile, type MaterializedMcpConfig } from './profile-mcp.js'
 import { resolvePromptMessages } from './profile-prompt.js'
+import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { versionHealth } from './health.js'
 import { attachNdjsonRpc, type JsonRpcMessage, type NdjsonRpc, RpcCallError } from './ndjson-rpc.js'
@@ -42,6 +49,8 @@ export interface AcpBackendOptions {
   name: string
   /** The Bridge's shorter key for the agent (`copilot`), also accepted as its model id. */
   alias?: string
+  /** Further model-id prefixes that reach this agent, such as `cursor` for Grok. */
+  aliases?: string[]
   /** Binary to spawn, e.g. 'hermes'. */
   bin: string
   /** Subcommand args that start the ACP server. Default ['acp']. */
@@ -55,6 +64,10 @@ export interface AcpBackendOptions {
   env?: Record<string, string>
   /** The variables the agent reads its route from, carried past the host allowlist by exact name. */
   envPassthroughKeys?: string[]
+  /** Adds the agent's credential to its environment from an owner-only file, never argv (Grok's Cursor key). */
+  credentials?: (env: NodeJS.ProcessEnv) => Promise<NodeJS.ProcessEnv>
+  /** How a session takes the profile's model, reasoning effort and prompt; without it they are refused. */
+  session?: AcpSessionControls
   /**
    * Launch args naming a private MCP config file, for an agent that ignores `mcpServers` in
    * `session/new`. Without it the servers go inline in `session/new`.
@@ -120,11 +133,14 @@ export class AcpBackend implements NativeSessionBackend {
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   private readonly alias: string
+  private readonly aliases: string[]
   private readonly bin: string
   private readonly acpArgs: string[]
   private readonly unattendedArgs: string[]
   private readonly env: Record<string, string>
   private readonly envPassthroughKeys: string[]
+  private readonly credentials: ((env: NodeJS.ProcessEnv) => Promise<NodeJS.ProcessEnv>) | null
+  private readonly controls: AcpSessionControls
   private readonly mcpConfigArgs: ((path: string) => string[]) | null
   private readonly cumulativeUsage: boolean
   private readonly usageSource: AcpUsageSource | null
@@ -135,12 +151,15 @@ export class AcpBackend implements NativeSessionBackend {
   constructor(opts: AcpBackendOptions) {
     this.name = opts.name
     this.alias = opts.alias ?? opts.name
+    this.aliases = [this.name, this.alias, ...(opts.aliases ?? [])]
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.bin = opts.bin
     this.acpArgs = opts.acpArgs ?? ['acp']
     this.unattendedArgs = opts.unattendedArgs ?? this.acpArgs
     this.env = opts.env ?? {}
     this.envPassthroughKeys = [...(opts.envPassthroughKeys ?? []), ...Object.keys(this.env)]
+    this.credentials = opts.credentials ?? null
+    this.controls = opts.session ?? {}
     this.mcpConfigArgs = opts.mcpConfigArgs ?? null
     this.cumulativeUsage = opts.cumulativeUsage ?? false
     this.usageSource = opts.usageSource ?? null
@@ -162,7 +181,35 @@ export class AcpBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return acpNativeCapabilities(this.name)
+    return acpNativeCapabilities(this.name, this.controls)
+  }
+
+  /** The agent's environment: the operator's, the Bridge's own variables, then its credential. */
+  private async environment(): Promise<NodeJS.ProcessEnv> {
+    const env = { ...process.env, ...this.env }
+    return this.credentials ? await this.credentials(env) : env
+  }
+
+  /**
+   * What the turn's session opens with, for an agent with session controls: the profile's prompt as
+   * `session/new` `_meta`, then its model and reasoning effort as config options. Refused before any spawn
+   * when the agent has no control for one of them.
+   */
+  private sessionSetup(req: ChatRequest, session: SessionRecord | null): AcpSessionSetup | undefined {
+    const model = this.sessionModel(req.model)
+    // Only an agent with session model control takes an effort; the others run their configured one, as before.
+    const effort = this.controls.models ? resolveRequestedReasoningEffort(req, session) : null
+    const prompt = resolveAgentProfile(req, session)?.prompt
+    const append = [prompt?.appendSystemPrompt, ...(prompt?.instructions ?? [])]
+      .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
+    const meta: Record<string, unknown> = {}
+    if (typeof prompt?.systemPrompt === 'string' && this.controls.prompt?.replace) meta[this.controls.prompt.replace] = prompt.systemPrompt
+    if (append.length > 0 && this.controls.prompt?.append) meta[this.controls.prompt.append] = append.join('\n\n')
+    const config = [
+      ...(model ? [{ configId: 'model', value: model }] : []),
+      ...(effort ? [{ configId: 'reasoning_effort', value: effort }] : []),
+    ]
+    return Object.keys(meta).length > 0 || config.length > 0 ? { ...(Object.keys(meta).length > 0 ? { meta } : {}), config } : undefined
   }
 
   /**
@@ -171,15 +218,16 @@ export class AcpBackend implements NativeSessionBackend {
    * that already holds the agent's session id continues it.
    */
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
-    this.assertConfiguredModel(req.model)
     // Refuses a profile prompt intent ACP cannot carry, exactly as a one-shot turn does.
     resolvePromptMessages(req, session, this.name)
+    const setup = this.sessionSetup(req, session)
+    const env = await this.environment()
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     const mcp = this.mcpLaunch(req, session)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.jailEnv ?? process.env)
     const spawned = await this.spawner(this.bin, [...this.acpArgs, ...mcp.args], {
-      signal, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: { ...process.env, ...this.env }, envPassthroughKeys: this.envPassthroughKeys,
+      signal, stdio: ['pipe', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: this.envPassthroughKeys,
       ...(req.session_id ? { sessionId: req.session_id } : {}),
       ...(req.jailSpec ? { jail: req.jailSpec } : {}),
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -193,10 +241,11 @@ export class AcpBackend implements NativeSessionBackend {
     }
     const native = new AcpNativeSession(spawned, {
       name: this.name,
-      capabilities: acpNativeCapabilities(this.name),
+      capabilities: acpNativeCapabilities(this.name, this.controls),
       cwd,
       mcpServers: mcp.inline,
       resumeSessionId: session?.internalId || null,
+      ...(setup ? { setup } : {}),
       steer: this.steer,
       cumulativeUsage: this.cumulativeUsage,
       ...(this.usageSource ? { usageSource: this.usageSource } : {}),
@@ -212,20 +261,26 @@ export class AcpBackend implements NativeSessionBackend {
     return native
   }
 
-  private assertConfiguredModel(model: string): void {
-    // The agent runs the model its own configuration names; ACP gives this client no portable way to pick
-    // another, so a named model is refused instead of being dropped while the configured one answers.
-    if (model !== this.name && model !== this.alias) {
+  /**
+   * The model the turn's session selects, or null for the agent's configured one. An agent without session
+   * model control runs the model its own configuration names, so a named model is refused instead of being
+   * dropped while the configured one answers.
+   */
+  private sessionModel(model: string): string | null {
+    const prefix = this.aliases.find((id) => model === id || model.startsWith(`${id}/`))
+    const named = prefix && model !== prefix ? model.slice(prefix.length + 1) : ''
+    if (!prefix || (named && named !== 'default' && !this.controls.models)) {
       throw new BackendError(
         `backend ${this.name} runs the model ${this.name}'s own configuration names; request model "${this.name}" `
           + `instead of "${model}" and select the model in ${this.name}'s configuration`,
         'not_configured',
       )
     }
+    return named && named !== 'default' ? named : null
   }
 
   matches(model: string): boolean {
-    return [this.name, this.alias].some((id) => model === id || model.startsWith(`${id}/`))
+    return this.aliases.some((id) => model === id || model.startsWith(`${id}/`))
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
@@ -233,9 +288,10 @@ export class AcpBackend implements NativeSessionBackend {
   }
 
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
-    this.assertConfiguredModel(req.model)
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     const promptText = renderPrompt(resolvePromptMessages(req, session, this.name))
+    const setup = this.sessionSetup(req, session)
+    const env = await this.environment()
     // Profile MCP, or body/header MCP when no profile is present. Schema verified live against
     // `hermes acp`: remote is `{type, name, url, headers:[{name,value}]}`, stdio is
     // `{name, command, args, env:[{name,value}]}`.
@@ -245,7 +301,7 @@ export class AcpBackend implements NativeSessionBackend {
     const spawned = await this.spawner(this.bin, [...this.unattendedArgs, ...mcp.args], {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd,
-      env: { ...process.env, ...this.env },
+      env,
       envPassthroughKeys: this.envPassthroughKeys,
       ...(req.session_id ? { sessionId: req.session_id } : {}),
       ...(req.jailSpec ? { jail: req.jailSpec } : {}),
@@ -339,7 +395,7 @@ export class AcpBackend implements NativeSessionBackend {
         const init = (await request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } })) as {
           agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { resume?: unknown } }
         }
-        const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers)
+        const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers, setup)
         acpSessionId = sessionId
         cancel = () => rpc.notify('session/cancel', { sessionId })
         if (signal.aborted) throw new BackendError(`${this.name} acp turn was cancelled`, 'aborted')
@@ -403,36 +459,39 @@ export class AcpBackend implements NativeSessionBackend {
     previous: string | null,
     cwd: string,
     mcpServers: unknown[],
+    setup: AcpSessionSetup | undefined,
   ): Promise<string> {
-    if (previous && capabilities?.sessionCapabilities?.resume) {
-      await request('session/resume', { sessionId: previous, cwd, mcpServers })
-      return previous
+    let sessionId: string
+    let opened: unknown
+    if (previous && (capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)) {
+      opened = await request(capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load', { sessionId: previous, cwd, mcpServers })
+      sessionId = previous
+    } else {
+      const created = (await request('session/new', { cwd, mcpServers, ...(setup?.meta ? { _meta: setup.meta } : {}) })) as { sessionId?: unknown }
+      if (typeof created?.sessionId !== 'string' || !created.sessionId) {
+        throw new BackendError(`${this.name} acp session/new answered without a sessionId`, 'upstream')
+      }
+      sessionId = created.sessionId
+      opened = created
     }
-    if (previous && capabilities?.loadSession) {
-      await request('session/load', { sessionId: previous, cwd, mcpServers })
-      return previous
-    }
-    const created = (await request('session/new', { cwd, mcpServers })) as { sessionId?: unknown }
-    if (typeof created?.sessionId !== 'string' || !created.sessionId) {
-      throw new BackendError(`${this.name} acp session/new answered without a sessionId`, 'upstream')
-    }
-    return created.sessionId
+    if (setup?.config.length) await applyAcpSessionConfig(this.name, request, sessionId, opened, setup.config)
+    return sessionId
   }
 }
 
 /**
  * What a retained ACP session proves: continuation in one agent process, permission requests answered
- * by the turn's policy, and the profile surfaces ACP carries (MCP servers inline in `session/new`;
- * no system prompt, instructions or tool controls).
+ * by the turn's policy, and the profile surfaces ACP carries (MCP servers inline in `session/new`; the
+ * system prompt and instructions only for an agent whose `session/new` takes them; no tool controls).
  */
-export function acpNativeCapabilities(backend: string): AgentEnvironmentCapabilities {
+export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities(backend)
   return {
     ...generic,
     profile: {
       ...generic.profile,
-      systemPrompt: { replace: false, append: false },
-      instructions: false,
+      systemPrompt: { replace: !!controls.prompt?.replace, append: !!controls.prompt?.append },
+      instructions: !!controls.prompt?.append,
       tools: false,
       permissions: false,
       subagents: false,

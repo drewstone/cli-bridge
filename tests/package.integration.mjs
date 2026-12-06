@@ -11,7 +11,7 @@ import test from 'node:test'
 const execute = promisify(execFile)
 const repo = resolve(import.meta.dirname, '..')
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const nativeHarnesses = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', kimi: 'kimi-code', gemini: 'gemini', cursor: 'cursor', pi: 'pi' }
+const nativeHarnesses = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', kimi: 'kimi-code', gemini: 'gemini', grok: 'grok', pi: 'pi' }
 const command = (program, args, cwd) => execute(program, args, { cwd, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 })
 
 test('packed production install embeds isolated HTTP services and runs the existing binary', { timeout: 300_000 }, async (context) => {

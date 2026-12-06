@@ -91,6 +91,7 @@ opencode/kimi-for-coding             # opencode + kimi-full plugin (Kimi Code su
 opencode/anthropic/claude-sonnet-5-5 # opencode's configured anthropic provider
 gemini/gemini-2.5-pro                # Gemini CLI with explicit model
 gemini/gemini-2.5-flash              # Gemini CLI Flash model
+grok/grok-4.7                        # Grok agent-host (cursor/<model> is the same backend)
 
 ```
 
@@ -183,46 +184,38 @@ nix-shell nix/harness-profile.nix
 sh scripts/install-harness.sh all
 ```
 
-## Cursor
+## Grok (and Cursor)
 
-Enable `BRIDGE_BACKENDS=cursor` and install Cursor's official `cursor-agent` CLI.
-`CURSOR_BIN` selects the executable (default `cursor-agent`). Send `cursor/<model>`;
-`cursor/default` keeps Cursor's configured default. Read available model IDs with
-`cursor-agent models`. `CURSOR_TIMEOUT_MS` overrides the shared CLI deadline.
+`grok` and `cursor-agent` run one binary since Cursor's switch to Grok Build: Grok's agent-host
+(2.0.13 measured, `grok --version` prints `[unified]`). The Bridge drives it as one ACP backend,
+`grok agent stdio` ([acp-agents.ts](src/backends/acp-agents.ts)). Enable `BRIDGE_BACKENDS=grok`
+(`cursor` is accepted as the same backend) and set `GROK_BIN` when `grok` is not on `PATH`.
 
-Execution requires an API key. Credentials come from `CURSOR_API_KEY` or `CURSOR_API_KEY_FILE` (default
-`~/.config/fleet/secrets/CURSOR_SERVICE_TOKEN`). Token files must be regular,
-owner-only files owned by the bridge user; symlinks are refused. Credentials go
-only in the child environment. Seat inventory reports configured API-key auth
-separately from browser login; it does not infer subscription access. Browser login
-alone does not authorize execution through this backend.
+Send `grok/<model>`; `cursor/<model>` is an alias for existing callers, and `grok`, `grok/default`
+keep the agent's configured model. The model must be one the session's `configOptions` list
+(`grok-4.7`, `composer-2.5`, `claude-opus-5-5`, `gpt-6.2-sol` and others under a Cursor key);
+another is refused before any prompt. `agent_profile.model.reasoningEffort` sets the session's
+`reasoning_effort` when the selected model offers that value.
 
-Each invocation passes `--trust --workspace <request cwd>` and runs in that cwd.
-Only use this BYOB backend with a workspace whose project instructions and tools
-you trust. The bridge never passes `--force`; it passes `--approve-mcps` only on a turn
-whose MCP servers it mounted itself.
-The persisted native chat ID goes to `--resume` on the next external session turn.
-Cursor's native chat store must survive alongside the bridge data directory.
+Credentials come from `CURSOR_API_KEY` or `CURSOR_API_KEY_FILE` (default
+`~/.config/fleet/secrets/CURSOR_SERVICE_TOKEN`), else `XAI_API_KEY` or a stored `grok login`.
+Token files must be regular, owner-only files owned by the bridge user; symlinks are refused.
+Credentials go only in the child environment. Seat inventory reads `grok whoami --format json`
+and reports an enrolled Cursor key as `provider: cursor`, a subscription only while the plan
+reading in `CURSOR_PLAN_READING_FILE` shows room.
 
-This backend supports text, streamed reasoning and tool events, native chat
-continuation and durable run cancellation/replay. An AgentProfile reaches Cursor through its
-project files for that one turn, and the bridge restores the workspace afterwards:
-`prompt.instructions` becomes the always-applied rule `.cursor/rules/cli-bridge-agent-profile.mdc`,
-and the profile's or request's MCP servers replace `.cursor/mcp.json`. `--approve-mcps` loads
-those servers; their tool calls run through one `Mcp(<server>:*)` grant per server in
-`.cursor/cli.json`, whose lists keep every entry of the user's and the workspace's own config.
-One profiled run per workspace runs at a time. Cursor has no system-prompt control for a customer seat, so
-`prompt.systemPrompt` and `prompt.appendSystemPrompt` are refused, as are profile tools,
-permissions, subagents, hooks, modes, resources and model hints beyond the model. Public request
-env, attachments, reasoning/sampling overrides and hosted modes are refused.
-The existing capability response advertises those limits. Token counts use the
-CLI's terminal receipt when present; billed cost and served model stay unknown
-when Cursor does not report authoritative observations.
+An AgentProfile reaches the agent through its own session controls: `prompt.appendSystemPrompt`
+and `prompt.instructions` become `session/new` `_meta.rules` (appended to Grok's system prompt),
+`prompt.systemPrompt` becomes `_meta.systemPromptOverride`, and MCP servers go inline in
+`session/new`. A resumed session keeps its rules. One-shot turns run with `--always-approve`;
+retained sessions answer permission requests by their interaction policy. A steer cancels the
+running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
+Usage comes from `_meta.usage` on each prompt result.
 
-Run the real HTTP proof on Beelink: `CURSOR_BIN=$HOME/.local/bin/cursor-agent
-pnpm exec tsx tests/cursor-real.integration.ts`. It invokes Grok and a non-Grok
-model, restarts the bridge between turns, verifies native resume and cancellation,
-and checks capabilities, credential-file protection, cwd and seat inventory.
+Run the real HTTP proof on a Beelink: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
+installed agent-host version, capabilities and seat inventory, then runs a profiled turn,
+native resume after a Bridge restart through `cursor/`, a steer of a running retained turn and
+cancellation that leaves no agent process.
 
 ## Quick test
 

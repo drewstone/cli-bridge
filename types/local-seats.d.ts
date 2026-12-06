@@ -1,6 +1,6 @@
 import { localHarnesses, type Config } from './config.js';
 export interface LocalSeat {
-    harness: typeof localHarnesses[number][1];
+    harness: typeof localHarnesses[number][1] | 'grok';
     provider: string | null;
     /** Native configured default, never a served model identity. */
     defaultModel?: string;

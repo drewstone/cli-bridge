@@ -101,15 +101,64 @@ export async function acpUsageSince(source: AcpUsageSource, agentSessionId: stri
   }
 }
 
+/** Grok's names for two of ACP's counts. */
+const ACP_USAGE_ALIASES: Partial<Record<typeof ACP_USAGE_KEYS[number], string>> = {
+  thoughtTokens: 'reasoningTokens',
+  cachedWriteTokens: 'cacheCreationTokens',
+}
+
 function acpUsageCounts(value: unknown): AcpUsage | undefined {
   const source = record(value)
   if (!source) return undefined
   const counts: AcpUsage = {}
   for (const key of ACP_USAGE_KEYS) {
-    const count = source[key]
+    const alias = ACP_USAGE_ALIASES[key]
+    const count = source[key] ?? (alias ? source[alias] : undefined)
     if (typeof count === 'number' && Number.isFinite(count) && count >= 0) counts[key] = count
   }
   return Object.keys(counts).length > 0 ? counts : undefined
+}
+
+/**
+ * How an agent's session carries a profile beyond its MCP servers: its model and reasoning effort through
+ * ACP's `session/set_config_option`, and its prompt as the `_meta` fields of `session/new` that replace or
+ * append to the agent's system prompt (Grok, acp-agents.ts).
+ */
+export interface AcpSessionControls {
+  models?: boolean
+  prompt?: { replace?: string; append?: string }
+}
+
+/** What a turn's session opens with: `_meta` for `session/new`, then each config option, in order. */
+export interface AcpSessionSetup {
+  meta?: Record<string, unknown>
+  config: Array<{ configId: string; value: string }>
+}
+
+/**
+ * Set the session's config options in order. Each must be one the agent's latest option list offers for
+ * that id (a model's reasoning efforts follow the model), else the turn is refused before any prompt.
+ */
+export async function applyAcpSessionConfig(
+  name: string,
+  request: (method: string, params: unknown) => Promise<unknown>,
+  sessionId: string,
+  opened: unknown,
+  config: AcpSessionSetup['config'],
+): Promise<void> {
+  let options = record(opened)?.configOptions
+  for (const { configId, value } of config) {
+    const listed = Array.isArray(options) ? options.map(record).find((option) => option?.id === configId) : undefined
+    const offered = Array.isArray(listed?.options) ? listed.options.flatMap((option) => {
+      const entry = record(option)
+      return typeof entry?.value === 'string' ? [entry.value] : []
+    }) : null
+    if (offered && !offered.includes(value)) {
+      throw new BackendError(`${name} offers ${configId} ${offered.join(', ')} for this session, not ${JSON.stringify(value)}`,
+        'not_configured', undefined, { providerDispatch: 'not_started' })
+    }
+    options = record(await request('session/set_config_option', { sessionId, configId, value }))?.configOptions ?? options
+  }
 }
 
 /**
@@ -152,6 +201,8 @@ export interface AcpNativeSessionOptions {
   usageSource?: AcpUsageSource
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
+  /** The profile's session `_meta` and config options, for an agent with session controls. */
+  setup?: AcpSessionSetup
   cleanup: () => void | Promise<void>
 }
 
@@ -211,23 +262,32 @@ export class AcpNativeSession implements NativeSession {
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
-  /** Initialize the agent, then continue the given session (resume, else load) or create one. */
+  /** Initialize the agent, then continue the given session (resume, else load) or create one, and apply its config. */
   async start(signal?: AbortSignal): Promise<void> {
     const init = await this.call('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } },
       'initialize', this.options.requestTimeoutMs, signal) as { agentCapabilities?: AcpCapabilities } | null
     const capabilities = init?.agentCapabilities
-    const { cwd, mcpServers, resumeSessionId } = this.options
+    const { cwd, mcpServers, resumeSessionId, setup } = this.options
+    let opened: unknown
+    let sessionId: string
     if (resumeSessionId && (capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)) {
       const method = capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load'
-      await this.call(method, { sessionId: resumeSessionId, cwd, mcpServers }, 'session resume', this.options.requestTimeoutMs, signal)
-      this.sessionId = resumeSessionId
-      return
+      opened = await this.call(method, { sessionId: resumeSessionId, cwd, mcpServers }, 'session resume', this.options.requestTimeoutMs, signal)
+      sessionId = resumeSessionId
+    } else {
+      const created = await this.call('session/new', { cwd, mcpServers, ...(setup?.meta ? { _meta: setup.meta } : {}) },
+        'session creation', this.options.requestTimeoutMs, signal) as { sessionId?: unknown } | null
+      if (typeof created?.sessionId !== 'string' || !/^[\w.:-]{1,256}$/u.test(created.sessionId)) {
+        throw new BackendError(`${this.options.name} acp created a session without a usable id`, 'upstream')
+      }
+      sessionId = created.sessionId
+      opened = created
     }
-    const created = await this.call('session/new', { cwd, mcpServers }, 'session creation', this.options.requestTimeoutMs, signal) as { sessionId?: unknown } | null
-    if (typeof created?.sessionId !== 'string' || !/^[\w.:-]{1,256}$/u.test(created.sessionId)) {
-      throw new BackendError(`${this.options.name} acp created a session without a usable id`, 'upstream')
+    this.sessionId = sessionId
+    if (setup?.config.length) {
+      await applyAcpSessionConfig(this.options.name, (method, params) =>
+        this.call(method, params, 'session configuration', this.options.requestTimeoutMs, signal), sessionId, opened, setup.config)
     }
-    this.sessionId = created.sessionId
   }
 
   async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
