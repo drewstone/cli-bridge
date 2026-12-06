@@ -13,8 +13,17 @@ import {
   isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel,
 } from './opencode-native-catalog.mjs'
 
+/**
+ * The harnesses seat inventory reads: the native ones, and Grok, which Cursor's CLI now runs. `grok whoami
+ * --format json` answers as `cursor-agent status --format json` did; a Cursor key is the Bridge's own credential.
+ */
+const seatHarnesses = [
+  ...localHarnesses,
+  ['grok', 'grok', 'grok login, or enroll a Cursor key in CURSOR_API_KEY_FILE', ['whoami', '--format', 'json'], 'cursor'],
+] as const
+
 export interface LocalSeat {
-  harness: typeof localHarnesses[number][1]
+  harness: typeof localHarnesses[number][1] | 'grok'
   provider: string | null
   /** Native configured default, never a served model identity. */
   defaultModel?: string
@@ -54,14 +63,14 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
   const timeout = options.timeoutMs ?? 10_000
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 30_000) throw new Error('seat inventory timeoutMs must be between 1 and 30000')
   const probe = (bin: string, args: readonly string[], nativeEnv = env) => probeNativeStatus(bin, args, { timeoutMs: timeout, signal: options.signal, cwd: options.cwd, env: nativeEnv })
-  const selected = localHarnesses.filter(([, harness]) => !options.harnesses || options.harnesses.includes(harness))
+  const selected = seatHarnesses.filter(([, harness]) => !options.harnesses || options.harnesses.includes(harness))
   const results = await Promise.allSettled(selected.map(async ([key, harness, fix, args, provider]): Promise<LocalSeat | LocalSeat[]> => {
     const bin = config[`${key}Bin`]
     const nativeArgs = key === 'pi' && options.provider
       ? ['auth', 'check', '--provider', options.provider, ...(options.model ? ['--model', options.model] : []), '--json', '--no-refresh'] : args
     const fact: LocalSeat = { harness, provider: null, status: 'unknown', authMode: 'unknown',
       source: key === 'gemini' ? 'native_store' : 'native_status', fix }
-    const native = await (key === 'claude' ? readClaudeNativeContext({ cwd: options.cwd ?? process.cwd(), env, flags: options.flags ?? [] }) : Promise.resolve().then(async () => ({ env: key === 'cursor' ? await cursorEnvironment(env) : env, flags: [], settings: [] as Record<string, unknown>[] }))).catch(() => null)
+    const native = await (key === 'claude' ? readClaudeNativeContext({ cwd: options.cwd ?? process.cwd(), env, flags: options.flags ?? [] }) : Promise.resolve().then(async () => ({ env: key === 'grok' ? await cursorEnvironment(env) : env, flags: [], settings: [] as Record<string, unknown>[] }))).catch(() => null)
     if (!native) return fact
     if (key === 'claude') {
       const { env, settings } = native
@@ -87,12 +96,12 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
       return seat
     }
     try {
-      if (key === 'cursor') {
+      if (key === 'grok') {
         const auth = decode(result.stdout)
         const signedIn = result.code === 0 && auth.isAuthenticated === true
         // An enrolled token is the plan's own headless credential only while its plan reading shows room.
         const plan = !!native.env.CURSOR_API_KEY && await cursorPlanHasRoom(env)
-        fact.provider = 'cursor'
+        fact.provider = native.env.CURSOR_API_KEY ? 'cursor' : signedIn ? 'xai' : null
         fact.status = native.env.CURSOR_API_KEY ? plan && signedIn ? 'authenticated' : 'configured'
           : signedIn ? 'authenticated' : auth.isAuthenticated === false ? 'signed_out' : 'unknown'
         if (native.env.CURSOR_API_KEY) fact.source = 'native_store'

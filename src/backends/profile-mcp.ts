@@ -520,7 +520,7 @@ function mountCwdNativeMcp(
  * discipline {@link mountCwdNativeMcp} documents. `render` receives the
  * file's pre-mount bytes (null when absent) and returns the bytes the run
  * sees; `cleanup()` puts the pre-mount state back. `subdir` may nest
- * (`.cursor/rules`): every component must be a real directory, and the ones
+ * (`.a/b`): every component must be a real directory, and the ones
  * this mount created are removed again when they are empty.
  */
 export function mountCwdNativeFile(
@@ -767,39 +767,6 @@ export function materializeMcpServersForKimi(
     backendName: 'kimi-code',
     mcpServers: buildCanonicalMcpServers(specs),
   })
-}
-
-/**
- * Materialize MCP servers for Cursor Agent's project config, `<cwd>/.cursor/mcp.json`.
- *
- * cursor-agent 2026.11.22 reads that file for each workspace root, beside the user's
- * `~/.cursor/mcp.json`, and has no per-invocation MCP config option. A headless turn
- * cannot answer an approval prompt, so the backend passes `--approve-mcps`, which admits
- * every server the CLI loaded. The mount therefore REPLACES the project file for the run
- * instead of merging into it: the run loads exactly the request's servers, never one the
- * workspace planted, and cleanup restores the workspace's own bytes.
- *
- * Cursor's entry is `{command, args, env}` for stdio and `{url, headers}` for a remote
- * server, whose transport Cursor negotiates; it has no per-server timeout.
- */
-export function materializeMcpServersForCursor(
-  specs: Record<string, McpServerSpec> | null,
-  cwd: string | undefined,
-): MaterializedMcpConfig | null {
-  if (!specs) return null
-  const mcpServers = Object.fromEntries(Object.entries(buildCanonicalMcpServers(specs))
-    .map(([name, { type: _type, timeout: _timeout, ...server }]) => [name, server]))
-  const serverNames = Object.keys(mcpServers)
-  if (serverNames.length === 0) return null
-  const target = requireMaterializationCwd(cwd, 'cursor MCP passthrough')
-  const mounted = mountCwdNativeFile(target, {
-    subdir: '.cursor',
-    filename: 'mcp.json',
-    backendName: 'cursor',
-    nouns: { config: 'MCP config', mount: 'MCP servers', run: 'MCP-mounted run' },
-    render: () => JSON.stringify({ mcpServers }, null, 2),
-  })
-  return { ...mounted, serverNames }
 }
 
 /**

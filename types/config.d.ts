@@ -8,13 +8,18 @@
  */
 export declare const maxCodexSubscriptionTurnMs: number;
 /** Native harness identities only; model selection and seat syntax belong to agent-interface. */
-export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['cursor', 'cursor', 'cursor-agent login', readonly ['status', '--format', 'json'], 'cursor'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
+export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
 /**
  * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
  * id, default binary. How each one starts and steers is in backends/acp-agents.ts.
  */
 export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', 'hermes'], readonly ['copilot', 'github-copilot', 'copilot'], readonly ['qwen', 'qwen-code', 'qwen'], readonly ['grok', 'grok', 'grok'], readonly ['dsh', 'deepseek-harness', 'dsh']];
 export type AcpHarnessName = typeof acpHarnesses[number][0];
+/**
+ * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
+ * agent-host, so `cursor` (BRIDGE_BACKENDS and the `cursor/<model>` route) reaches the grok backend.
+ */
+export declare const backendAliases: Readonly<Record<string, AcpHarnessName>>;
 /**
  * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
  * default binary. How each one starts and is read is in backends/one-shot-agents.ts.
@@ -27,8 +32,8 @@ export type OneShotHarnessName = typeof oneShotHarnesses[number][0];
  * Consumers must still use the selected driver's admission contract.
  */
 export declare const localBackends: readonly [...({
-    name: "claude" | "codex" | "cursor" | "gemini" | "kimi" | "opencode" | "pi";
-    harness: "claude-code" | "codex" | "cursor" | "gemini" | "kimi-code" | "opencode" | "pi";
+    name: "claude" | "codex" | "gemini" | "kimi" | "opencode" | "pi";
+    harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
     name: "copilot" | "dsh" | "grok" | "hermes" | "qwen";

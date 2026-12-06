@@ -22,7 +22,6 @@ export const localHarnesses = [
   ['opencode', 'opencode', 'opencode auth login', ['auth', 'list', '--pure'], null],
   ['kimi', 'kimi-code', 'kimi login', ['--version'], 'moonshot'],
   ['gemini', 'gemini', 'gemini', ['--version'], 'google'],
-  ['cursor', 'cursor', 'cursor-agent login', ['status', '--format', 'json'], 'cursor'],
   ['pi', 'pi', 'pi', ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null],
 ] as const
 
@@ -38,6 +37,12 @@ export const acpHarnesses = [
   ['dsh', 'deepseek-harness', 'dsh'],
 ] as const
 export type AcpHarnessName = typeof acpHarnesses[number][0]
+
+/**
+ * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
+ * agent-host, so `cursor` (BRIDGE_BACKENDS and the `cursor/<model>` route) reaches the grok backend.
+ */
+export const backendAliases: Readonly<Record<string, AcpHarnessName>> = { cursor: 'grok' }
 
 /**
  * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
@@ -248,7 +253,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       .split(',')
       .map(s => s.trim())
       .filter(Boolean)
-      .map(name => localBackends.find(backend => backend.harness === name)?.name ?? name),
+      .map(name => backendAliases[name] ?? localBackends.find(backend => backend.harness === name)?.name ?? name),
   )
 
   assertListenerConfig({ host, port, bearer })
@@ -256,10 +261,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Codex defaults to its bounded native subscription policy; explicit operator/request values win.
   const defaultTimeout = parseExecutionTimeoutMs('CLI_TIMEOUT_MS', env.CLI_TIMEOUT_MS, 0)
   for (const [key, value] of Object.entries(env)) {
-    if ((key === 'BRIDGE_DEFAULT_EXECUTOR' || /^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|CURSOR|PI)_EXECUTOR$/.test(key)) && value && value !== 'host') {
+    if ((key === 'BRIDGE_DEFAULT_EXECUTOR' || /^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|GROK|PI)_EXECUTOR$/.test(key)) && value && value !== 'host') {
       throw new Error(`${key}: only host execution is supported`)
     }
-    if (/^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|CURSOR|PI)_DOCKER_/.test(key) && value) throw new Error(`${key}: Docker execution is no longer supported`)
+    if (/^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|GROK|PI)_DOCKER_/.test(key) && value) throw new Error(`${key}: Docker execution is no longer supported`)
   }
   if ((env.BRIDGE_NET_JAIL_MODE && env.BRIDGE_NET_JAIL_MODE !== 'off')
     || ['1', 'true', 'yes', 'on'].includes((env.WORKER_NET_JAIL ?? '').trim().toLowerCase())
@@ -275,7 +280,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     backends,
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
-      [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? (name === 'cursor' ? 'cursor-agent' : name)],
+      [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],
       [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],
     ])) as NativeHarnessConfig,
     ...Object.fromEntries([...acpHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as AcpHarnessConfig,

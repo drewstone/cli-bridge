@@ -34,10 +34,9 @@ import { resolveAgentProfile } from './profile-support.js'
  *    rendered prompt in the session's `profile.bind` before any turn. Its body
  *    keeps Kimi's own prompt through `${base_prompt}` for an addition.
  *
- * cursor-agent 2026.11.22 has none on either intent for a customer seat: its one
- * replacement flag, the hidden `--system-prompt <file>`, is described by the CLI
- * as "Anysphere/OpenAI team only", and its project rules are the instructions
- * surface (backends/cursor-profile.ts), not the system prompt.
+ *  - grok 2.0.13 (the agent Cursor's CLI now runs): `session/new` `_meta`
+ *    `systemPromptOverride` replaces its system prompt and `_meta.rules` is
+ *    appended to it; a resumed session keeps both (backends/acp-agents.ts).
  *
  * Everything else is `null` on both intents, INCLUDING the backends whose
  * prompt path is a `role: 'system'` message. That message is flattened into
@@ -56,6 +55,7 @@ const HARNESS_PROMPT_CONTROLS: Record<string, { replace: string | null; append: 
   gemini: { replace: '.gemini/system.md', append: null },
   opencode: { replace: 'profile primary agent selected by default_agent', append: 'opencode.json instructions[]' },
   'kimi-code': { replace: '.kimi-code/agents/agent.md', append: '.kimi-code/agents/agent.md ${base_prompt}' },
+  grok: { replace: 'session/new _meta.systemPromptOverride', append: 'session/new _meta.rules' },
 }
 
 const NO_PROMPT_CONTROLS = { replace: null, append: null } as const

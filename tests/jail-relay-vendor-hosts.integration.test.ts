@@ -41,10 +41,10 @@ describe.skipIf(!new LinuxBwrapJail().isAvailable())('the jail relay admits each
     expect(seen['registry.npmjs.org']).toBe(403)
   }, 60_000)
 
-  it('lets a Cursor Agent turn reach api2.cursor.sh', async () => {
-    const seen = await statuses('cursor', ['api2.cursor.sh', 'agentn.global.api5.cursor.sh', 'registry.npmjs.org'])
+  it('lets a Grok turn signed in with a Cursor key reach api2.cursor.sh and api3.cursor.sh', async () => {
+    const seen = await statuses('grok', ['api2.cursor.sh', 'api3.cursor.sh', 'registry.npmjs.org'])
     expect(seen['api2.cursor.sh']).not.toBe(403)
-    expect(seen['agentn.global.api5.cursor.sh']).not.toBe(403)
+    expect(seen['api3.cursor.sh']).not.toBe(403)
     expect(seen['registry.npmjs.org']).toBe(403)
   }, 60_000)
 
