@@ -184,6 +184,8 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
   jailReadablePaths: string[]
   /** Operator extra writable binds for jailed workers (`BRIDGE_JAIL_RW_PATHS`), validated at boot. */
   jailWritablePaths: string[]
+  /** Restrict extra writable binds to admitted profiles carrying this host-selected tag. */
+  jailWritableProfileTag?: string
   /** OTLP span emission for chat requests. See {@link TraceConfig}. */
   trace: TraceConfig
   /**
@@ -310,6 +312,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       return hosts.length ? hosts : undefined
     })()),
     jailRoot: env.BRIDGE_JAIL_ROOT?.trim() || null,
+    ...optional('jailWritableProfileTag', env.BRIDGE_JAIL_RW_PROFILE_TAG?.trim() || undefined),
     ...resolveJailPathLists(env),
     trace: parseTraceConfig(env, dataDir),
     ...(parseOnOff('BRIDGE_CHANGE_LEDGER', env.BRIDGE_CHANGE_LEDGER, true) ? { changeLedger: { dir: resolve(defaultChangeLedgerDir(env)) } } : {}),

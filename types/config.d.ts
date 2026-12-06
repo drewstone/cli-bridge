@@ -168,6 +168,8 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
     jailReadablePaths: string[];
     /** Operator extra writable binds for jailed workers (`BRIDGE_JAIL_RW_PATHS`), validated at boot. */
     jailWritablePaths: string[];
+    /** Restrict extra writable binds to admitted profiles carrying this host-selected tag. */
+    jailWritableProfileTag?: string;
     /** OTLP span emission for chat requests. See {@link TraceConfig}. */
     trace: TraceConfig;
     /**
