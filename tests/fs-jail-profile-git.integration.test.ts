@@ -25,7 +25,7 @@ describe.each([new LinuxBwrapJail(), new LinuxLandlockJail()])('$name Git reposi
           try { return spawnSync(launch.bin, launch.args, { cwd, env: { ...process.env, ...launch.env }, encoding: 'utf8' }) }
           finally { await launch.cleanup?.() }
         }
-        const cloned = await git('clone', '--quiet', '--no-local', remote, 'work')
+        const cloned = await git('clone', '--quiet', '--no-local', '--no-checkout', remote, 'work')
         expect(cloned.status, cloned.stderr).toBe(0)
         const read = await git('-C', 'work', 'rev-parse', 'HEAD')
         expect(read.stdout.trim()).toBe(head)
