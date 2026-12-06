@@ -10,6 +10,7 @@ export function hostRequestJail(req: ChatRequest, backendName: string, env: Node
     execRoot: req.execution?.kind === 'host' ? req.execution.jail?.root : undefined,
     execNetwork: req.execution?.kind === 'host' ? req.execution.jail?.network : undefined,
     cwd: req.cwd ?? process.cwd(),
+    profileTags: req.agent_profile?.tags,
     env,
   })
   const proxySecrets = req.agent_profile?.proxySecrets

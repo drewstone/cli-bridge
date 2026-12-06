@@ -16,6 +16,8 @@ export interface ResolveJailSpecInput {
   execRoot?: string
   /** Per-request egress from `execution.jail.network`. Defaults to, and is capped by, `BRIDGE_JAIL_NETWORK`. */
   execNetwork?: string
+  /** Tags on the effective profile of this admitted request. */
+  profileTags?: readonly string[]
   /** Working directory the CLI runs in; the containment base for the jail root. */
   cwd: string
   /** Env to read `BRIDGE_JAIL_MODE` / `BRIDGE_JAIL_ROOT` / `WORKER_FS_JAIL` defaults from. */
@@ -57,6 +59,8 @@ export function resolveJailSpec(input: ResolveJailSpecInput): JailSpec | null {
   const env = input.env ?? process.env
   const floor = jailFloor(env)
   const mode = maxMode(floor, normalizeMode(input.execMode))
+  const writableProfileTag = env.BRIDGE_JAIL_RW_PROFILE_TAG?.trim()
+  if (writableProfileTag && mode !== 'fs-jail') throw new Error('BRIDGE_JAIL_RW_PROFILE_TAG requires fs-jail')
   if (mode === 'off') return null
 
   const projectDir = canonicalizeJailPath(input.cwd)
@@ -76,6 +80,8 @@ export function resolveJailSpec(input: ResolveJailSpecInput): JailSpec | null {
       throw new Error(`jail bind ${p} is the working directory or an ancestor of it — refusing to re-open sibling run scratch dirs`)
     }
   }
+  const canWriteExtras = !writableProfileTag || input.profileTags?.includes(writableProfileTag) === true
+  const readOnly = canWriteExtras ? readable : [...new Set([...readable, ...writable])]
   return {
     root,
     projectDir,
@@ -85,8 +91,9 @@ export function resolveJailSpec(input: ResolveJailSpecInput): JailSpec | null {
     fallback: env.BRIDGE_JAIL_FALLBACK === 'warn' ? 'warn' : 'deny',
     ...egressFields(jailNetwork(input.execNetwork, env), env),
     ...(mode === 'fs-jail' ? { readConfine: true } : {}),
-    ...(readable.length ? { extraReadablePaths: readable } : {}),
-    ...(writable.length ? { extraWritablePaths: writable } : {}),
+    ...(readOnly.length ? { extraReadablePaths: readOnly } : {}),
+    ...(canWriteExtras && writable.length ? { extraWritablePaths: writable } : {}),
+    ...(writableProfileTag ? { requireEnforcement: true } : {}),
   }
 }
 
