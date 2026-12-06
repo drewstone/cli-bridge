@@ -146,7 +146,8 @@ function kimiFailureApp() {
   const fixture = new URL('./fixtures/kimi-print-wire.mjs', import.meta.url).pathname
   const spawner: Spawner = (bin, args, opts) => hostSpawner(bin, [fixture, ...args], opts)
   spawner.executionEnvironment = 'host'
-  return { home, cwd, app: chatApp(new KimiBackend({ bin: process.execPath, timeoutMs: 10_000, spawner })) }
+  // A failed print holds its lease 5 s (kimi-print-wire.mjs); six concurrent turns on a loaded host need more than 10 s.
+  return { home, cwd, app: chatApp(new KimiBackend({ bin: process.execPath, timeoutMs: 25_000, spawner })) }
 }
 
 it('returns the native Kimi cause only for this process and submitted turn, through HTTP and SSE', async () => {
