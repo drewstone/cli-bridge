@@ -54,8 +54,11 @@ setInterval(() => {}, 1000);
   for (const name of ['claude', 'codex', 'opencode', 'kimi', 'gemini', 'pi']) config[name + 'Bin'] = join(root, 'missing-' + name)
   config.claudeBin = executable
   const controller = new AbortController()
+  // The inventory's own timeout must outlast starting both real node processes: at 750 ms a loaded gate host
+  // killed the parent before it spawned the child (deploy check of c853f18b on beelink2).
+  const inventoryTimeout = abort ? 5000 : 2000
   const started = Date.now()
-  const pending = reader === 'models' ? listLocalModels({ config, cwd: root, signal: controller.signal }) : detectLocalSeats({ config, cwd: root, env: { HOME: root, PATH: process.env.PATH }, flags: ['--setting-sources', ''], timeoutMs: abort ? 5000 : 750, signal: controller.signal })
+  const pending = reader === 'models' ? listLocalModels({ config, cwd: root, signal: controller.signal }) : detectLocalSeats({ config, cwd: root, env: { HOME: root, PATH: process.env.PATH }, flags: ['--setting-sources', ''], timeoutMs: inventoryTimeout, signal: controller.signal })
   // Attach the rejection observer before aborting to keep native AbortError handled.
   const outcome = pending.then((value) => ({ value }), (error) => ({ error }))
   await until(async () => (await pids(pidFile)).length === 2, 'the real readonly tree did not start')
@@ -67,7 +70,7 @@ setInterval(() => {}, 1000);
       timer = setTimeout(() => reject(new Error('native inventory did not settle after its stop condition')), 4000)
     })])
   } finally { clearTimeout(timer) }
-  assert.ok(Date.now() - started < 4500)
+  assert.ok(Date.now() - started < (reader === 'inventory' && !abort ? inventoryTimeout + 3750 : 4500))
   if (abort) assert.equal(result.error?.name, 'AbortError')
   else if (reader === 'models') assert.deepEqual(result.value, [])
   else assert.equal(result.value.find((seat) => seat.harness === 'claude-code').status, 'unknown')

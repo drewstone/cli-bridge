@@ -301,6 +301,7 @@ describe('opencode profiles in a shared task workspace', () => {
     }
   })
 
+  // 102 synchronous provisions and cleanups: well under 5 s alone, over it on a loaded gate host (deploy check of c853f18b).
   it('leaves the shared directory as it found it once each turn ends', () => {
     const cwd = workspace('cleanup')
     try {
@@ -334,7 +335,7 @@ describe('opencode profiles in a shared task workspace', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it("merges an operator's own OPENCODE_CONFIG_CONTENT under the profile's keys", () => {
     const cwd = workspace('operator-env')
