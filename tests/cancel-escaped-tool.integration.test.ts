@@ -118,7 +118,7 @@ describe.skipIf(process.platform !== 'linux')('cancel stops a tool that called s
           const body = await cancel.json() as { cancelled?: boolean; run?: { status?: string } }
           expect(cancel.status, `run ${run} cancel ${cancel.status} ${JSON.stringify(body)}`).toBe(200)
           expect(body.cancelled, `run ${run} cancel body ${JSON.stringify(body)}`).toBe(true)
-          expect(alive(escaped), `run ${run} setsid sleep ${escaped} survived cancel`).toBe(false)
+          expect(alive(escaped), `run ${run} setsid sleep ${escaped} survived cancel (state ${processState(escaped)})`).toBe(false)
         } finally {
           if (escaped > 0 && alive(escaped)) {
             try {
@@ -138,12 +138,26 @@ describe.skipIf(process.platform !== 'linux')('cancel stops a tool that called s
   )
 })
 
+/**
+ * Whether the process still runs. Cancel returns once the bridge's cgroup is empty, and a killed task leaves
+ * the cgroup when it exits, before the parent it was reparented to reaps it. Signal 0 still finds that zombie,
+ * so its state decides.
+ */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
-    return true
   } catch {
     return false
+  }
+  return !['Z', 'X', undefined].includes(processState(pid))
+}
+
+function processState(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0]
+  } catch {
+    return undefined
   }
 }
 
