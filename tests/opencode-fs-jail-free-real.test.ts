@@ -20,6 +20,8 @@ import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
 import { hostRequestJail } from '../src/jail/host-request.js'
 import { createNativeCatalog } from '../src/native-catalog.js'
+import { scopedHostSpawner } from '../src/executors/scoped-host.js'
+import type { Spawner } from '../src/executors/types.js'
 import { liveOpenCodeFreeModel } from './opencode-free-model.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
@@ -60,7 +62,15 @@ it.skipIf(!MODEL)('admits and completes a credential-free free-model turn in the
     const hostIgnore = join(home, '.config', 'opencode', '.gitignore')
     await rm(hostIgnore, { force: true })
     const deltas: ChatDelta[] = []
-    for await (const delta of new OpencodeBackend({ bin: BIN, timeoutMs: 120_000 }).chat(request, null, signal)) deltas.push(delta)
+    // chat() re-checks admission on the host (`opencode debug config`) before the jailed process starts, and that host
+    // process initializes the host config directory again. Clear it at the jailed spawn, so what is there after the
+    // turn is what the jailed process wrote.
+    const spawner: Spawner = async (bin, args, opts) => {
+      await rm(hostIgnore, { force: true })
+      return scopedHostSpawner(bin, args, opts)
+    }
+    spawner.executionEnvironment = 'host'
+    for await (const delta of new OpencodeBackend({ bin: BIN, timeoutMs: 120_000, spawner }).chat(request, null, signal)) deltas.push(delta)
     const failure = deltas.find((delta) => delta.finish_reason === 'error')
     expect(failure, `turn failed: ${JSON.stringify(failure ?? {})}`).toBeUndefined()
     expect(deltas.some((delta) => typeof delta.content === 'string' && delta.content.length > 0)).toBe(true)

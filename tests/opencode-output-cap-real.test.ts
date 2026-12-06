@@ -1,3 +1,5 @@
+// deploy-check: full run only. It bounds a real OpenCode turn's wall time (20 s), which a loaded Beelink gate exceeds
+// (deploy check of b6a30750: 28.1 s).
 /**
  * Real-binary proof of the opencode output-token budget: what the provider
  * REQUEST carries, what the bridge reports, and that no capped turn bills

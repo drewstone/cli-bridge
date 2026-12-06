@@ -1,3 +1,5 @@
+// deploy-check: full run only. Its real OpenCode probes (10 s each) and live Z.ai and free routes outlast their bounds on
+// a loaded Beelink gate: deploy checks of 4d91429 and 5fd1903 aborted at 45 s, and of b6a30750 refused subscription_unverified.
 /** Real OpenCode SQLite and Linux filesystem jail; no provider or model is called. */
 import Database from 'better-sqlite3'
 import { existsSync } from 'node:fs'

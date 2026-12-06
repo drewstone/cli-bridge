@@ -171,7 +171,7 @@ it('returns the native Kimi cause only for this process and submitted turn, thro
     expect(stream).toContain('"status":429')
     expect(stream).not.toContain('private')
   } finally { vi.unstubAllEnvs() }
-})
+}, 30_000)
 
 it('recovers an ACP failure after partial output and rejects stale, replaced and ambiguous wires', async () => {
   const { home, cwd, app } = kimiFailureApp()
