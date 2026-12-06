@@ -86,6 +86,7 @@ export async function startPiNativeSession(
   }
 
   const runCwd = resolveSpawnerCwd(options.spawner, req.cwd ?? session?.cwd ?? undefined)
+  const profile = resolveAgentProfile(req, session)
   if (options.spawner.executionEnvironment === 'host') {
     if (!req.jailSpec) {
       req.jailSpec = resolveJailSpec({
@@ -93,6 +94,7 @@ export async function startPiNativeSession(
         execRoot: req.execution?.kind === 'host' ? req.execution.jail?.root : undefined,
         execNetwork: req.execution?.kind === 'host' ? req.execution.jail?.network : undefined,
         cwd: runCwd ?? process.cwd(),
+        profileTags: profile?.tags,
         env: options.jailEnv ?? process.env,
       })
     }
@@ -111,7 +113,6 @@ export async function startPiNativeSession(
     )
   }
 
-  const profile = resolveAgentProfile(req, session)
   assertPiOutputTokenRequest(req, profile)
   const requestedReasoningEffort = resolveRequestedReasoningEffort(req, session)
   const thinking = nativeReasoningControl('pi', requestedReasoningEffort)
