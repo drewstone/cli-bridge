@@ -1,3 +1,5 @@
+// deploy-check: full run only. Its real OpenCode turn timed out at 90 s on a loaded Beelink gate in every beelink2 deploy
+// check that reached it (b6a30750: "opencode execution timed out after 90000ms").
 /**
  * Real OpenCode and a loopback model. Import goes through `opencode import`;
  * the next turn is `opencode run -s` on the public chat route. No paid seat.

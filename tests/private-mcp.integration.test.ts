@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { HubClient } from '@tangle-network/hub-sdk'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, readdir, rm, writeFile, access } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -93,6 +93,10 @@ it.each([['claude', false], ['claude', true], ['codex', false], ['codex', true]]
   const root = await mkdtemp(join(tmpdir(), 'private-mcp-'))
   const captureRoot = await mkdtemp(join(tmpdir(), 'private-mcp-capture-'))
   vi.stubEnv('BRIDGE_RAW_CAPTURE_DIR', captureRoot)
+  // The bridge gives an unjailed claude child its host's Claude store (CLAUDE_CONFIG_DIR, else ~/.claude). This host
+  // names one inside the fixture root, so the native peer's session file stays there, not in the gate host's home.
+  await mkdir(join(root, '.claude'))
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, '.claude'))
   const secret = 'private-mcp-provider-canary-9e5dff-quote-"\\'
   const methods: string[] = []
   const grantTokens: string[] = []

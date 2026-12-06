@@ -71,8 +71,10 @@ if (args[0] === 'acp') {
   rmSync(staged)
   const prompt = args[args.indexOf('--prompt') + 1]
   failedTurn([{ type: 'text', text: mode === 'wrong-prompt' ? 'an unrelated turn' : prompt }], mode, 0)
-  // The recorded failed print held its native lease for the duration of the turn.
-  await setTimeout(1600)
+  // The recorded failed print held its native lease for the duration of the turn. The bridge binds the session
+  // from the lease while it is held; 1.6 s was shorter than a loaded gate host's watcher delay (deploy check of
+  // b6a30750 on beelink2), and a real turn holds it far longer.
+  await setTimeout(5000)
   rmSync(lock)
   console.error('error: failed to run prompt: Prompt turn ended with reason: failed')
   process.exitCode = 1
