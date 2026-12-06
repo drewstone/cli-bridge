@@ -136,7 +136,7 @@ async function refreshAccountWithCodex(bin: string, authPath: string, signal: Ab
         if (value.id === id) return value
       }
     }
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'cli-bridge', version: '0.3.0' } } })
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'cli-bridge', version: '0.4.0' } } })
     if (!('result' in await response(1))) throw new Error('Codex account RPC initialization failed')
     send({ method: 'initialized', params: {} })
     send({ id: 2, method: 'account/read', params: { refreshToken: true } })

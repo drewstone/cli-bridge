@@ -1,6 +1,6 @@
 {
   "name": "@tangle-network/cli-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Expose your local coding-CLI subscriptions (Claude Code, Codex, Kimi via opencode, \u2026) as an OpenAI-compatible HTTP API with persistent session resume. Personal tool \u2014 single-user by default.",
   "type": "module",
   "bin": { "cli-bridge": "./bin/cli-bridge.mjs" },

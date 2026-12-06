@@ -101,7 +101,7 @@ export class CodexContextTransfer implements PreparedContextTransfer {
   }
 
   async initialize(): Promise<void> {
-    await this.rpc('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.3.0' } })
+    await this.rpc('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' } })
     this.write({ method: 'initialized', params: {} })
   }
 

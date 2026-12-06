@@ -104,7 +104,7 @@ export class CodexNativeSession implements NativeSession {
 
   /** Initialize the server, then start a thread or resume the recorded one; an unknown id is refused, never replaced. */
   async start(signal?: AbortSignal): Promise<void> {
-    await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.3.0' } }, 'initialization', signal)
+    await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' } }, 'initialization', signal)
     this.write({ method: 'initialized', params: {} })
     const { cwd, resumeThreadId } = this.options
     const thread = { cwd, approvalPolicy: 'untrusted', sandbox: 'danger-full-access' }
