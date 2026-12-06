@@ -426,7 +426,9 @@ export class ClaudeBackend implements Backend {
     const childEnv: NodeJS.ProcessEnv = { ...process.env }
     // Resume reads the same directory the importer wrote. A caller that already
     // named CLAUDE_CONFIG_DIR keeps it; otherwise the child uses ~/.claude.
-    if (!childEnv.CLAUDE_CONFIG_DIR) {
+    // A jailed child keeps its jail home's store: the host's would leave the
+    // jail's session files and private MCP material outside its root.
+    if (!childEnv.CLAUDE_CONFIG_DIR && !req.jailSpec) {
       const configDir = claudeConfigDir(childEnv)
       if (configDir) childEnv.CLAUDE_CONFIG_DIR = configDir
     }

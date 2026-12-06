@@ -18,13 +18,15 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { jailFloor } from '../src/jail/resolve-spec.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
+import { liveOpenCodeFreeModel } from './opencode-free-model.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const BWRAP = '/usr/bin/bwrap'
-const MODEL = process.env.CLI_BRIDGE_LIVE_MODEL ?? 'opencode/opencode/glm-5.3-flash-free'
 const ENABLED = existsSync(BIN)
   && existsSync(BWRAP)
   && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
+// The free live model route is the one OpenCode confirms free now; none confirmed skips the test.
+const MODEL = ENABLED ? await liveOpenCodeFreeModel(BIN) : undefined
 
 const workspaces: string[] = []
 afterAll(() => {
@@ -32,7 +34,7 @@ afterAll(() => {
 })
 
 describe('opencode profile instructions under the write jail', () => {
-  it.skipIf(!ENABLED)('completes a turn without touching the read-only project tree', async () => {
+  it.skipIf(!MODEL)('completes a turn without touching the read-only project tree', async () => {
     // Prove the jail is actually armed for this run; an unjailed pass would
     // prove nothing about #145.
     const saved = process.env.BRIDGE_JAIL_MODE
@@ -48,7 +50,7 @@ describe('opencode profile instructions under the write jail', () => {
         cwd,
         session_id: 'write-jail-instructions',
         mode: 'byob',
-        model: MODEL,
+        model: MODEL!,
         messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
         agent_profile: {
           name: 'narrow',

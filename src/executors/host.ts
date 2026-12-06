@@ -215,11 +215,16 @@ export function configureHostExecutor(limits: HostExecutorLimits): void {
   else processSemaphore = new HostSemaphore(limits)
 }
 
-/** Wait until adopt() has moved this process, then replace it with the command. */
+/**
+ * Wait until adopt() has moved this process, then replace it with the command. The wait reads the cgroup
+ * with shell builtins and sleeps through the default PATH: the child's PATH names the request's tools, which
+ * must not run here, before the jail, or stand in for grep and sleep.
+ */
 const CGROUP_HANDOFF = [
   'name=$CLI_BRIDGE_OWNED_CGROUP',
   'unset CLI_BRIDGE_OWNED_CGROUP',
-  'while ! grep -F -- "$name" /proc/self/cgroup >/dev/null 2>&1; do sleep 0.02; done',
+  'moved() { while IFS= read -r line; do case $line in *"$name"*) return 0;; esac; done < /proc/self/cgroup; return 1; }',
+  'until moved; do command -p sleep 0.02; done',
   'exec "$@"',
 ].join('; ')
 

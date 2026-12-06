@@ -286,13 +286,17 @@ describe('CodexBackend jailed MCP visibility', () => {
     let seededConfig: string | null = null
     let seededAuth: Record<string, unknown> | null = null
     let spawnedEnv: NodeJS.ProcessEnv | undefined
+    // Each attempt registers its paths on its own copy of the request's jail (runner-continuation.ts), so the
+    // jail the spawner receives is the one that carries them.
+    let spawnedJail: NonNullable<ChatRequest['jailSpec']> | undefined
     const inner = codexSpawner([THREAD, MESSAGE_ITEM, TURN_DONE])
     const backend = new CodexBackend({
       bin: 'codex',
       timeoutMs: 5_000,
       spawner: async (bin, args, opts) => {
         spawnedEnv = opts.env
-        const source = (jailSpec.authSources ?? []).find((s) => s.envVar === 'CODEX_HOME')?.source
+        spawnedJail = opts.jail ?? undefined
+        const source = (spawnedJail?.authSources ?? []).find((s) => s.envVar === 'CODEX_HOME')?.source
         if (source) {
           seededConfig = readFileSync(join(source, 'config.toml'), 'utf8')
           seededAuth = JSON.parse(readFileSync(join(source, 'auth.json'), 'utf8')) as Record<string, unknown>
@@ -310,7 +314,8 @@ describe('CodexBackend jailed MCP visibility', () => {
         null,
         new AbortController().signal,
       ))
-      const codexSources = (jailSpec.authSources ?? []).filter((s) => s.envVar === 'CODEX_HOME')
+      expect(spawnedJail).toMatchObject({ root: jailSpec.root, projectDir: jailSpec.projectDir })
+      const codexSources = (spawnedJail?.authSources ?? []).filter((s) => s.envVar === 'CODEX_HOME')
       expect(codexSources).toHaveLength(1)
       expect(codexSources[0]).toMatchObject({ jailRel: '.codex', mode: 'seed-writable' })
       expect(seededConfig).toContain('[mcp_servers.coordination]')
