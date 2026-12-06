@@ -164,6 +164,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     BRIDGE_JAIL_ROOT: config.jailRoot ?? undefined,
     BRIDGE_JAIL_RO_PATHS: config.jailReadablePaths.join(','),
     BRIDGE_JAIL_RW_PATHS: config.jailWritablePaths.join(','),
+    BRIDGE_JAIL_RW_PROFILE_TAG: config.jailWritableProfileTag,
     BRIDGE_JAIL_FALLBACK: config.jailFallback,
     ...(config.jailNetwork ? { BRIDGE_JAIL_NETWORK: config.jailNetwork } : {}),
     ...(config.ironProxyBin ? { BRIDGE_IRON_PROXY_BIN: config.ironProxyBin } : {}),
