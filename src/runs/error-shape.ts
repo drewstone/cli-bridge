@@ -13,6 +13,7 @@ export interface RunFailureDescription extends Partial<SubscriptionFailureMetada
   provider_dispatch?: 'not_started'
   /** Status the same failure would carry as an HTTP response. */
   status?: number
+  resetAt?: string
   /** Retryability the native provider explicitly reported. */
   retryable?: boolean
   /** Capacity refusal: the bridge never started the model. */
@@ -54,12 +55,12 @@ export function describeRunFailure(error: unknown): RunFailureDescription {
 /** A yielded provider failure becomes a recorded run failure for HTTP/replay status selection. */
 export class BackendReportedFailureError extends Error {
   readonly providerDispatch?: 'not_started'
-  readonly nativeProvider?: Pick<RunFailureDescription, 'status' | 'retryable'>
+  readonly nativeProvider?: Pick<RunFailureDescription, 'status' | 'retryable' | 'resetAt'>
 
   constructor(
     message: string,
     readonly code: string,
-    options?: { providerDispatch?: 'not_started'; nativeProvider?: Pick<RunFailureDescription, 'status' | 'retryable'> },
+    options?: { providerDispatch?: 'not_started'; nativeProvider?: Pick<RunFailureDescription, 'status' | 'retryable' | 'resetAt'> },
   ) {
     super(message)
     this.name = 'BackendReportedFailureError'

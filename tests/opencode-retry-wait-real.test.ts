@@ -90,6 +90,9 @@ describe.skipIf(!ENABLED)('a real opencode turn refused with a long retry-after'
     expect(last?.error?.status).toBeUndefined()
     expect(last?.error?.message).toMatch(/Rate limit exceeded/)
     expect(last?.error?.message).toMatch(/wait 3\d{3} s before retrying, reset at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/)
+    const resetAt = last?.error?.resetAt
+    expect(Date.parse(resetAt ?? '')).toBeGreaterThanOrEqual(started + RETRY_AFTER_S * 1000)
+    expect(last?.error?.message.endsWith(`reset at ${resetAt}`)).toBe(true)
     expect(elapsedMs).toBeLessThan(120_000)
   }, 180_000)
 })
