@@ -429,6 +429,8 @@ export interface BackendFailureReason {
    * The bridge never infers one from prose.
    */
   status?: number
+  /** Absolute retry time reported by the native provider. */
+  resetAt?: string
 }
 
 /**
@@ -484,6 +486,7 @@ export function terminalOutcome(
         message: `${label}: ${reason.message}`,
         type: reason.type,
         ...(reason.status === undefined ? {} : { status: reason.status }),
+        ...(reason.resetAt === undefined ? {} : { resetAt: reason.resetAt }),
       },
     }
   }
@@ -570,6 +573,8 @@ export interface ChatDelta {
      * the non-streaming response say the same thing.
      */
     status?: number
+    /** Absolute retry time reported by the native provider. */
+    resetAt?: string
     /** Retryability the native provider explicitly reported. */
     retryable?: boolean
     /** Capacity refusal: the bridge never started the model. */

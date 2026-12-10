@@ -142,7 +142,9 @@ export class DeltaRunStream {
       }
     }
     const reason = reasonForTerminalDelta(finishReason, delta.error, 'the backend')
-    this.host.recordFailure(new BackendReportedFailureError(reason.message, reason.type))
+    this.host.recordFailure(new BackendReportedFailureError(reason.message, reason.type, {
+      nativeProvider: reason.resetAt === undefined ? undefined : { resetAt: reason.resetAt },
+    }))
     return { ...delta, error: reason }
   }
 }

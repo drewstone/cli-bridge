@@ -195,6 +195,19 @@ it('recovers an ACP failure after partial output and rejects stale, replaced and
 })
 
 describe('a post-output failure answers with its reason, not an empty 200', () => {
+  it('keeps the native retry instant in the streamed and non-streamed refusal', async () => {
+    const error = { type: 'upstream_unavailable', message: 'Provider asked to wait', resetAt: '2030-04-11T13:19:25.224Z' }
+    const app = chatApp({
+      name: 'opencode',
+      matches: (model: string) => model.startsWith('opencode/'),
+      health: async () => ({ name: 'opencode', state: 'ready' }),
+      chat: async function* () { yield { finish_reason: 'error', error } },
+    } as Backend)
+    const request = { model: 'opencode/probe/model', messages: [{ role: 'user', content: 'run' }] }
+    expect(await postChat(app, request)).toEqual({ status: 502, json: { error } })
+    expect(await streamChat(app, request)).toContain(JSON.stringify({ error }))
+  })
+
   it('returns the backend status and message when the run produced no content', async () => {
     // The measured shape: opencode emits its session id, then fails against
     // credentials that are not there. Pre-fix this was 200 + content:'' and the

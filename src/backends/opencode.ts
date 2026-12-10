@@ -1056,10 +1056,13 @@ function installSignals(configDir: string | undefined): void {
 function longRetryWait(ev: Record<string, unknown>): BackendFailureReason | null {
   const next = typeof ev.next === 'number' ? ev.next : NaN
   const now = typeof ev.timestamp === 'number' ? ev.timestamp : Date.now()
-  if (!Number.isFinite(next) || next - now <= RETRY_WAIT_LIMIT_MS) return null
+  const reset = new Date(next)
+  if (!Number.isFinite(reset.getTime()) || !Number.isFinite(now) || next - now <= RETRY_WAIT_LIMIT_MS) return null
+  const resetAt = reset.toISOString()
   const message = typeof ev.message === 'string' && ev.message.length > 0 ? ev.message : 'the provider refused the call'
   return {
-    message: `${message}; the provider asked opencode to wait ${Math.round((next - now) / 1000)} s before retrying, reset at ${new Date(next).toISOString()}`,
+    message: `${message}; the provider asked opencode to wait ${Math.round((next - now) / 1000)} s before retrying, reset at ${resetAt}`,
+    resetAt,
     type: 'upstream_unavailable',
   }
 }
