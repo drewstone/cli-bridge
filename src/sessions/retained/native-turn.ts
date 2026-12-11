@@ -929,6 +929,8 @@ function opencodeStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const userMessages = new Set<string>()
+  let latestUserId: string | undefined
+  let structuredValue: unknown
   const parts = new Map<string, { index: number; kind: 'text' | 'reasoning'; text: string }>()
   const tools = new Map<string, string>()
   const steps = new Set<string>()
@@ -954,15 +956,31 @@ function opencodeStep(
   return (event) => {
     const type = String(event.type ?? '')
     const props = recordValue(event.properties) ?? {}
-    if (type === OPENCODE_TURN_SETTLED) return [settledStatus(failure)]
+    if (type === OPENCODE_TURN_SETTLED) {
+      if (!native.outputSchemaDigest || failure) return [settledStatus(failure)]
+      const receipt = agentStructuredOutputReceiptSchema.safeParse({
+        schemaDigest: native.outputSchemaDigest,
+        value: structuredValue,
+      })
+      if (!receipt.success) return [settledStatus('OpenCode completed without the required native structured output')]
+      return [raw({ type: 'structured_output', data: receipt.data }), settledStatus(null)]
+    }
     if (type === 'message.updated') {
       const info = recordValue(props.info)
       const id = stringValue(info?.id)
       if (info?.role === 'user') {
-        if (id) userMessages.add(id)
+        if (id && !userMessages.has(id)) {
+          userMessages.add(id)
+          latestUserId = id
+          structuredValue = undefined
+        }
         return []
       }
       fail(recordValue(info?.error))
+      if (native.outputSchemaDigest && latestUserId && info?.role === 'assistant' && info.parentID === latestUserId &&
+        recordValue(info.time)?.completed !== undefined) {
+        structuredValue = info.structured
+      }
       model = stringValue(info?.modelID) ?? model
       // Served model identity, reported as one-shot and Claude report it.
       if (!id || !model || models.has(`${id}:${model}`)) return []
