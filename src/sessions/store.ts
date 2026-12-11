@@ -1010,6 +1010,8 @@ export class SessionStore implements RetainedInteractionPersistence {
 
   appendRetainedEvent(sessionId: string, input: RuntimeEventEnvelope): RetainedEventRecord {
     RuntimeEventEnvelopeSchema.parse(input)
+    // A released savepoint can still roll back. Nested callers keep self-contained rows.
+    const nested = this.db.inTransaction
     let committed: (() => void) | undefined
     const append = this.db.transaction((candidate: RuntimeEventEnvelope): RetainedEventRecord => {
       const existing = this.db.prepare(
@@ -1030,7 +1032,7 @@ export class SessionStore implements RetainedInteractionPersistence {
         ...candidate,
         cursor: String(sessionSequence),
       }
-      const storage = this.partText.prepare(sessionId, sessionSequence, envelope.runId, envelope.event)
+      const storage = this.partText.prepare(sessionId, sessionSequence, envelope.runId, envelope.event, nested)
       committed = storage.committed
       this.db.prepare(
         `INSERT INTO retained_events

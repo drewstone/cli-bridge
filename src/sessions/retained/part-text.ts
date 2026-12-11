@@ -30,8 +30,8 @@ export class RetainedPartText {
     this.blocks = db.prepare('SELECT block, text_json FROM retained_part_blocks WHERE session_id = ? AND stream = ? AND block BETWEEN ? AND ? ORDER BY block')
   }
 
-  prepare(session: string, sequence: number, run: string, event: Event) {
-    if (event.type !== 'message.part.updated' || (event.part.type !== 'text' && event.part.type !== 'reasoning')
+  prepare(session: string, sequence: number, run: string, event: Event, nested: boolean) {
+    if (nested || event.type !== 'message.part.updated' || (event.part.type !== 'text' && event.part.type !== 'reasoning')
       || event.part.text.length < 256) return { json: JSON.stringify(event) }
     const part = event.part
     const key = JSON.stringify([session, run, part.sessionID, part.messageID, part.id, part.type])
