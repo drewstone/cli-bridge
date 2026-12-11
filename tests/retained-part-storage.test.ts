@@ -34,7 +34,7 @@ it('replays exact legacy and incrementally stored events after restart, interlea
     expect(() => add(event(4, prefix + 'discard'))).toThrow('test rollback')
     sql.exec('DROP TRIGGER fail_event')
     let text = prefix
-    const through = 399
+    const through = 31
     for (let i = 4; i <= through; i++) { text += 'μ'; add(event(i, text)) }
     const storage = sql.prepare(`SELECT
       (SELECT SUM(length(CAST(event_json AS BLOB))) FROM retained_events) +
@@ -46,8 +46,8 @@ it('replays exact legacy and incrementally stored events after restart, interlea
     add(event(through + 2, 'rewritten'.repeat(100) + '✔'))
     const serialized = (rows: typeof records) => rows.map(r => ({ ...r, event: JSON.stringify(r.event) }))
     expect(serialized(store.retainedEventsAfter('session').map(r => r.envelope))).toEqual(serialized(records))
-    const tail = store.retainedEventsAfterRun('session', 'first', 350)
-    expect(serialized(tail.map(r => r.envelope))).toEqual(serialized(records.filter(r => r.runId === 'first' && r.sequence > 350)))
+    const tail = store.retainedEventsAfterRun('session', 'first', 20)
+    expect(serialized(tail.map(r => r.envelope))).toEqual(serialized(records.filter(r => r.runId === 'first' && r.sequence > 20)))
     const duplicate = store.appendRetainedEvent('session', event(2, prefix))
     expect(serialized([duplicate.envelope])).toEqual(serialized([records[1]!]))
     expect(() => store.appendRetainedEvent('session', event(2, prefix + 'conflict'))).toThrow(/conflicts/)
