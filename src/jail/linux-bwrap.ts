@@ -1,5 +1,6 @@
 /** Linux namespace jail. The shared path policy owns filesystem grants. */
 import { spawnSync } from 'node:child_process'
+import { hookMounts } from './linux-hook-mounts.js'
 import { prepareEgress } from './egress.js'
 import { prepareLinuxPaths, whichPath } from './linux-paths.js'
 import type { JailBackend, JailSpec, JailWrap } from './types.js'
@@ -20,7 +21,7 @@ export class LinuxBwrapJail implements JailBackend {
       const argv = ['--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net']
       // Keep mount ordering: /tmp is private before explicit paths reappear.
       if (spec.readConfine) argv.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp')
-      for (const path of policy.paths) {
+      for (const path of hookMounts(policy)) {
         argv.push(path.writable ? '--bind' : path.optional ? '--ro-bind-try' : '--ro-bind', path.source, path.destination)
         if (!spec.readConfine && path.source === '/') argv.push('--proc', '/proc', '--dev', '/dev')
       }
