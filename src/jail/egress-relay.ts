@@ -420,7 +420,7 @@ async function startRelay(options: EgressRelayOptions): Promise<EgressRelay> {
       new Promise((resolve) => {
         if (!options.tcp) for (const service of admitted) revokeService(service)
         server.close(() => {
-          defaultLog.flush()
+          defaultLog.close()
           resolve()
         })
         for (const socket of open) socket.destroy()

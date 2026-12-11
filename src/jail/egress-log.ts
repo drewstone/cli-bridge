@@ -1,6 +1,7 @@
 /** Keep consecutive identical decisions countable in the default human-readable log. */
 export function createEgressLog(write: (line: string) => void) {
   let previous: string | undefined
+  let closed = false
   let additional = 0
   let timer: NodeJS.Timeout | undefined
 
@@ -13,6 +14,7 @@ export function createEgressLog(write: (line: string) => void) {
 
   return {
     log(line: string) {
+      if (closed) return write(line)
       if (line !== previous) {
         flush()
         previous = line
@@ -22,6 +24,9 @@ export function createEgressLog(write: (line: string) => void) {
       additional++
       timer ??= setTimeout(flush, 1000).unref()
     },
-    flush,
+    close() {
+      closed = true
+      flush()
+    },
   }
 }

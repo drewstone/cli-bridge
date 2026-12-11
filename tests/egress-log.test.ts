@@ -15,9 +15,13 @@ it('retains counts while a decision repeats, changes, or the relay closes', () =
     audit.log(denied)
     audit.log(allowed)
     audit.log(allowed)
-    audit.flush()
-    audit.flush()
+    audit.close()
+    audit.close()
     expect(lines.slice(2)).toEqual([`repeat count=1 ${denied}`, allowed, `repeat count=1 ${allowed}`])
+    // An in-flight lookup may reject after the server has closed.
+    audit.log(denied)
+    audit.log(denied)
+    expect(lines.slice(-2)).toEqual([denied, denied])
     expect(vi.getTimerCount()).toBe(0)
   } finally {
     vi.useRealTimers()
