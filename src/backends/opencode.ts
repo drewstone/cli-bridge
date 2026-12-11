@@ -115,6 +115,7 @@ export function opencodeModelSpec(fullModel: string): string | null {
 
 export class OpencodeBackend implements NativeSessionBackend {
   readonly name = 'opencode'
+  readonly textOnlyTurns = true
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
   // The signal plugin reports a call at its start; it is installed in the turn's private config

@@ -19,6 +19,7 @@ import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
+import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 
@@ -93,6 +94,7 @@ export async function startOpencodeNativeSession(
       OPENCODE_SERVER_PASSWORD: password,
     }
     pinProtectedOpenCodeTurn(req, spec, env)
+    const textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env)
     const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
     const invocation = { env, args, envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS, flags: provisioned.flags,
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }
@@ -117,6 +119,7 @@ export async function startOpencodeNativeSession(
       throw new BackendError('opencode serve failed to start with a stdout pipe', 'upstream', spawnError)
     const native = new OpencodeNativeSession(spawned, {
       capabilities: opencodeNativeCapabilities(),
+      textOnlyAgent,
       socketPath,
       authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
       model,

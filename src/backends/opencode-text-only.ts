@@ -33,7 +33,7 @@ export const OPENCODE_PROCESS_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
  * model is offered no tools at all, and analysis/trace callbacks stay outside
  * the nested model call on their own authority.
  */
-export function overlayOpencodeTextOnlyToolSurface(env: Record<string, string>): string {
+export function overlayOpencodeTextOnlyToolSurface(env: NodeJS.ProcessEnv): string {
   const current = env[OPENCODE_PROCESS_CONFIG_ENV] ?? process.env[OPENCODE_PROCESS_CONFIG_ENV]
   let base: Record<string, unknown> = {}
   if (current !== undefined && current.length > 0) {

@@ -698,6 +698,8 @@ export interface Backend {
    * agent-runtime runs `modelSilenceMs` only on a route that declares it.
    */
   readonly toolCallSpans?: boolean
+  /** Both retained turns and ordinary completions enforce a no-tools request. */
+  readonly textOnlyTurns?: true
   /**
    * The stream yields provider_models when the provider reports serving a different model than requested.
    * Served as `modelReroutes` on `/v1/capabilities` only when the caller asks with `?include=modelReroutes`:
@@ -769,7 +771,7 @@ export interface NativeSession {
   whenClosed(): Promise<void>
   providerSessionId(): string | null
   admitSubscription?(admission: NativeSubscriptionAdmission): Promise<void>
-  turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown>
+  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown>
   /**
    * Deliver input to the running turn. `operationId` is the caller's control
    * operation; a provider that observes when the input is applied reports it

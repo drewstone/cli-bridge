@@ -29,7 +29,10 @@ export function mountRetainedSessions(
       return c.json({ error: { message: `unsupported include: ${unknown.join(',')}; supported: modelReroutes`, type: 'invalid_request_error' } }, 400)
     }
     try {
-      return c.json(await service.capabilities(model, c.req.raw.signal, { modelReroutes: include.includes('modelReroutes') }))
+      return c.json(await service.capabilities(model, c.req.raw.signal, {
+        modelReroutes: include.includes('modelReroutes'),
+        toolChoiceNone: c.req.header('X-Tangle-Tool-Choice') === 'none',
+      }))
     } catch (error) {
       return retainedError(c, error)
     }

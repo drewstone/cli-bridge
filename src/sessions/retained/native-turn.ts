@@ -51,6 +51,7 @@ export interface NativeTurnInput {
   run: Run
   sessionId: string
   prompt: string
+  toolChoice?: 'none'
   backendName: string
   providerName: string
   environmentId: string
@@ -94,7 +95,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
   try {
-    for await (const raw of native.turn(prompt, run.signal)) {
+    for await (const raw of native.turn(prompt, run.signal, input.toolChoice)) {
       const event = recordValue(raw)
       if (!event) {
         yield { event: { type: 'raw', backend: backendName, event: raw } }
