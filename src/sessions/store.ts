@@ -34,6 +34,7 @@ import {
   type RetainedInteractionPersistence,
   type StoredInteractionOperation,
 } from './retained/interaction-store.js'
+import { PART_BLOCK_COLUMNS, RetainedPartText } from './retained/part-text.js'
 import { parseSafeRetainedMetadata } from './retained/contract.js'
 import { sanitizeLegacySessionMetadata } from './legacy-metadata.js'
 
@@ -255,6 +256,7 @@ const EXPECTED_SESSION_SCHEMA: Record<string, ExpectedColumn[]> = {
     { name: 'profile_receipt_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
     { name: 'context_boundary_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
   ],
+  retained_part_blocks: PART_BLOCK_COLUMNS,
   retained_events: [
     { name: 'session_id', type: 'TEXT', notnull: 1, defaultValue: null, pk: 1 },
     { name: 'session_sequence', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 2 },
@@ -346,6 +348,7 @@ export function clampRetainedStrings(value: unknown): unknown {
 
 export class SessionStore implements RetainedInteractionPersistence {
   private db: Database.Database
+  private readonly partText!: RetainedPartText
   private readonly databasePath: string
   private readonly executionLanes = new Map<string, SessionExecutionLane>()
   private readonly interactionLedger!: RetainedInteractionLedger
@@ -456,6 +459,7 @@ export class SessionStore implements RetainedInteractionPersistence {
       createInteractionOperationSchema(this.db)
       this.migrateRetainedRunCoordinates()
       this.interactionLedger = new RetainedInteractionLedger(this.db)
+      this.partText = new RetainedPartText(this.db)
       this.assertRetainedSchema()
       if (this.scrubLegacySessionMetadata()) {
         // The prior JSON may contain credentials. Remove historical WAL frames
@@ -1006,6 +1010,7 @@ export class SessionStore implements RetainedInteractionPersistence {
 
   appendRetainedEvent(sessionId: string, input: RuntimeEventEnvelope): RetainedEventRecord {
     RuntimeEventEnvelopeSchema.parse(input)
+    let committed: (() => void) | undefined
     const append = this.db.transaction((candidate: RuntimeEventEnvelope): RetainedEventRecord => {
       const existing = this.db.prepare(
         'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence = ?',
@@ -1025,6 +1030,8 @@ export class SessionStore implements RetainedInteractionPersistence {
         ...candidate,
         cursor: String(sessionSequence),
       }
+      const storage = this.partText.prepare(sessionId, sessionSequence, envelope.runId, envelope.event)
+      committed = storage.committed
       this.db.prepare(
         `INSERT INTO retained_events
          (session_id, session_sequence, run_id, sequence, event_id, cursor, occurred_at, received_at, event_json)
@@ -1038,12 +1045,14 @@ export class SessionStore implements RetainedInteractionPersistence {
         envelope.cursor,
         envelope.occurredAt ?? null,
         envelope.receivedAt,
-        JSON.stringify(envelope.event),
+        storage.json,
       )
       this.db.prepare('UPDATE retained_sessions SET last_used_at = ? WHERE id = ?').run(Date.now(), sessionId)
       return { sessionId, sessionSequence, envelope }
     })
-    return append(input)
+    const result = append(input)
+    committed?.()
+    return result
   }
 
   /** Persist one OpenAI delta in the existing canonical retained event log.
@@ -1080,14 +1089,16 @@ export class SessionStore implements RetainedInteractionPersistence {
     const rows = this.db.prepare(
       'SELECT * FROM retained_events WHERE session_id = ? AND session_sequence > ? ORDER BY session_sequence ASC',
     ).all(sessionId, afterCursor) as Record<string, unknown>[]
-    return rows.map(row => this.hydrateRetainedEvent(row))
+    const texts = new Map<number, string>()
+    return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }
 
   retainedEventsAfterRun(sessionId: string, runId: string, afterSequence = 0): RetainedEventRecord[] {
     const rows = this.db.prepare(
       'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence > ? ORDER BY sequence ASC',
     ).all(sessionId, runId, afterSequence) as Record<string, unknown>[]
-    return rows.map(row => this.hydrateRetainedEvent(row))
+    const texts = new Map<number, string>()
+    return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }
 
   retainedRun(runId: string): { sessionId: string; lastSequence: number } | null {
@@ -1391,7 +1402,7 @@ export class SessionStore implements RetainedInteractionPersistence {
     }
   }
 
-  private hydrateRetainedEvent(row: Record<string, unknown>): RetainedEventRecord {
+  private hydrateRetainedEvent(row: Record<string, unknown>, texts?: Map<number, string>): RetainedEventRecord {
     return {
       sessionId: row.session_id as string,
       sessionSequence: row.session_sequence as number,
@@ -1402,7 +1413,7 @@ export class SessionStore implements RetainedInteractionPersistence {
         cursor: row.cursor as string,
         ...(row.occurred_at ? { occurredAt: row.occurred_at as string } : {}),
         receivedAt: row.received_at as string,
-        event: JSON.parse(row.event_json as string),
+        event: this.partText.read(row.session_id as string, row.session_sequence as number, row.event_json as string, texts),
       },
     }
   }
