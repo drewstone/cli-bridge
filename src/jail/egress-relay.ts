@@ -23,6 +23,7 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createEgressLog } from './egress-log.js'
 import { JAIL_OUTER_PROXY_ENV } from '../config.js'
 import { lookup } from 'node:dns/promises'
 import {
@@ -299,7 +300,8 @@ async function startRelay(options: EgressRelayOptions): Promise<EgressRelay> {
   }
   const allow = new Set(options.allow.map(normalizeTarget))
   const intercepted = new Set((options.intercept?.hosts ?? []).map((host) => host.toLowerCase()))
-  const sink = options.log ?? ((line: string) => process.stderr.write(`[jail-egress] ${line}\n`))
+  const defaultLog = createEgressLog((line) => process.stderr.write(`[jail-egress] ${line}\n`))
+  const sink = options.log ?? defaultLog.log
   const protectedValues = admitted.flatMap((service) => service.protectedValues).filter(Boolean)
   const log = (line: string) =>
     sink(protectedValues.reduce((value, secret) => value.split(secret).join('[redacted]'), line))
@@ -417,7 +419,10 @@ async function startRelay(options: EgressRelayOptions): Promise<EgressRelay> {
     close: () =>
       new Promise((resolve) => {
         if (!options.tcp) for (const service of admitted) revokeService(service)
-        server.close(() => resolve())
+        server.close(() => {
+          defaultLog.flush()
+          resolve()
+        })
         for (const socket of open) socket.destroy()
       }),
   }
