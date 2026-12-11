@@ -16,7 +16,12 @@ export function opencodeDatabaseEnv(req: ChatRequest, session: SessionRecord | n
   const externalId = req.session_id ?? session?.externalId
   if (!externalId) return {}
   const key = createHash('sha256').update(externalId).digest('hex')
-  const database = join(req.jailSpec.root, '.local', 'share', 'opencode', `bridge-session-${key}.db`)
+  const filename = `bridge-session-${key}.db`
+  const previous = join(req.jailSpec.root, '.local', 'share', 'opencode', filename)
+  if (existsSync(previous)) return { OPENCODE_DB: previous }
+  // Jail setup creates XDG_STATE_HOME before the process starts. A scoped
+  // Coding Plan deliberately has no mounted host OpenCode data directory.
+  const database = join(req.jailSpec.root, '.local', 'state', filename)
   if (session?.internalId && !existsSync(database)) return {}
   return { OPENCODE_DB: database }
 }

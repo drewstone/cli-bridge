@@ -5,7 +5,7 @@ import Database from 'better-sqlite3'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
@@ -168,6 +168,17 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     await expect(check(childEnv)).rejects.toMatchObject({ code: 'subscription_required', providerDispatch: 'not_started' })
   }, 180_000)
 
+  it('opens a session database in a fresh jail with no provider data mount', async () => {
+    const req = request('cold-plan-database')
+    const jailRoot = join(cwd, '.cold-plan-home')
+    req.jailSpec = { ...req.jailSpec!, root: jailRoot, authSources: [] }
+    const probe = await query(req, 'SELECT 1 AS ready')
+    expect(probe.code, probe.stderr).toBe(0)
+    expect(JSON.parse(probe.stdout)).toEqual([{ ready: 1 }])
+    const database = opencodeDatabaseEnv(req, null).OPENCODE_DB!
+    expect(existsSync(database)).toBe(true)
+  })
+
   it('initializes cold session databases concurrently, retains each one, and leaves the legacy native store intact', async () => {
     const a = request('node/a'), b = request('node?a')
     const initialized = await Promise.all([a, b].map((req) => query(req, 'CREATE TABLE bridge_probe (value TEXT)')))
@@ -176,6 +187,12 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     expect(dbA).not.toBe(dbB)
     expect(existsSync(dbA)).toBe(true)
     expect(existsSync(dbB)).toBe(true)
+    // Previously retained per-session files must keep their native resume path.
+    const priorDir = join(a.jailSpec!.root, '.local', 'share', 'opencode')
+    await mkdir(priorDir, { recursive: true })
+    const priorDb = join(priorDir, basename(dbA))
+    await rename(dbA, priorDb)
+    expect(opencodeDatabaseEnv(a, null).OPENCODE_DB).toBe(priorDb)
     const inserts = await Promise.all([query(a, "INSERT INTO bridge_probe VALUES ('a')"), query(b, "INSERT INTO bridge_probe VALUES ('b')")])
     for (const result of inserts) expect(result.code, result.stderr).toBe(0)
     const resumed: SessionRecord = { externalId: a.session_id!, internalId: 'existing-native-id', backend: 'opencode',
