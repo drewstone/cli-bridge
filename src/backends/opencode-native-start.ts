@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
+import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { ChatRequest, NativeSession } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
@@ -41,6 +41,7 @@ export async function startOpencodeNativeSession(
   session: SessionRecord | null,
   signal?: AbortSignal,
 ): Promise<NativeSession> {
+  const outputSchema = agentOutputSchema.optional().parse(req.providerOptions?.outputSchema)
   assertModeSupported('opencode', req.mode ?? 'byob', ['byob'],
     'opencode hosted-safe requires a verified per-provider tool-disable flag path')
   const spec = opencodeModelSpec(req.model)
@@ -126,6 +127,7 @@ export async function startOpencodeNativeSession(
     const native = new OpencodeNativeSession(spawned, {
       capabilities: opencodeNativeCapabilities(),
       textOnlyAgent,
+      outputSchema,
       socketPath,
       authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
       model,
@@ -173,6 +175,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities('opencode')
   return {
     ...generic,
+    structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
     interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],

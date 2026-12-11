@@ -55,11 +55,12 @@ for (const variant of [
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
 
-  const session = async (policy = 'unattended-allow') => {
+  const session = async (policy = 'unattended-allow', outputSchema?: Record<string, unknown>) => {
     const id = `opencode-native-${++counter}`
     open.push(id)
     const cwd = await mkdtemp(join(root, 'work', 'session-'))
-    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy })
+    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy,
+      ...(outputSchema ? { provider_options: { outputSchema } } : {}) })
     expect(created.status, await created.clone().text()).toBeLessThan(300)
     return { id, cwd }
   }
@@ -142,6 +143,17 @@ for (const variant of [
     expect(created[0]!.body.permission).toEqual(expect.arrayContaining([{ permission: 'question', pattern: '*', action: 'deny' }]))
     const prompts = requests.filter((entry) => entry.path?.endsWith('/prompt_async'))
     expect(prompts.map((entry) => entry.body.model)).toEqual([{ providerID: 'fixture', modelID: 'm' }, { providerID: 'fixture', modelID: 'm' }])
+  }, 60_000)
+
+  it('sends the bound schema to OpenCode and refuses ordinary assistant text as a typed result', async () => {
+    const schema = { type: 'object', properties: { verdict: { type: 'string' } }, required: ['verdict'] }
+    const { id, cwd } = await session('unattended-allow', schema)
+    const { events, status } = await settle(await turn(id, '{"verdict":"sound"}'))
+    expect(status).toBe('error')
+    expect(events.some(event => event.event?.event?.type === 'structured_output')).toBe(false)
+    const prompts = (await fixtureLog(cwd)).filter(entry => entry.path?.endsWith('/prompt_async'))
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]!.body.format).toEqual({ type: 'json_schema', schema })
   }, 60_000)
 
   it('delivers a steer to the running turn, whose answer then follows', async () => {

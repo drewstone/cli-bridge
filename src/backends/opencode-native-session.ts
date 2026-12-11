@@ -49,6 +49,7 @@ export interface OpencodeNativeSessionOptions {
   authorization: string
   model: OpencodeModelRef | null
   textOnlyAgent: string | BackendError
+  outputSchema?: Record<string, unknown>
   variant?: string
   /** opencode session to continue; a new one is created when absent. */
   resumeSessionId?: string | null
@@ -84,6 +85,7 @@ type OpencodeEvent = Record<string, unknown> & { type: string; properties: Recor
 
 export class OpencodeNativeSession implements NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
+  readonly outputSchemaDigest?: string
   private readonly life: NativeChild
   private readonly options: OpencodeNativeSessionOptions
   private stdout = ''
@@ -106,6 +108,7 @@ export class OpencodeNativeSession implements NativeSession {
   constructor(spawned: Awaited<ReturnType<Spawner>>, options: OpencodeNativeSessionOptions) {
     this.capabilities = options.capabilities
     this.options = options
+    if (options.outputSchema) this.outputSchemaDigest = canonicalCandidateDigest(options.outputSchema)
     this.life = new NativeChild(spawned, {
       names: { process: 'opencode serve', session: 'opencode native session' },
       onStdout: (chunk) => this.consumeStdout(chunk),
@@ -258,9 +261,10 @@ export class OpencodeNativeSession implements NativeSession {
   }
 
   private async postPrompt(text: string, agent?: string): Promise<void> {
-    const { model, variant } = this.options
+    const { model, variant, outputSchema } = this.options
     const response = await this.call('POST', `/session/${encodeURIComponent(this.sessionID!)}/prompt_async`, {
       parts: [{ type: 'text', text }],
+      ...(outputSchema ? { format: { type: 'json_schema', schema: outputSchema } } : {}),
       ...(agent ? { agent } : {}),
       ...(model ? { model } : {}),
       ...(variant ? { variant } : {}),
