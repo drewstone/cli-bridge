@@ -48,6 +48,7 @@ export interface OpencodeNativeSessionOptions {
   /** The server's basic-auth header value. */
   authorization: string
   model: OpencodeModelRef | null
+  textOnlyAgent: string | BackendError
   variant?: string
   /** opencode session to continue; a new one is created when absent. */
   resumeSessionId?: string | null
@@ -66,6 +67,7 @@ interface Admission extends Waiter<string> {
 }
 
 interface ActiveTurn {
+  readonly agent?: string
   /** Posted messages whose user message opencode has not reported yet, in posting order. */
   readonly admissions: Admission[]
   /** Set when the prompt's own user message arrives; events before it belong to an earlier turn. */
@@ -146,10 +148,13 @@ export class OpencodeNativeSession implements NativeSession {
     this.family.add(id)
   }
 
-  async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown> {
     if (this.life.closed || !this.sessionID) throw new BackendError('opencode native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('opencode native session already has an active turn', 'upstream')
+    const agent = toolChoice === 'none' ? this.options.textOnlyAgent : undefined
+    if (agent instanceof BackendError) throw agent
     const turn: ActiveTurn = {
+      agent,
       admissions: [], started: false, promptAdmitted: Promise.resolve(''), steers: new Map(), applied: new Set(), settling: false,
     }
     turn.promptAdmitted = this.expectUserMessage(turn, { kind: 'prompt' })
@@ -158,7 +163,7 @@ export class OpencodeNativeSession implements NativeSession {
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      await this.postPrompt(prompt)
+      await this.postPrompt(prompt, turn.agent)
       await turn.promptAdmitted
       while (true) {
         const event = await this.next(signal)
@@ -190,7 +195,7 @@ export class OpencodeNativeSession implements NativeSession {
     const admitted = this.expectUserMessage(turn, { kind: 'steer', ...(operationId ? { operationId } : {}) })
     admitted.catch(() => {})
     try {
-      await this.postPrompt(prompt)
+      await this.postPrompt(prompt, turn.agent)
     } catch (error) {
       const index = turn.admissions.findIndex((admission) => admission.kind === 'steer' && admission.operationId === operationId)
       if (index >= 0) turn.admissions.splice(index, 1)[0]!.reject(error instanceof Error ? error : new Error(String(error)))
@@ -252,10 +257,11 @@ export class OpencodeNativeSession implements NativeSession {
     await this.life.closing
   }
 
-  private async postPrompt(text: string): Promise<void> {
+  private async postPrompt(text: string, agent?: string): Promise<void> {
     const { model, variant } = this.options
     const response = await this.call('POST', `/session/${encodeURIComponent(this.sessionID!)}/prompt_async`, {
       parts: [{ type: 'text', text }],
+      ...(agent ? { agent } : {}),
       ...(model ? { model } : {}),
       ...(variant ? { variant } : {}),
     })

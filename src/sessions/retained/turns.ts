@@ -213,6 +213,14 @@ export class RetainedTurnRunner {
         'capability_denied',
       )
     }
+    const backend = this.registry.byName(retained.backend)
+    if (input.tool_choice) {
+      if (!backend?.textOnlyTurnRejection || !isNativeBackend(backend)) {
+        throw new RetainedSessionError('the selected native backend cannot enforce a text-only turn', 400, 'capability_denied')
+      }
+      const refusal = backend.textOnlyTurnRejection(config.profile as AgentProfile | undefined)
+      if (refusal) throw new RetainedSessionError(refusal, 400, 'capability_denied')
+    }
     const runId = input.run_id!
     const executionId = input.execution_id ?? input.turn_id ?? runId
     const interactions = admittedTurnInteractions(retained.capabilities, input.interactions)
@@ -246,6 +254,7 @@ export class RetainedTurnRunner {
       model: retained.model,
       input: normalizeInputParts({ message: input.message, parts: input.parts }),
       interactions,
+      ...(input.tool_choice ? { toolChoice: input.tool_choice } : {}),
       turnId: input.turn_id ?? null,
       execution: config.execution ?? null,
       env: config.env ?? null,
@@ -292,7 +301,6 @@ export class RetainedTurnRunner {
         'unknown_session',
       )
     }
-    const backend = this.registry.byName(retained.backend)
     if (!backend || !isNativeBackend(backend)) {
       throw new RetainedSessionError(
         `backend ${JSON.stringify(retained.backend)} no longer advertises native sessions`,
@@ -468,6 +476,7 @@ export class RetainedTurnRunner {
       const pump = run.pumpCanonical(
         canonicalTurn({
           native: settledNative,
+          toolChoice: input.tool_choice,
           run,
           sessionId: id,
           prompt,

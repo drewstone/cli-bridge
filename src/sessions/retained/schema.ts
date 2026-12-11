@@ -85,6 +85,7 @@ const turnSchema = z.strictObject({
   run_id: idSchema.optional(),
   provider: idSchema.optional(),
   environment_id: idSchema.optional(),
+  tool_choice: z.literal('none').optional(),
   context_transfer: contextTransferSchema.optional(),
   interactions: boundedJsonSchema.optional(),
   /** Who answers this turn's permission prompts; absent means the session's policy. */

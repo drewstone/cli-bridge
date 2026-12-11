@@ -154,8 +154,8 @@ export class RetainedSessionService {
   async capabilities(
     model: string,
     signal?: AbortSignal,
-    include: { modelReroutes?: boolean } = {},
-  ): Promise<AgentEnvironmentCapabilities & { toolCallSpans?: true; modelReroutes?: true }> {
+    include: { modelReroutes?: boolean; toolChoiceNone?: boolean } = {},
+  ) {
     const { backend, capabilities } = await readyBackendCapabilities({
       registry: this.registry,
       model,
@@ -166,6 +166,8 @@ export class RetainedSessionService {
     const { modelReroutes: _unrequested, ...document } = capabilities
     return {
       ...document,
+      ...(include.toolChoiceNone && backend.textOnlyTurnRejection && document.retainedControl
+        ? { retainedControl: { ...document.retainedControl, toolChoiceNone: true as const } } : {}),
       ...(backend.toolCallSpans ? { toolCallSpans: true } : {}),
       ...(include.modelReroutes && backend.modelReroutes ? { modelReroutes: true } : {}),
     }

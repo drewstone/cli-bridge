@@ -30,6 +30,7 @@ import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { loadConfig, startServer } from '../src/server.js'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import type { SessionRecord } from '../src/sessions/store.js'
@@ -130,6 +131,65 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
     })
     return apiKey
   }
+
+  it('keeps a retained correction text-only between two normal turns in the same native session', async () => {
+    const provider = 'retained-control'
+    const key = providerConfig(provider, { enabled_providers: [provider], agent: { title: { disable: true } } })
+    const model = `opencode/${provider}/m`
+    const cwd = mkdtempSync(join(scratch, 'retained-'))
+    const bridge = await startServer({
+      config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: key, BRIDGE_TRACE: 'off',
+        BRIDGE_DATA_DIR: join(scratch, 'bridge'), BRIDGE_BACKENDS: 'opencode', OPENCODE_BIN: BIN }), port: 0 },
+      cwd, quiet: true, handleSignals: false,
+    })
+    const call = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${bridge.url}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+    const session = '/v1/sessions/retained-tools'
+    try {
+      const endpoint = `/v1/capabilities?model=${encodeURIComponent(model)}`
+      const controls = async (headers?: Record<string, string>) => {
+        const response = await call(endpoint, undefined, headers)
+        expect(response.ok).toBe(true)
+        return (await response.json() as { retainedControl: { toolChoiceNone?: true } }).retainedControl
+      }
+      expect((await controls()).toolChoiceNone).toBeUndefined()
+      expect((await controls({ 'X-Tangle-Tool-Choice': 'none' })).toolChoiceNone).toBe(true)
+      const created = await call('/v1/sessions', { id: 'retained-tools', model, cwd })
+      expect(created.ok, await created.text()).toBe(true)
+      const nativeSessions = new Set<string>()
+      for (const phase of ['before', 'correction', 'after']) {
+        const input = { run_id: `retained-${phase}`, message: `Reply to ${phase}` }
+        const start = recorded.length
+        const res = await call(`${session}/turns`, { ...input, ...(phase === 'correction' ? { tool_choice: 'none' } : {}) })
+        expect(res.ok, await res.text()).toBe(true)
+        await expect.poll(async () => {
+          const run = await (await call(`/v1/runs/${input.run_id}`)).json() as { terminal: boolean; status: string }
+          return run.terminal ? run.status : 'running'
+        }, { timeout: 45_000, interval: 100 }).toBe('done')
+        const current = await (await call(session)).json() as { internal_session_id: string }
+        expect(current.internal_session_id).toEqual(expect.any(String))
+        nativeSessions.add(current.internal_session_id)
+        const requests = recorded.slice(start).filter((r) => r.auth === `Bearer ${key}`)
+        expect(requests.length).toBeGreaterThan(0)
+        const tools = requests.flatMap((r) => r.tools)
+        if (phase === 'correction') {
+          expect(tools).toEqual([])
+          // Replaying the same durable identity without its tool restriction must conflict.
+          expect((await call(`${session}/turns`, input)).status).toBe(409)
+        } else {
+          expect(tools).toContain('bash')
+        }
+      }
+      expect(nativeSessions.size).toBe(1)
+    } finally {
+      await call(`${session}/close`, {}).catch(() => {})
+      await bridge.close()
+    }
+  }, 180_000)
 
   /** No final-layer content at all: the provider must come from the project layer. */
   function projectProviderOnly(): string {
