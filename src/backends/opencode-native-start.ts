@@ -94,7 +94,13 @@ export async function startOpencodeNativeSession(
       OPENCODE_SERVER_PASSWORD: password,
     }
     pinProtectedOpenCodeTurn(req, spec, env)
-    const textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env)
+    // An optional control may exceed the host's environment limit even when the normal session fits.
+    let textOnlyAgent: string | BackendError
+    try { textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env) }
+    catch (error) {
+      if (!(error instanceof BackendError)) throw error
+      textOnlyAgent = error
+    }
     const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
     const invocation = { env, args, envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS, flags: provisioned.flags,
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }

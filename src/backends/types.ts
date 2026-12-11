@@ -699,7 +699,7 @@ export interface Backend {
    */
   readonly toolCallSpans?: boolean
   /** Both retained turns and ordinary completions enforce a no-tools request. */
-  readonly textOnlyTurns?: true
+  textOnlyTurnRejection?(profile?: AgentProfile | null): string | undefined
   /**
    * The stream yields provider_models when the provider reports serving a different model than requested.
    * Served as `modelReroutes` on `/v1/capabilities` only when the caller asks with `?include=modelReroutes`:

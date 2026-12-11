@@ -22,7 +22,7 @@ import { versionHealth } from './health.js'
 import { BackendError, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
-import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
+import { opencodeTextOnlyTurnRejection, overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import { OPENCODE_MODEL_SIGNAL, OpencodeModelObservations } from './opencode-model-observations.js'
 import {
   admitNativeSubscription,
@@ -115,7 +115,7 @@ export function opencodeModelSpec(fullModel: string): string | null {
 
 export class OpencodeBackend implements NativeSessionBackend {
   readonly name = 'opencode'
-  readonly textOnlyTurns = true
+  readonly textOnlyTurnRejection = opencodeTextOnlyTurnRejection
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
   // The signal plugin reports a call at its start; it is installed in the turn's private config
@@ -221,19 +221,15 @@ export class OpencodeBackend implements NativeSessionBackend {
     assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
       'opencode hosted-safe requires a verified per-provider tool-disable flag path')
 
-    const profileForControls = resolveAgentProfile(req, session) as {
+    const profile = resolveAgentProfile(req, session)
+    const profileForControls = profile as {
       permissions?: Record<string, unknown>
       tools?: Record<string, boolean>
       model?: AgentProfileModelHints
     } | null
     const outputCap = resolveOpencodeOutputTokenCap(req, profileForControls)
-    // A text-only turn selects its own zero-tool agent with --agent, which would
-    // replace the profile primary agent that carries prompt.systemPrompt.
-    if (req.toolChoice === 'none' && (profileForControls as { prompt?: { systemPrompt?: string } } | null)?.prompt?.systemPrompt?.trim()) {
-      throw new BackendError(
-        'opencode cannot run a text-only turn for a profile that replaces its system prompt: the text-only turn selects its own zero-tool agent, and the profile prompt rides on the profile primary agent. Send the turn with tools, or drop prompt.systemPrompt.',
-        'capability_denied', undefined, { providerDispatch: 'not_started' })
-    }
+    const refusal = req.toolChoice === 'none' && this.textOnlyTurnRejection(profile)
+    if (refusal) throw new BackendError(refusal, 'capability_denied', undefined, { providerDispatch: 'not_started' })
 
     const prompt = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
     const model = opencodeModelSpec(req.model)

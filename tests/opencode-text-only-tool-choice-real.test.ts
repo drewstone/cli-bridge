@@ -151,8 +151,13 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
     const session = '/v1/sessions/retained-tools'
     try {
       const endpoint = `/v1/capabilities?model=${encodeURIComponent(model)}`
-      expect((await (await call(endpoint)).json()).retainedControl.toolChoiceNone).toBeUndefined()
-      expect((await (await call(endpoint, undefined, { 'X-Tangle-Tool-Choice': 'none' })).json()).retainedControl.toolChoiceNone).toBe(true)
+      const controls = async (headers?: Record<string, string>) => {
+        const response = await call(endpoint, undefined, headers)
+        expect(response.ok).toBe(true)
+        return (await response.json() as { retainedControl: { toolChoiceNone?: true } }).retainedControl
+      }
+      expect((await controls()).toolChoiceNone).toBeUndefined()
+      expect((await controls({ 'X-Tangle-Tool-Choice': 'none' })).toolChoiceNone).toBe(true)
       const created = await call('/v1/sessions', { id: 'retained-tools', model, cwd })
       expect(created.ok, await created.text()).toBe(true)
       const nativeSessions = new Set<string>()
@@ -162,10 +167,10 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
         const res = await call(`${session}/turns`, { ...input, ...(phase === 'correction' ? { tool_choice: 'none' } : {}) })
         expect(res.ok, await res.text()).toBe(true)
         await expect.poll(async () => {
-          const run = await (await call(`/v1/runs/${input.run_id}`)).json()
+          const run = await (await call(`/v1/runs/${input.run_id}`)).json() as { terminal: boolean; status: string }
           return run.terminal ? run.status : 'running'
         }, { timeout: 45_000, interval: 100 }).toBe('done')
-        const current = await (await call(session)).json()
+        const current = await (await call(session)).json() as { internal_session_id: string }
         expect(current.internal_session_id).toEqual(expect.any(String))
         nativeSessions.add(current.internal_session_id)
         const requests = recorded.slice(start).filter((r) => r.auth === `Bearer ${key}`)

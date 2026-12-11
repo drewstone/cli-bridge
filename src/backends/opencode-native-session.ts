@@ -48,7 +48,7 @@ export interface OpencodeNativeSessionOptions {
   /** The server's basic-auth header value. */
   authorization: string
   model: OpencodeModelRef | null
-  textOnlyAgent: string
+  textOnlyAgent: string | BackendError
   variant?: string
   /** opencode session to continue; a new one is created when absent. */
   resumeSessionId?: string | null
@@ -151,8 +151,10 @@ export class OpencodeNativeSession implements NativeSession {
   async *turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown> {
     if (this.life.closed || !this.sessionID) throw new BackendError('opencode native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('opencode native session already has an active turn', 'upstream')
+    const agent = toolChoice === 'none' ? this.options.textOnlyAgent : undefined
+    if (agent instanceof BackendError) throw agent
     const turn: ActiveTurn = {
-      ...(toolChoice === 'none' ? { agent: this.options.textOnlyAgent } : {}),
+      agent,
       admissions: [], started: false, promptAdmitted: Promise.resolve(''), steers: new Map(), applied: new Set(), settling: false,
     }
     turn.promptAdmitted = this.expectUserMessage(turn, { kind: 'prompt' })

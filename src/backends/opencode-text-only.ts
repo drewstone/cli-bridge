@@ -1,9 +1,17 @@
+import type { AgentProfile } from '@tangle-network/agent-interface'
 import { randomBytes } from 'node:crypto'
 import { BackendError } from './types.js'
 import { exceedsHostEnvValueLimit, MAX_ENV_VALUE_BYTES } from '../executors/host.js'
 
 /** The environment variable opencode merges as its final local config layer. */
 export const OPENCODE_PROCESS_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
+
+/** OpenCode selects a separate restricted agent; a primary agent's replacement prompt cannot follow it. */
+export function opencodeTextOnlyTurnRejection(profile?: AgentProfile | null): string | undefined {
+  if (profile?.prompt?.systemPrompt?.trim()) {
+    return 'opencode cannot run a text-only turn for a profile that replaces its system prompt: the text-only turn selects its own zero-tool agent, and the profile prompt rides on the profile primary agent. Send the turn with tools, or drop prompt.systemPrompt.'
+  }
+}
 
 /**
  * Lay the text-only tool surface into opencode's FINAL config layer and name

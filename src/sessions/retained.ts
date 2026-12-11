@@ -166,7 +166,7 @@ export class RetainedSessionService {
     const { modelReroutes: _unrequested, ...document } = capabilities
     return {
       ...document,
-      ...(include.toolChoiceNone && backend.textOnlyTurns && document.retainedControl
+      ...(include.toolChoiceNone && backend.textOnlyTurnRejection && document.retainedControl
         ? { retainedControl: { ...document.retainedControl, toolChoiceNone: true as const } } : {}),
       ...(backend.toolCallSpans ? { toolCallSpans: true } : {}),
       ...(include.modelReroutes && backend.modelReroutes ? { modelReroutes: true } : {}),
