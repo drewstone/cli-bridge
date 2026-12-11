@@ -17,6 +17,11 @@ describe('Git hooks under the fs-jail', () => {
     const script = (path: string, body: string) => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755) }
     script(join(tools, 'git/hooks/pre-commit'), 'exec "$(cd -P "$(dirname "$0")/../.." && pwd)/bin/check"')
     script(join(tools, 'bin/check'), 'if grep -qx "$(git show :a.txt)" "$GIT_PRIVACY_DENYLIST"; then echo privacy-denied >&2; exit 1; fi; echo hook-tool-ran >&2')
+    symlinkSync('check', join(tools, 'bin/check-alias'))
+    if (kind === 'default') {
+      mkdirSync(join(tools, 'bin/overlay'))
+      writeFileSync(join(tools, 'bin/overlay/restricted'), 'readable')
+    }
     const xdg = join(home, 'custom-config'); mkdirSync(join(xdg, 'git'), { recursive: true })
     const hooks = ['symlink', 'tilde'].includes(kind) ? join(home, 'hook-alias') : join(tools, 'git/hooks')
     if (['symlink', 'tilde'].includes(kind)) symlinkSync(join(tools, 'git/hooks'), hooks, 'dir')
@@ -49,8 +54,8 @@ describe('Git hooks under the fs-jail', () => {
     if (kind === 'override') process.env.GIT_CONFIG_GLOBAL = config
     else delete process.env.GIT_CONFIG_GLOBAL
     try {
-      const run = async (bin: string, args: string[]) => {
-        const wrap = await jail.wrap(bin, args, { root: join(project, '.agent-home'), projectDir: project, readConfine: true, ...(kind === 'writable-tmp' ? { extraWritablePaths: [temporary] } : {}) })
+      const run = async (bin: string, args: string[], overlay?: { extraWritablePaths: string[]; extraReadablePaths: string[] }) => {
+        const wrap = await jail.wrap(bin, args, { root: join(project, '.agent-home'), projectDir: project, readConfine: true, ...overlay, ...(kind === 'writable-tmp' ? { extraWritablePaths: [temporary] } : {}) })
         const config = kind.endsWith('-tmp') ? wrap.args[wrap.args.findIndex((arg, i) => arg === '--ro-bind' && wrap.args[i + 2] === join(project, '.agent-home/.gitconfig')) + 1] : undefined
         if (config) {
           expect(existsSync(config)).toBe(true); expect(realpathSync(config)).toBe(config)
@@ -59,6 +64,14 @@ describe('Git hooks under the fs-jail', () => {
         try { return spawnSync(wrap.bin, wrap.args, { env, encoding: 'utf8' }) } finally {
           await wrap.cleanup?.(); if (config) expect(existsSync(config)).toBe(false)
         }
+      }
+      if (kind === 'default') {
+        const alias = await run('sh', ['-c', 'test -L "$1" && test "$(readlink -f "$1")" = "$2" && test -x "$1"', 'sh', join(tools, 'bin/check-alias'), join(tools, 'bin/check')])
+        expect(alias.status, alias.stderr).toBe(0)
+        const parent = join(tools, 'bin/overlay'), file = join(parent, 'restricted')
+        const grants = await run('sh', ['-c', 'test -w "$1" && test -r "$2" && test ! -w "$2"', 'sh', parent, file],
+          { extraWritablePaths: [parent], extraReadablePaths: [file] })
+        expect(grants.status, grants.stderr).toBe(0)
       }
       const allowed = kind === 'onbranch' ? await run('sh', ['-c', 'git switch -c feature-hook && git commit -qm jailed']) : await run('git', ['commit', '-q', '-m', 'jailed'])
       expect(allowed.stderr).toContain('hook-tool-ran'); expect(allowed.status, allowed.stderr).toBe(0)

@@ -50,11 +50,17 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
 
 
     const paths: LinuxPathRule[] = []
+    const hookRules = new Set<LinuxPathRule>()
     const add = (source: string, writable = false, destination = source, optional = false) => paths.push({ source, destination, writable, optional })
     if (spec.readConfine) {
       const tools = toolchainReadPaths(bin, spec.projectDir)
       if (tools.some((path) => path.startsWith('/nix/store/'))) tools.push('/nix/store')
-      for (const path of [...SYSTEM_RO_PATHS, ...tools, ...hooks!.paths]) add(path, false, path, true)
+      for (const path of [...SYSTEM_RO_PATHS, ...tools]) add(path, false, path, true)
+      for (const path of hooks!.paths) {
+        const rule = { source: path, destination: path, writable: false, optional: true }
+        paths.push(rule)
+        hookRules.add(rule)
+      }
       add(spec.projectDir, true)
     } else {
       add('/')
@@ -73,7 +79,7 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
     }
     for (const { source, destination } of config.binds) add(source, false, destination)
     const nativeHome = resolvedAuthSources.find(({ source }) => source.envVar === 'CODEX_HOME')
-    return { root, paths, directory: config.directory, links: hooks?.links ?? new Map<string, string>(), env, cleanup,
+    return { root, paths, hookRules, hookTrees: hooks?.trees ?? new Map<string, Set<string>>(), directory: config.directory, links: hooks?.links ?? new Map<string, string>(), env, cleanup,
       effectiveNativeStore: nativeHome ? { harness: 'codex' as const, root: nativeHome.destination, basis: 'host-jail' as const } : undefined }
   } catch (error) { await cleanup(); throw error }
 }
@@ -111,14 +117,16 @@ export function toolchainReadPaths(bin: string, projectDir: string): string[] {
 }
 
 /** Tracked files of a configured hooks directory. Not Git metadata or untracked files. */
-function gitHookReadPaths(projectDir: string, candidates: string[]): { paths: string[]; links: Map<string, string> } {
+function gitHookReadPaths(projectDir: string, candidates: string[]) {
   const home = homedir(), base = canonicalizeJailPath(projectDir)
   const paths = new Set<string>(), links = new Map<string, string>(), owners = new Set<string>()
+  const trees = new Map<string, Set<string>>()
   const add = (path: string) => {
     const target = tryRealpath(path)
     if (!target || target === base || target.startsWith(`${base}${sep}`) || !isSafeReadPath(target, home, base) || !isSafeReadPath(path, home, base)) return
     paths.add(target)
     if (path !== target) links.set(path, target)
+    return target
   }
   const configuredHook = git(projectDir, 'config', '--type=path', '--get', 'core.hooksPath')
   for (const configured of [...candidates, ...(configuredHook ? [configuredHook] : [])]) {
@@ -137,16 +145,28 @@ function gitHookReadPaths(projectDir: string, candidates: string[]): { paths: st
         if (!file) continue
         const tracked = join(owner, file), real = tryRealpath(tracked)
         const rel = real && relative(owner, real)
-        if (real && rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) && statSync(real).isFile()) add(tracked)
+        if (!real || !rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) || !statSync(real).isFile()) continue
+        const granted = add(tracked)
+        if (!granted) continue
+        // If the checkout contains HOME or the agent workspace, group only disjoint
+        // subdirectories. Files directly in a protected ancestor keep their single grant.
+        let group = owner
+        for (const component of rel.split(sep)) {
+          if (isSafeReadPath(group, home, base)) break
+          group = join(group, component)
+        }
+        if (group === granted) continue
+        if (!trees.has(group)) trees.set(group, new Set())
+        trees.get(group)!.add(granted)
       }
     }
   }
-  return { paths: [...paths], links }
+  return { paths: [...paths], links, trees }
 }
 
 /** One git query's trimmed stdout, or null when git fails or prints nothing. */
 function git(cwd: string, ...args: string[]): string | null {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, maxBuffer: args[0] === 'ls-files' ? 64 * 1024 * 1024 : undefined, stdio: ['ignore', 'pipe', 'ignore'] })
   if (r.error || (args[0] === 'config' && r.status !== 0 && r.status !== 1)) throw new Error('Could not resolve Git hook read paths before confinement')
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null
 }
