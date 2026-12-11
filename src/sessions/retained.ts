@@ -155,7 +155,7 @@ export class RetainedSessionService {
     model: string,
     signal?: AbortSignal,
     include: { modelReroutes?: boolean; toolChoiceNone?: boolean } = {},
-  ): Promise<AgentEnvironmentCapabilities & { toolCallSpans?: true; modelReroutes?: true }> {
+  ) {
     const { backend, capabilities } = await readyBackendCapabilities({
       registry: this.registry,
       model,
