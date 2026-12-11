@@ -18,10 +18,11 @@ function copyTrackedFile(source: string, destination: string): void {
 }
 
 /** Mount only files already approved by the shared hook policy. One bind per checkout
- * keeps both Linux exec size and Bubblewrap's parsed option count independent of Git size. */
+ * replaces the per-file arguments for that checkout. */
 export function hookMounts(policy: Awaited<ReturnType<typeof prepareLinuxPaths>>) {
   const paths: LinuxPathRule[] = []
   const covered = new Set<string>()
+  const stagedAliases = new Set<string>()
   // Ancestors must mount before nested hook repositories and all explicit grants.
   const trees = [...policy.hookTrees].sort(([a], [b]) => a.length - b.length)
   for (const [owner, files] of trees) {
@@ -54,13 +55,15 @@ export function hookMounts(policy: Awaited<ReturnType<typeof prepareLinuxPaths>>
       const dest = staged(alias)
       mkdirSync(dirname(dest), { recursive: true })
       symlinkSync(target, dest)
-      // An explicit directory mount may cover this staged alias; the original
-      // link option still verifies the mapping after all mounts have been applied.
+      stagedAliases.add(alias)
     }
     paths.push({ source: view, destination: owner, writable: false })
   }
-  for (const rule of policy.paths) {
-    if (!(rule.optional && !rule.writable && rule.source === rule.destination && covered.has(rule.source))) paths.push(rule)
-  }
-  return paths
+  // Later explicit reads must still override any earlier writable parent.
+  const overlays = policy.paths.filter((rule) => !policy.hookRules.has(rule) || !covered.has(rule.source))
+  paths.push(...overlays)
+  // Keep a link option when an original mount will cover the staged alias.
+  const links = [...policy.links].filter(([alias]) =>
+    !stagedAliases.has(alias) || overlays.some(({ destination }) => alias === destination || alias.startsWith(destination + sep)))
+  return { paths, links }
 }

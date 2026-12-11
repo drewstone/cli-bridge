@@ -50,11 +50,17 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
 
 
     const paths: LinuxPathRule[] = []
+    const hookRules = new Set<LinuxPathRule>()
     const add = (source: string, writable = false, destination = source, optional = false) => paths.push({ source, destination, writable, optional })
     if (spec.readConfine) {
       const tools = toolchainReadPaths(bin, spec.projectDir)
       if (tools.some((path) => path.startsWith('/nix/store/'))) tools.push('/nix/store')
-      for (const path of [...SYSTEM_RO_PATHS, ...tools, ...hooks!.paths]) add(path, false, path, true)
+      for (const path of [...SYSTEM_RO_PATHS, ...tools]) add(path, false, path, true)
+      for (const path of hooks!.paths) {
+        const rule = { source: path, destination: path, writable: false, optional: true }
+        paths.push(rule)
+        hookRules.add(rule)
+      }
       add(spec.projectDir, true)
     } else {
       add('/')
@@ -73,7 +79,7 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
     }
     for (const { source, destination } of config.binds) add(source, false, destination)
     const nativeHome = resolvedAuthSources.find(({ source }) => source.envVar === 'CODEX_HOME')
-    return { root, paths, hookTrees: hooks?.trees ?? new Map<string, Set<string>>(), directory: config.directory, links: hooks?.links ?? new Map<string, string>(), env, cleanup,
+    return { root, paths, hookRules, hookTrees: hooks?.trees ?? new Map<string, Set<string>>(), directory: config.directory, links: hooks?.links ?? new Map<string, string>(), env, cleanup,
       effectiveNativeStore: nativeHome ? { harness: 'codex' as const, root: nativeHome.destination, basis: 'host-jail' as const } : undefined }
   } catch (error) { await cleanup(); throw error }
 }
