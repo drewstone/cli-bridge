@@ -60,7 +60,7 @@ import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-bu
 export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
-import { opencodeDatabaseEnv } from './opencode-database.js'
+import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
@@ -359,13 +359,17 @@ export class OpencodeBackend implements NativeSessionBackend {
     let codingPlan: Awaited<ReturnType<typeof openCodeCodingPlanLaunch>>
     try {
       const envPassthroughKeys = OPENCODE_ENV_PASSTHROUGH_KEYS
+      const database = opencodeDatabaseEnv(req, session)
+      // A record-only resume can recover a bound store. A one-shot interruption
+      // instead synthesizes a record with only the native id and must keep its default store.
+      const sessionId = database.OPENCODE_DB ? opencodeSessionId(req, session) : req.session_id
       const childEnv = {
         ...opencodePlanParentEnv(req, model),
         OPENCODE_RUN_TIMEOUT_SECONDS: String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000)),
         // The same store the native import wrote: wrapper series id, and XDG when this host retains state.
-        ...(req.session_id ? opencodeSeriesStoreEnv(req.session_id, this.opts.stateDir) : {}),
+        ...(sessionId ? opencodeSeriesStoreEnv(sessionId, this.opts.stateDir) : {}),
         ...provisioned.env,
-        ...opencodeDatabaseEnv(req, session),
+        ...database,
         ...(mcpMaterialized ? { OPENCODE_CONFIG: mcpMaterialized.configPath } : {}),
         ...(outputCap ? { [OUTPUT_TOKEN_FLAG_ENV]: String(outputCap.cap) } : {}),
         ...(plainCapConfigDir !== undefined ? { OPENCODE_CONFIG_DIR: plainCapConfigDir } : {}),
@@ -382,7 +386,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         envPassthroughKeys,
         cwd,
         env: codingPlan?.env ?? childEnv,
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...(req.jailSpec ? { jail: codingPlan?.jail ?? req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
