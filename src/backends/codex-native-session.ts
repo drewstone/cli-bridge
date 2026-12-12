@@ -2,9 +2,8 @@
  * One retained Codex thread on `codex app-server --listen stdio://`, Codex's JSON-RPC server over stdio.
  * Measured on Codex 0.169.0 (https://developers.openai.com/codex/app-server):
  *
- * - `thread/start`, or `thread/resume` with a recorded thread id, opens the thread. The Bridge's jail is the
- *   boundary, as for one-shot `codex exec --dangerously-bypass-approvals-and-sandbox`, so Codex's own sandbox is
- *   `danger-full-access`; its approval policy is `untrusted`, so every approval Codex asks for (a command, a file
+ * - `thread/start`, or `thread/resume` with a recorded thread id, opens the thread. The thread keeps any stricter profile sandbox
+ *   inside the Bridge jail. Its approval policy is `untrusted`, so every approval Codex asks for (a command, a file
  *   change, an MCP tool call, which it asks as an `mcpServer/elicitation/request`) reaches the Bridge, which answers
  *   it by the turn's interaction policy.
  * - `turn/start` opens a turn; `turn/started`, `item/*`, `thread/tokenUsage/updated` and `turn/completed` report it.
@@ -47,6 +46,7 @@ export interface CodexNativeSessionOptions {
   cwd: string
   /** A Codex thread id to continue; null starts one. */
   resumeThreadId: string | null
+  readOnly: boolean
   /** Bound on every request. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
@@ -107,7 +107,7 @@ export class CodexNativeSession implements NativeSession {
     await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' } }, 'initialization', signal)
     this.write({ method: 'initialized', params: {} })
     const { cwd, resumeThreadId } = this.options
-    const thread = { cwd, approvalPolicy: 'untrusted', sandbox: 'danger-full-access' }
+    const thread = { cwd, approvalPolicy: 'untrusted', sandbox: this.options.readOnly ? 'read-only' : 'danger-full-access' }
     const opened = resumeThreadId
       ? await this.call('thread/resume', { threadId: resumeThreadId, ...thread, excludeTurns: true }, 'thread resume', signal)
       : await this.call('thread/start', { ...thread, ephemeral: false }, 'thread start', signal)
