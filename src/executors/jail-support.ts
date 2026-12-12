@@ -20,6 +20,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { EffectiveNativeStore } from '../jail/types.js'
 import type { JailBackend } from '../jail/index.js'
 import { BackendError } from '../backends/types.js'
+import { opencodeSessionDatabase } from '../backends/opencode-database.js'
 import type { SpawnOpts } from './types.js'
 
 export interface JailedCommand {
@@ -96,11 +97,10 @@ export async function applyJail(
 export function effectiveNativeStore(opts: SpawnOpts, command: JailedCommand, env: NodeJS.ProcessEnv | undefined): EffectiveNativeStore | undefined {
   if (opts.nativeStore === 'opencode') {
     const database = env?.OPENCODE_DB
-    if (!command.effectiveHome || !database || !isAbsolute(database)) return undefined
-    const root = join(realpathSync(command.effectiveHome), '.local', 'share', 'opencode')
-    const name = basename(database)
-    if (dirname(database) !== root || !/^bridge-session-[a-f0-9]{64}\.db$/u.test(name)) return undefined
-    return { harness: 'opencode', root, basis: 'host-jail', database: name }
+    if (!command.effectiveHome || !opts.sessionId || !database || !isAbsolute(database)) return undefined
+    const home = realpathSync(command.effectiveHome)
+    if (database !== opencodeSessionDatabase(home, opts.sessionId)) return undefined
+    return { harness: 'opencode', root: dirname(database), basis: 'host-jail', database: basename(database) }
   }
   if (opts.nativeStore === 'claude-code') {
     const home = command.effectiveHome ?? env?.HOME

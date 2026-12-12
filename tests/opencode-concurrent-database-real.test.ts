@@ -5,7 +5,7 @@ import Database from 'better-sqlite3'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
@@ -40,13 +40,20 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
   }
 
   async function query(req: ChatRequest, sql: string, session: SessionRecord | null = null, legacy = false) {
+    const binding: NodeJS.ProcessEnv = legacy ? {} : opencodeDatabaseEnv(req, session)
     const spawned = await hostSpawner(BIN, ['db', sql, '--format', 'json'], {
       cwd, jail: req.jailSpec!, stdio: ['ignore', 'pipe', 'pipe'],
+      nativeStore: 'opencode', sessionId: req.session_id!,
       env: { PATH: process.env.PATH, LANG: 'C.UTF-8', OPENCODE_DISABLE_AUTOUPDATE: '1',
         OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CHANNEL_DB: '1',
-        ...(legacy ? {} : opencodeDatabaseEnv(req, session)) },
+        ...binding },
     })
-    return processResult(spawned)
+    const result = await processResult(spawned)
+    const file = binding.OPENCODE_DB
+    expect(spawned.effectiveNativeStore).toEqual(file ? {
+      harness: 'opencode', root: dirname(file), basis: 'host-jail', database: basename(file),
+    } : undefined)
+    return result
   }
 
   async function processResult(spawned: Awaited<ReturnType<typeof hostSpawner>>) {
