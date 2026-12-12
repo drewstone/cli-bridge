@@ -60,7 +60,7 @@ import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-bu
 export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
-import { opencodeDatabaseEnv } from './opencode-database.js'
+import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
@@ -217,6 +217,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     signal: AbortSignal,
     watch: RunnerWatch,
   ): AsyncIterable<ChatDelta> {
+    const sessionId = opencodeSessionId(req, session)
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
       'opencode hosted-safe requires a verified per-provider tool-disable flag path')
@@ -363,7 +364,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         ...opencodePlanParentEnv(req, model),
         OPENCODE_RUN_TIMEOUT_SECONDS: String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000)),
         // The same store the native import wrote: wrapper series id, and XDG when this host retains state.
-        ...(req.session_id ? opencodeSeriesStoreEnv(req.session_id, this.opts.stateDir) : {}),
+        ...(sessionId ? opencodeSeriesStoreEnv(sessionId, this.opts.stateDir) : {}),
         ...provisioned.env,
         ...opencodeDatabaseEnv(req, session),
         ...(mcpMaterialized ? { OPENCODE_CONFIG: mcpMaterialized.configPath } : {}),
@@ -382,7 +383,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         envPassthroughKeys,
         cwd,
         env: codingPlan?.env ?? childEnv,
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...(req.jailSpec ? { jail: codingPlan?.jail ?? req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),

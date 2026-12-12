@@ -4,6 +4,10 @@ import { join } from 'node:path'
 import type { SessionRecord } from '../sessions/store.js'
 import type { ChatRequest } from './types.js'
 
+export function opencodeSessionId(req: ChatRequest, session: SessionRecord | null): string | undefined {
+  return req.session_id ?? session?.externalId
+}
+
 /** The launcher and the terminal transcript exporter must bind the same session file. */
 export function opencodeSessionDatabase(home: string, externalId: string): string {
   const key = createHash('sha256').update(externalId).digest('hex')
@@ -22,7 +26,7 @@ export function opencodeSessionDatabase(home: string, externalId: string): strin
  */
 export function opencodeDatabaseEnv(req: ChatRequest, session: SessionRecord | null): NodeJS.ProcessEnv {
   if (!req.jailSpec) return {}
-  const externalId = req.session_id ?? session?.externalId
+  const externalId = opencodeSessionId(req, session)
   if (!externalId) return {}
   const database = opencodeSessionDatabase(req.jailSpec.root, externalId)
   if (session?.internalId && !existsSync(database)) return {}

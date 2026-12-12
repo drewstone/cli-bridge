@@ -7,6 +7,8 @@ import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promise
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { OpencodeBackend } from '../src/backends/opencode.js'
+import { newRunnerWatch } from '../src/backends/runner-continuation.js'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
 import { pinProtectedOpenCodeTurn } from '../src/backends/profile-support.js'
@@ -204,6 +206,20 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     for (const result of inserts) expect(result.code, result.stderr).toBe(0)
     const resumed: SessionRecord = { externalId: a.session_id!, internalId: 'existing-native-id', backend: 'opencode',
       cwd, turns: 1, createdAt: 1, lastUsedAt: 1, metadata: {} }
+    // The resume has the bridge id on the session record only. Observe the actual launch
+    // before it reads any output, with the jail network disabled as for the DB probes.
+    const turn = { ...a, messages: [{ role: 'user' as const, content: 'Resume' }] }
+    delete turn.session_id
+    const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 60_000, spawner: hostSpawner })
+    const runner = backend.runRunner(turn, resumed, AbortSignal.timeout(10_000), newRunnerWatch())
+    let store
+    for await (const event of runner) {
+      store = event.effective_native_store
+      break
+    }
+    expect(store).toEqual({
+      harness: 'opencode', basis: 'host-jail', root: dirname(priorDb), database: basename(priorDb),
+    })
     const read = await query(a, 'SELECT value FROM bridge_probe', resumed)
     expect(read.code, read.stderr).toBe(0)
     expect(JSON.parse(read.stdout)).toEqual([{ value: 'a' }])
