@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { canonicalizeJailPath } from '../jail/types.js'
 import type { SessionRecord } from '../sessions/store.js'
 import type { ChatRequest } from './types.js'
 
@@ -28,7 +29,7 @@ export function opencodeDatabaseEnv(req: ChatRequest, session: SessionRecord | n
   if (!req.jailSpec) return {}
   const externalId = opencodeSessionId(req, session)
   if (!externalId) return {}
-  const database = opencodeSessionDatabase(req.jailSpec.root, externalId)
+  const database = opencodeSessionDatabase(canonicalizeJailPath(req.jailSpec.root), externalId)
   if (session?.internalId && !existsSync(database)) return {}
   return { OPENCODE_DB: database }
 }

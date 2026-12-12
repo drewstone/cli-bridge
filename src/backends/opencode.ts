@@ -364,7 +364,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         ...opencodePlanParentEnv(req, model),
         OPENCODE_RUN_TIMEOUT_SECONDS: String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000)),
         // The same store the native import wrote: wrapper series id, and XDG when this host retains state.
-        ...(sessionId ? opencodeSeriesStoreEnv(sessionId, this.opts.stateDir) : {}),
+        ...(req.session_id ? opencodeSeriesStoreEnv(req.session_id, this.opts.stateDir) : {}),
         ...provisioned.env,
         ...opencodeDatabaseEnv(req, session),
         ...(mcpMaterialized ? { OPENCODE_CONFIG: mcpMaterialized.configPath } : {}),

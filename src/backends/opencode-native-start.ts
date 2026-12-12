@@ -20,7 +20,7 @@ import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
-import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
+import { opencodeDatabaseEnv } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
@@ -109,14 +109,13 @@ export async function startOpencodeNativeSession(
     req.subscriptionAdmission?.require()
     const codingPlan = await openCodeCodingPlanLaunch(req, spec, env)
     if (codingPlan) cleanups.push(codingPlan.close)
-    const sessionId = opencodeSessionId(req, session)
     spawned = await options.spawner(process.execPath, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
       envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS,
       cwd,
       env: codingPlan?.env ?? env,
-      ...(sessionId ? { sessionId } : {}),
+      ...(req.session_id ? { sessionId: req.session_id } : {}),
       ...(req.jailSpec ? { jail: codingPlan?.jail ?? req.jailSpec } : {}),
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
