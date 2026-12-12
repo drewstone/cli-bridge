@@ -144,7 +144,9 @@ describe('CodexBackend tool-call translation', () => {
 
   it('passes a profile findings schema to codex exec --output-schema', async () => {
     let written: unknown
+    let launch: readonly string[] = []
     const spawner: Spawner = async (bin, args, opts) => {
+      launch = [...args]
       const index = args.indexOf('--output-schema')
       if (index >= 0) written = JSON.parse(readFileSync(args[index + 1] ?? '', 'utf8'))
       return codexSpawner([THREAD, MESSAGE_ITEM, TURN_DONE])(bin, args, opts)
@@ -164,6 +166,8 @@ describe('CodexBackend tool-call translation', () => {
       model: 'codex/gpt-6.2-astra',
       agent_profile: {
         name: 'trace analyst',
+        tools: { read: false, bash: false, edit: false, write: false },
+        permissions: { read: 'deny', bash: 'deny', edit: 'deny', write: 'deny' },
         harness: 'codex',
         model: {
           default: 'gpt-6.2-astra',
@@ -179,6 +183,8 @@ describe('CodexBackend tool-call translation', () => {
       },
     } as ChatRequest, null, new AbortController().signal))
     expect(written).toEqual(schema)
+    expect(launch).toEqual(expect.arrayContaining(['features.shell_tool=false', 'features.view_image=false', 'sandbox_mode="read-only"']))
+    expect(launch).not.toContain('--dangerously-bypass-approvals-and-sandbox')
   })
 
   it('reports finish_reason stop when no tool item appears', async () => {

@@ -217,12 +217,13 @@ export class CodexBackend implements NativeSessionBackend {
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const { cwd, spawned, releaseState, invocation } = await this.launch(req, session, signal ?? new AbortController().signal, {
+    const { cwd, spawned, releaseState, invocation, readOnly } = await this.launch(req, session, signal ?? new AbortController().signal, {
       head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
     const native = new CodexNativeSession(spawned, {
       capabilities: this.nativeCapabilities(),
       cwd: cwd ?? process.cwd(),
       resumeThreadId: session?.internalId || null,
+      readOnly,
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
       cleanup: releaseState,
     })
@@ -259,7 +260,7 @@ export class CodexBackend implements NativeSessionBackend {
     const outputSchema = codexExecOutputSchema(req)
     const schemaDir = outputSchema === undefined ? undefined : mkdtempSync(join(tmpdir(), 'codex-output-schema-'))
     const schemaPath = schemaDir === undefined ? undefined : join(schemaDir, 'schema.json')
-    const head = ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox']
+    const head = ['exec', '--json', '--skip-git-repo-check']
     if (schemaPath !== undefined) head.push('--output-schema', schemaPath)
     let launched: Awaited<ReturnType<CodexBackend['launch']>>
     try {
@@ -459,7 +460,7 @@ export class CodexBackend implements NativeSessionBackend {
     session: SessionRecord | null,
     signal: AbortSignal,
     command: { head: string[]; resume?: string; tail?: () => string[]; stdio: ['ignore' | 'pipe', 'pipe', 'pipe'] },
-  ): Promise<{ cwd: string | undefined; spawned: Awaited<ReturnType<Spawner>>; releaseState: () => void; invocation: NativeSubscriptionInvocation }> {
+  ): Promise<{ cwd: string | undefined; spawned: Awaited<ReturnType<Spawner>>; releaseState: () => void; invocation: NativeSubscriptionInvocation; readOnly: boolean }> {
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     // Codex has `--sandbox` flags but we haven't verified end-to-end that
     // every FS/shell tool is gated under read-only. Reject hosted-safe
@@ -513,6 +514,9 @@ export class CodexBackend implements NativeSessionBackend {
     )
     const launchEnv = { ...process.env, ...provisioned.env }
     if (req.subscriptionAdmission) launchEnv.CODEX_HOME ??= launchEnv.HOME ? join(launchEnv.HOME, '.codex') : undefined
+    // Codex's exec override and thread settings both take precedence over a materialized -c sandbox_mode.
+    const readOnly = provisioned.flags.includes('sandbox_mode="read-only"')
+    if (args[0] === 'exec' && !readOnly) args.push('--dangerously-bypass-approvals-and-sandbox')
     // codex -c is last-wins: the Router route follows the split and profile flags.
     args.push(...provisioned.flags, ...routerArgs)
     if (provisioned.receipt) args.push(...CODEX_DISABLED_FEATURE_ARGS)
@@ -632,7 +636,7 @@ export class CodexBackend implements NativeSessionBackend {
       releaseState()
       throw error
     }
-    return { cwd, spawned, releaseState, invocation }
+    return { cwd, spawned, releaseState, invocation, readOnly }
   }
 
   private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {

@@ -133,6 +133,17 @@ for (const variant of [
     expect(document.interactions?.kinds).toEqual(['permission'])
   })
 
+  it('keeps the analyst writing restrictions when the app-server starts the thread', async () => {
+    const { id, cwd } = await session('unattended-deny', { agent_profile: {
+      name: 'trace analyst', harness: 'codex',
+      permissions: { read: 'deny', bash: 'deny', edit: 'deny', write: 'deny' },
+    } })
+    expect((await settle(await turn(id, 'remember evidence'))).status).toBe('done')
+    const entries = await fixtureLog(cwd)
+    expect(entries.find((entry) => entry.launched)?.argv).toContain('features.shell_tool=false')
+    expect(entries.find((entry) => entry.method === 'thread/start')?.params.sandbox).toBe('read-only')
+  }, 60_000)
+
   it('continues one thread across turns on one app-server, launched on the Router route with the profile MCP servers', async () => {
     const profile = { name: 'conformance', mcp: { conformance: { transport: 'stdio', command: process.execPath, args: [{ kind: 'public', value: '/nonexistent/mcp.cjs' }] } } }
     const { id, cwd } = await session('unattended-allow', { agent_profile: profile })
