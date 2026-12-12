@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
-import { newRunnerWatch } from '../src/backends/runner-continuation.js'
+import { continueTurn, newRunnerWatch } from '../src/backends/runner-continuation.js'
 import { opencodeDatabaseEnv } from '../src/backends/opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from '../src/backends/opencode-coding-plan.js'
 import { pinProtectedOpenCodeTurn } from '../src/backends/profile-support.js'
@@ -206,23 +206,31 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     for (const result of inserts) expect(result.code, result.stderr).toBe(0)
     const resumed: SessionRecord = { externalId: a.session_id!, internalId: 'existing-native-id', backend: 'opencode',
       cwd, turns: 1, createdAt: 1, lastUsedAt: 1, metadata: {} }
-    // Observe a real launch without letting it issue a model request. The resume
-    // only has an external id on the session record, in both storage layouts.
+    // Observe real jailed launches without a model call. The external id can
+    // come from the stored record, or only from the interrupted graph request.
     const stateDir = join(root, 'series')
-    const checkResume = async (req: ChatRequest, record: SessionRecord, file?: string) => {
+    const checkResume = async (req: ChatRequest, record: SessionRecord | null, file?: string) => {
       const turn = { ...req, messages: [{ role: 'user' as const, content: 'Resume' }] }
-      delete turn.session_id
+      if (record || !file) delete turn.session_id
+      const series = record?.externalId ?? turn.session_id
       const backend = new OpencodeBackend({
         bin: BIN, timeoutMs: 60_000, stateDir,
         spawner: (bin, args, opts) => {
           expect(opts.env?.OPENCODE_DB).toBe(file)
-          expect(opts.env?.OPENCODE_RUNTIME_ID).toBe(file ? record.externalId.replace(/[^A-Za-z0-9_.-]/g, '-') : undefined)
+          expect(opts.env?.OPENCODE_RUNTIME_ID).toBe(file ? series!.replace(/[^A-Za-z0-9_.-]/g, '-') : undefined)
           if (file) expect(dirname(opts.env!.XDG_DATA_HOME!)).toBe(stateDir)
           return hostSpawner(bin, args, opts)
         },
       })
-      const runner = backend.runRunner(turn, record, AbortSignal.timeout(10_000), newRunnerWatch())
+      const signal = AbortSignal.timeout(10_000)
+      const runner = record
+        ? backend.runRunner(turn, record, signal, newRunnerWatch())
+        : continueTurn(backend, turn, null, {
+            reason: 'runner_exit', pid: 1, exit: 'SIGKILL', nativeSessionId: 'ses_interrupted', openTools: new Map(),
+          }, signal)
       for await (const event of runner) {
+        if (event.continuation) continue
+        expect(event.runner?.pid).toBeGreaterThan(0)
         expect(event.effective_native_store).toEqual(file ? {
           harness: 'opencode', basis: 'host-jail', root: dirname(file), database: basename(file),
         } : undefined)
@@ -232,6 +240,8 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     }
     await checkResume(a, resumed, priorDb)
     await checkResume(b, { ...resumed, externalId: b.session_id! }, dbB)
+    await checkResume(a, null, priorDb)
+    await checkResume(b, null, dbB)
     const read = await query(a, 'SELECT value FROM bridge_probe', resumed)
     expect(read.code, read.stderr).toBe(0)
     expect(JSON.parse(read.stdout)).toEqual([{ value: 'a' }])
@@ -241,7 +251,7 @@ describe.skipIf(!enabled)('parallel jailed OpenCode databases', () => {
     const seeded = await query(old, 'CREATE TABLE bridge_legacy (value TEXT)', null, true)
     expect(seeded.code, seeded.stderr).toBe(0)
     expect(opencodeDatabaseEnv(old, oldSession).OPENCODE_DB).toBeUndefined()
-    await checkResume(old, { ...oldSession, externalId: oldSession.internalId! })
+    await checkResume(old, null)
     const legacyDatabase = join(cwd, '.agent-home', '.local', 'share', 'opencode', 'opencode.db')
     const lock = new Database(legacyDatabase)
     try {
