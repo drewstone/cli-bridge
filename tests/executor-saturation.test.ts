@@ -180,10 +180,8 @@ describe('host executor — typed saturation refusal', () => {
     const { terminateSpawned } = await import('../src/executors/process-tree.js')
     const helperCode = "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"
     const leaderCode = `const {spawn}=require('node:child_process');const helper=spawn(process.execPath,['-e',${JSON.stringify(helperCode)}],{stdio:['ignore','pipe','ignore']});helper.stdout.once('data',()=>process.stdout.write('ready'));process.on('SIGTERM',()=>process.exit(0));setInterval(()=>{},1000)`
-    const controller = new AbortController()
     const holder = await hostSpawner('node', ['-e', leaderCode], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      signal: controller.signal,
     })
     let next: Awaited<ReturnType<typeof hostSpawner>> | undefined
     const groupId = holder.child.pid as number
@@ -198,7 +196,8 @@ describe('host executor — typed saturation refusal', () => {
         return spawned
       })
       const leaderExit = new Promise<void>((resolve) => holder.child.once('exit', () => resolve()))
-      controller.abort()
+      // Abort also reaps descendants on Linux. Exercise the independent leader-exit path.
+      expect(holder.child.kill('SIGTERM')).toBe(true)
       await leaderExit
       expect(processGroupExists(groupId)).toBe(true)
       await new Promise<void>((resolve) => setTimeout(resolve, 50))

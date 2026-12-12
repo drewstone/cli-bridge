@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -45,7 +45,7 @@ afterEach(async () => {
   }
 })
 
-async function tempProjectDir(): Promise<string> {
+async function tempDirectory(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'cli-bridge-jail-test-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   return realpath(dir)
@@ -53,7 +53,7 @@ async function tempProjectDir(): Promise<string> {
 
 describe('MacosSeatbeltJail.wrap', () => {
   it('emits a sandbox-exec invocation whose profile denies file-write* and re-allows the jail root', async () => {
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
 
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'echo hi'], { root, projectDir })
@@ -96,7 +96,7 @@ describe('MacosSeatbeltJail.wrap', () => {
   it('links the host keychain directory into the jail HOME', async () => {
     // Regression: claude keeps its macOS login in the login keychain, and with
     // HOME at the jail root a jailed claude answered "Not logged in".
-    const home = await tempProjectDir()
+    const home = await tempDirectory()
     await mkdir(join(home, 'Library', 'Keychains'), { recursive: true })
     const previousHome = process.env.HOME
     process.env.HOME = home
@@ -104,7 +104,7 @@ describe('MacosSeatbeltJail.wrap', () => {
       if (previousHome === undefined) delete process.env.HOME
       else process.env.HOME = previousHome
     })
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
 
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], { root, projectDir })
@@ -122,7 +122,7 @@ describe('MacosSeatbeltJail.wrap', () => {
     // Review finding on #238: an earlier run could replace <root>/Library with a
     // link to a host directory, and the unsandboxed rm -r then deleted host
     // files through it.
-    const home = await tempProjectDir()
+    const home = await tempDirectory()
     await mkdir(join(home, 'Library', 'Keychains'), { recursive: true })
     const previousHome = process.env.HOME
     process.env.HOME = home
@@ -130,10 +130,10 @@ describe('MacosSeatbeltJail.wrap', () => {
       if (previousHome === undefined) delete process.env.HOME
       else process.env.HOME = previousHome
     })
-    const hostDir = await tempProjectDir()
+    const hostDir = await tempDirectory()
     await mkdir(join(hostDir, 'Keychains'), { recursive: true })
     await writeFile(join(hostDir, 'Keychains', 'login.keychain-db'), 'host')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     await mkdir(root, { recursive: true })
     await symlink(hostDir, join(root, 'Library'))
@@ -150,24 +150,24 @@ describe('MacosSeatbeltJail.wrap', () => {
 
 describe('resolveJailRoot containment', () => {
   it('rejects a root equal to the base (would make the whole repo writable)', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     expect(() => resolveJailRoot('.', base)).toThrow(/dedicated subdirectory/)
     expect(() => resolveJailRoot(base, base)).toThrow(/dedicated subdirectory/)
   })
 
   it('rejects a repo-local symlink whose real path escapes the base', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await symlink('/tmp', join(base, 'scratch'))
     expect(() => resolveJailRoot('scratch', base)).toThrow()
   })
 
   it('accepts a normal nested descendant', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     expect(resolveJailRoot('.agent-home', base)).toBe(join(base, '.agent-home'))
   })
 
   it('ignoreJailRoot adds an anchored, idempotent exclude entry', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await mkdir(join(base, '.git', 'info'), { recursive: true })
     ignoreJailRoot(base, join(base, '.agent-home'))
     ignoreJailRoot(base, join(base, '.agent-home'))
@@ -176,7 +176,7 @@ describe('resolveJailRoot containment', () => {
   })
 
   it('ignoreJailRoot finds the repo when cwd is a subdirectory (anchored to repo root)', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await mkdir(join(base, '.git', 'info'), { recursive: true })
     const sub = join(base, 'pkg', 'app')
     await mkdir(sub, { recursive: true })
@@ -186,7 +186,7 @@ describe('resolveJailRoot containment', () => {
   })
 
   it('ignoreJailRoot follows a .git FILE (worktree) to the real gitdir', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     const realGit = join(base, 'realgit')
     await mkdir(join(realGit, 'info'), { recursive: true })
     await writeFile(join(base, '.git'), `gitdir: ${realGit}\n`)
@@ -338,10 +338,9 @@ describe('auth preservation', () => {
   })
 
   it('bwrap gives Pi an ephemeral writable config copy and removes it on cleanup', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
+    const authDir = await tempDirectory()
     await writeFile(join(authDir, 'settings.json'), '{"ok":true}')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const firstRel = '.auth-copies/pi-first'
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
@@ -389,13 +388,12 @@ describe('auth preservation', () => {
   })
 
   it('bwrap seeds a writable codex home: selected files only, no ro-bind, CODEX_HOME redirected', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-codexseed-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
+    const authDir = await tempDirectory()
     await writeFile(join(authDir, 'auth.json'), '{"token":"t1"}')
     // No config.toml on this host: a missing `only` entry is skipped, never fatal.
     await mkdir(join(authDir, 'sessions'), { recursive: true })
     await writeFile(join(authDir, 'sessions', 'host-rollout.jsonl'), 'HOST SESSION — never copied')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -445,13 +443,11 @@ describe('auth preservation', () => {
     // refresh followed it outside the root — "jail root '<dotfiles path>'
     // must be a dedicated subdirectory". The link target is not mounted in an
     // fs-jail either, so only dereferenced bytes work.
-    const dotfiles = await mkdtemp(join(homedir(), '.cli-bridge-dotfiles-'))
-    cleanups.push(() => rm(dotfiles, { recursive: true, force: true }))
+    const dotfiles = await tempDirectory()
     await writeFile(join(dotfiles, 'settings.json'), '{"linked":true}')
-    const claudeDir = await mkdtemp(join(homedir(), '.cli-bridge-claudelink-'))
-    cleanups.push(() => rm(claudeDir, { recursive: true, force: true }))
+    const claudeDir = await tempDirectory()
     await symlink(join(dotfiles, 'settings.json'), join(claudeDir, 'settings.json'))
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const sources = [{
       source: claudeDir,
@@ -470,8 +466,7 @@ describe('auth preservation', () => {
   })
 
   it('bwrap seeds the claude home surface writable so the CLI can boot and resume', async () => {
-    const fakeHome = await mkdtemp(join(homedir(), '.cli-bridge-claudeseed-'))
-    cleanups.push(() => rm(fakeHome, { recursive: true, force: true }))
+    const fakeHome = await tempDirectory()
     const claudeDir = join(fakeHome, '.claude')
     await mkdir(claudeDir, { recursive: true })
     await writeFile(join(claudeDir, '.credentials.json'), '{"oauth":"c1"}')
@@ -479,7 +474,7 @@ describe('auth preservation', () => {
     await mkdir(join(claudeDir, 'projects'), { recursive: true })
     await writeFile(join(claudeDir, 'projects', 'host-transcript.jsonl'), 'HOST — never copied')
     await writeFile(join(fakeHome, '.claude.json'), '{"hasCompletedOnboarding":true}')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -510,10 +505,9 @@ describe('auth preservation', () => {
   })
 
   it('updates a stable auth copy in place without deleting files used by another run', async () => {
-    const source = await mkdtemp(join(homedir(), '.cli-bridge-stable-source-'))
-    cleanups.push(() => rm(source, { recursive: true, force: true }))
+    const source = await tempDirectory()
     await writeFile(join(source, 'settings.json'), 'updated')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const destination = join(root, '.claude')
     await mkdir(destination, { recursive: true })
@@ -529,7 +523,7 @@ describe('auth preservation', () => {
   })
 
   it('removes dead-process Pi config copies without touching a live process copy', async () => {
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const copies = join(root, '.auth-copies')
     const live = join(copies, `pi-${process.pid}-live`)
@@ -546,9 +540,8 @@ describe('auth preservation', () => {
   })
 
   it('rejects a writable auth copy with no environment redirect before copying', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const jailRel = `.auth-copies/pi-${process.pid}-missing-env`
 
@@ -561,9 +554,8 @@ describe('auth preservation', () => {
   })
 
   it('seatbelt returns an auth env var (CODEX_HOME) pointing at the in-jail copy', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-codexauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -581,9 +573,8 @@ describe('auth preservation', () => {
   })
 
   it('seatbelt points PI_CODING_AGENT_DIR at the copied in-jail config', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const writableRel = '.auth-copies/pi-seatbelt'
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], {
@@ -752,7 +743,7 @@ describe('resolveJailSpec', () => {
   })
 
   it('defaults the writable root to .agent-home inside cwd', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', env: {} })
     expect(spec).not.toBeNull()
     expect(spec?.projectDir).toBe(resolve(cwd))
@@ -760,14 +751,14 @@ describe('resolveJailSpec', () => {
   })
 
   it('honors a nested root inside the .agent-home scratch namespace', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot: '.agent-home/run1', env: {} })
     expect(spec?.root).toBe(resolve(cwd, '.agent-home/run1'))
   })
 
   it('honors nested scratch roots when cwd uses a symlink alias', async () => {
-    const projectDir = await tempProjectDir()
-    const alias = join(await tempProjectDir(), 'workspace')
+    const projectDir = await tempDirectory()
+    const alias = join(await tempDirectory(), 'workspace')
     await symlink(projectDir, alias)
     const spec = resolveJailSpec({
       cwd: alias,
@@ -781,14 +772,14 @@ describe('resolveJailSpec', () => {
   })
 
   it('clamps a root that points at an arbitrary repo subtree to the scratch default', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     // 'src' is inside cwd but OUTSIDE .agent-home — must not become the writable jail.
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot: 'src', env: {} })
     expect(spec?.root).toBe(resolve(cwd, DEFAULT_JAIL_ROOT))
   })
 
   it('clamps a root that escapes cwd back to the in-cwd default (fail closed)', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const escapeAttempts = ['../../etc', '../outside', '/etc', '.']
     for (const execRoot of escapeAttempts) {
       const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot, env: {} })

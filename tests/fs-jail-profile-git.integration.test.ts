@@ -39,14 +39,19 @@ describe.each([new LinuxBwrapJail(), new LinuxLandlockJail()])('$name Git reposi
         expect(cloned.status, cloned.stderr).toBe(0)
         const read = await git('-C', 'work', 'rev-parse', 'HEAD')
         expect(read.stdout.trim()).toBe(head)
-        const published = await git('-C', 'work', 'push', 'origin', 'HEAD:refs/heads/approved')
+        const commit = await git('-C', 'work', '-c', 'user.name=Contributor', '-c', 'user.email=dev@example.invalid',
+          'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'Submit candidate')
+        expect(commit.status, commit.stderr).toBe(0)
+        const candidate = commit.stdout.trim()
+        expect(candidate).not.toBe(head)
+        const published = await git('-C', 'work', 'push', 'origin', candidate + ':refs/heads/approved')
         const refs = execFileSync('git', ['--git-dir', remote, 'for-each-ref', '--format=%(objectname)', 'refs/heads/approved'], { encoding: 'utf8' }).trim()
         if (role === 'planner') {
           expect(published.status).not.toBe(0)
           expect(refs).toBe('')
         } else {
           expect(published.status, published.stderr).toBe(0)
-          expect(refs).toBe(head)
+          expect(refs).toBe(candidate)
         }
       }
     } finally {
