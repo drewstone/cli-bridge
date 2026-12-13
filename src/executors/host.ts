@@ -25,6 +25,7 @@
  */
 
 import { type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
 import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
@@ -362,13 +363,9 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
       owned!.adopt(child.pid)
     }
-    if (mode === 'reaper') {
-      await new Promise((resolve) => setImmediate(resolve))
-      if (spawnError) throw spawnError
-      if (child.exitCode !== null) {
-        throw new Error(`subreaper helper exited ${child.exitCode} before the command started`)
-      }
-    }
+    // The subreaper execs the command in place. A fast exit is its result,
+    // even if it arrives before the next event-loop turn.
+    if (mode === 'reaper') await once(child, 'spawn')
     const result: SpawnResult = {
       child,
       effectiveNativeStore: nativeStore,

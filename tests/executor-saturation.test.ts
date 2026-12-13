@@ -27,6 +27,7 @@ import { mountHealth } from '../src/routes/health.js'
 import { ExecutorSaturatedError } from '../src/executors/types.js'
 import type { Backend, ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { text } from 'node:stream/consumers'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { processGroupExists } from '../src/executors/process-tree.js'
@@ -61,6 +62,21 @@ describe('host executor — typed saturation refusal', () => {
     delete process.env.BRIDGE_HOST_MAX_CONCURRENCY
     delete process.env.BRIDGE_HOST_ACQUIRE_DEADLINE_MS
     delete process.env.BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS
+  })
+
+  it.skipIf(process.platform !== 'linux')('retains output and exit status when short commands finish during concurrent launches', async () => {
+    const codes = [0, 17, 0, 23, 0, 31]
+    process.env.BRIDGE_HOST_MAX_CONCURRENCY = String(codes.length)
+    const { hostSpawner } = await import('../src/executors/host.js')
+    const { waitForProcessClose } = await import('../src/backends/process-lines.js')
+    const turns = await Promise.all(codes.map(async (code, index) => {
+      const spawned = await hostSpawner('/bin/sh', ['-c', 'printf "%s" "$0"; exit "$1"', String(index), String(code)], {})
+      const { child } = spawned
+      try {
+        return await Promise.all([text(child.stdout!), text(child.stderr!), waitForProcessClose(child)])
+      } finally { spawned.release() }
+    }))
+    expect(turns).toEqual(codes.map((code, index) => [String(index), '', { code, signal: null }]))
   })
 
   it('rejects a starved acquire with the counts and the retry-safe facts', async () => {
