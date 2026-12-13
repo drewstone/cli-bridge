@@ -13,13 +13,14 @@ import { openCodeDataHome } from './lib/opencode-native-auth.js'
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
 export type CodexCatalogReader = (options: { model: string; cwd: string; env: NodeJS.ProcessEnv; flags: readonly string[]; signal?: AbortSignal }) => Promise<NativeModelFacts>
+const probeTimeout = (error: unknown): error is BackendError => error instanceof BackendError && error.code === 'timeout' && error.providerDispatch === 'not_started'
 const unknown = (fix?: string): NativeModelFacts => ({ provider: null, status: 'unknown', authMode: 'unknown', source: 'native_status', ...(fix ? { fix } : {}) })
 /** `Name: message` for a probe failure and its causes; probe errors carry no native output. */
 const failureText = (error: unknown, depth = 0): string => error instanceof Error ? `${error.name}: ${error.message}${error.cause !== undefined && depth < 3 ? ` <- ${failureText(error.cause, depth + 1)}` : ''}` : String(error)
 
 /** Native configuration/auth facts stay on the Bridge host. Each context is fresh for admission. */
 export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, cwd = process.cwd()) {
-  const context = (cwd: string, signal?: AbortSignal, sourceEnv: NodeJS.ProcessEnv = process.env, flags?: readonly string[]) => {
+  const context = (purpose: 'admit' | 'describe', cwd: string, signal?: AbortSignal, sourceEnv: NodeJS.ProcessEnv = process.env, flags?: readonly string[]) => {
     const cache = new Map<string, Promise<NativeModelFacts>>()
     return (row: CatalogRow): Promise<NativeModelFacts> => {
       // OpenCode and Kimi facts depend on the model too: a credential-free provider serves only its zero-cost models,
@@ -30,9 +31,22 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
       const descriptor = localHarnesses.find(([, harness]) => harness === row.backend)
       const facts = (async (): Promise<NativeModelFacts> => {
         if (!descriptor) return { ...unknown(), provider: row.provider }
-        if (descriptor[0] === 'codex') return codex ? await codex({ model: row.id, cwd, env: sourceEnv, flags: flags ?? [], signal }) : unknown('codex login status')
+        if (descriptor[0] === 'codex') {
+          if (!codex) return unknown('codex login status')
+          const probe = () => codex({ model: row.id, cwd, env: sourceEnv, flags: flags ?? [], signal })
+          try { return await probe() } catch (error) {
+            signal?.throwIfAborted()
+            // The reader has awaited shutdown. Only this read-only admission can be repeated.
+            if (purpose !== 'admit' || !probeTimeout(error)) throw error
+            return probe()
+          }
+        }
         return (await detectLocalSeats({ config, harnesses: [descriptor[1]], provider: row.provider ?? undefined, model: nativeModel(row.id), env: sourceEnv, flags: flags ?? (row.backend === 'claude-code' ? CLAUDE_SETTING_SOURCE_FLAGS : []), cwd, signal }))[0]!
-      })().catch((error) => { signal?.throwIfAborted(); return { ...unknown(descriptor?.[2]), failure: failureText(error) } })
+      })().catch((error: unknown) => {
+        signal?.throwIfAborted()
+        if (purpose === 'admit' && row.backend === 'codex' && probeTimeout(error)) throw error
+        return { ...unknown(descriptor?.[2]), failure: failureText(error) }
+      })
       cache.set(key, facts)
       return facts
     }
@@ -63,9 +77,10 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
         const codingPlan = backend === 'opencode' && provider === OPENCODE_ZAI_PLAN_PROVIDER
         // Probe the host credential used by the proxy, while checking the child's effective config below.
         const probeEnv = codingPlan ? { ...invocation.env, XDG_DATA_HOME: openCodeDataHome() } : invocation.env
-        const facts = await context(invocation.cwd, signal, probeEnv, invocation.flags)({ id: invocation.model, backend, object: 'model', provider })
+        const facts = await context('admit', invocation.cwd, signal, probeEnv, invocation.flags)({ id: invocation.model, backend, object: 'model', provider })
+          .then((result) => { signal.throwIfAborted(); return result })
           .catch((reason: unknown) => {
-            // Only this request's own abort rejects the context: a cancellation, never a subscription refusal.
+            if (!signal.aborted) throw reason
             throw new BackendError(`The caller's request signal cancelled ${backend} subscription admission (${failureText(reason)}).`, 'aborted', reason, { providerDispatch: 'not_started' })
           })
         if (requestedProvider && facts.provider !== requestedProvider) {
@@ -109,7 +124,7 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
     },
     async describe(rows: readonly CatalogRow[], signal?: AbortSignal): Promise<ModelEntry[]> {
       signal?.throwIfAborted()
-      const read = context(cwd, signal)
+      const read = context('describe', cwd, signal)
       const output: ModelEntry[] = []
       for (const row of rows) {
         const facts = await read(row)
