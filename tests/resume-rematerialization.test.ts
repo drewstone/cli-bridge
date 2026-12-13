@@ -55,15 +55,16 @@ describe('resume re-materialization', () => {
     const plan = provisionProfileWorkspace(request(profile), retained, 'claude-code', cwd)
     try {
       if (!plan.workspacePlanDigest) throw new Error('Missing Claude workspace plan receipt')
-      expect(plan.written).not.toContain('CLAUDE.md')
+      const projectFile = plan.written.includes('CLAUDE.md')
       expect(plan.systemPrompt).toBe(PROFILE.prompt!.systemPrompt)
-      return { digest: plan.workspacePlanDigest, addition: plan.appendSystemPrompt }
+      return { digest: plan.workspacePlanDigest, addition: plan.appendSystemPrompt, projectFile }
     } finally { plan.cleanup?.() }
   }
 
   it('delivers the brief on every resume, including a different checkout, without creating a project file', () => {
     const cwd = root()
     const first = provision(cwd)
+    expect(first.projectFile).toBe(false)
     expect(first.addition).toContain('STANDING BRIEF')
     const retained = sessionFor(cwd, first.digest)
     for (const target of [cwd, root()]) {
@@ -83,6 +84,7 @@ describe('resume re-materialization', () => {
     expect(readFileSync(path, 'utf8')).toBe(original)
     const swapped = { ...PROFILE, prompt: { ...PROFILE.prompt, instructions: ['A DIFFERENT BRIEF'] } }
     const next = provision(cwd, swapped, sessionFor(cwd, first.digest, swapped))
+    expect(next.projectFile).toBe(false)
     expect(next.digest).not.toBe(first.digest)
     expect(next.addition).toContain('A DIFFERENT BRIEF')
     expect(next.addition).not.toContain('STANDING BRIEF')
@@ -99,11 +101,13 @@ describe('resume re-materialization', () => {
     expect(original).toContain('STANDING BRIEF')
     const retained = sessionFor(cwd, old.workspacePlanDigest)
     const same = provision(cwd, PROFILE, retained)
+    expect(same.projectFile).toBe(true)
     expect(same.digest).toBe(old.workspacePlanDigest)
     expect(same.addition ?? '').not.toContain('STANDING BRIEF')
     expect(readFileSync(path, 'utf8')).toBe(original)
     const other = root()
     const fresh = provision(other, PROFILE, retained)
+    expect(fresh.projectFile).toBe(false)
     expect(fresh.digest).not.toBe(same.digest)
     expect(fresh.addition).toContain('STANDING BRIEF')
     expect(existsSync(join(other, 'CLAUDE.md'))).toBe(false)
@@ -118,6 +122,7 @@ describe('resume re-materialization', () => {
       const path = join(cwd, 'CLAUDE.md')
       writeFileSync(path, body)
       const resumed = provision(cwd, PROFILE, sessionFor(cwd, digest017))
+      expect(resumed.projectFile).toBe(false)
       expect(resumed.digest).not.toBe(digest017)
       expect(resumed.addition).toContain('STANDING BRIEF')
       expect(readFileSync(path, 'utf8')).toBe(body)
