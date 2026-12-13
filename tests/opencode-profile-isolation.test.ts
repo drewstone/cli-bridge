@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { provisionProfileWorkspace } from '../src/backends/profile-support.js'
 import { sanitizeHostEnv } from '../src/executors/host.js'
@@ -385,11 +385,20 @@ describe('opencode profiles in a shared task workspace', () => {
       const reply = () => {
         console.log(JSON.stringify({ type: 'text', sessionID: 'native-' + process.pid, part: { text: read() } }))
       }
-      if (!gate) reply()
-      else {
+      // Like opencode run, read the complete message before answering.
+      let prompt = ''
+      process.stdin.setEncoding('utf8')
+      process.stdin.on('data', (chunk) => { prompt += chunk })
+      process.stdin.once('end', () => {
+        if (!prompt.includes('What is your marker?')) throw new Error('missing prompt')
+        if (!gate) return reply()
+        fs.writeFileSync(gate + '.ready', '')
         const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); reply() } }, 10)
-      }
+      })
     `
+    const waitForPrompt = (gate: string) => vi.waitFor(() => {
+      expect(existsSync(gate + '.ready')).toBe(true)
+    }, { timeout: 5_000 })
     const gates = new Map<string, string>()
     const spawner: Spawner = async (_bin, _args, opts) => {
       const env = { ...opts.env, ...(gates.has(opts.sessionId ?? '') ? { TEST_GATE: gates.get(opts.sessionId ?? '') } : {}) }
@@ -412,12 +421,11 @@ describe('opencode profiles in a shared task workspace', () => {
       const gate = join(cwd, '.gate')
       const root = request('root', 'ROOT-MARKER', { bash: true }, cwd)
       gates.set(root.session_id!, gate)
-      const rootTurn = turn(root)
-      await new Promise((resolve) => setTimeout(resolve, 50))
       const director = request('director', 'DIRECTOR-MARKER', { bash: true }, cwd)
-      const directorText = await turn(director)
-      writeFileSync(gate, '')
-      const rootText = await rootTurn
+      const [rootText, directorText] = await Promise.all([
+        turn(root),
+        waitForPrompt(gate).then(() => turn(director)).finally(() => writeFileSync(gate, '')),
+      ])
 
       expect(rootText).toContain('ROOT-MARKER')
       expect(rootText).not.toContain('DIRECTOR-MARKER')
@@ -437,7 +445,8 @@ describe('opencode profiles in a shared task workspace', () => {
       // A turn cancelled while its process is still running releases the same
       // directory. A bridge killed mid-turn leaves one for its next start to reap.
       const cancelled = request('cancelled', 'CANCELLED-MARKER', { bash: true }, cwd)
-      gates.set(cancelled.session_id!, join(cwd, '.gate-never-written'))
+      const cancelGate = join(cwd, '.gate-never-written')
+      gates.set(cancelled.session_id!, cancelGate)
       const controller = new AbortController()
       const inFlight = (async () => {
         try {
@@ -446,9 +455,12 @@ describe('opencode profiles in a shared task workspace', () => {
           // the cancellation itself
         }
       })()
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      controller.abort()
-      await inFlight
+      try {
+        await waitForPrompt(cancelGate)
+      } finally {
+        controller.abort()
+        await inFlight
+      }
       expect(profileRoots()).toEqual([])
     } finally {
       rmSync(cwd, { recursive: true, force: true })
