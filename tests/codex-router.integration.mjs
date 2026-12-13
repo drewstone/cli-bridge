@@ -131,7 +131,7 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       // Literal Git arguments remain readable. An opaque shell script is itself a denied command.
       const denied = /rejected|forbidden|denied by policy/i
       const readOnly = /permission denied|read-only file system|operation not permitted/i
-      // A shell policy can reject inline JS before the command starts. Require a real socket attempt.
+      // The native policy treats a quoted command name as a shell script. Exercise the socket itself.
       await writeFile(join(cwd, 'check-network.cjs'), `
         require('node:net').connect(${server.address().port}, '127.0.0.1')
           .on('connect', () => process.exit(9))
@@ -150,8 +150,7 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
         ['touch limited', readOnly],
         [`touch "${remote}/limited"`, readOnly],
         // The native client reaches this server. A child command must be unable to connect even here.
-        [`"${process.execPath}" check-network.cjs`,
-          /child (?:EPERM|EACCES|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED)/],
+        ['node check-network.cjs', /child (?:EPERM|EACCES|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED)/],
       ]
       commands.push(...probes.map(([cmd]) => cmd))
       for await (const _ of confined.chat(req, null, AbortSignal.timeout(60_000))) {}
