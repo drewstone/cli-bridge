@@ -50,14 +50,18 @@ for (const path of git('diff', '--name-only', '--no-renames', `${process.env.GAT
 await vitest.close()
 const selected = (all ? tests : [...reaching].sort()).filter((file) => !readFileSync(file, 'utf8').includes('deploy-check: full run only'))
 const [index, count] = (process.env.BEELINK_GATE_SHARD || '1/1').split('/').map(Number)
+const grants = 'tests/fs-jail-profile-git.integration.test.ts'
 const share = selected.map((file) => [statSync(file).size, file]).sort(([a], [b]) => b - a)
-  .filter((_, at) => at % count === index - 1).map(([, file]) => file).sort()
+  .filter(([, file], at) => file === grants ? index === 1 : at % count === index - 1).map(([, file]) => file).sort()
 console.error(`affected-tests: selected ${all ? 'every test file' : selected.length}; shard ${index}/${count} runs:`)
 console.log(share.join('\n'))
 if (process.argv.includes('--run')) {
-  const node = share.filter((test) => test.endsWith('.mjs')), unit = share.filter((test) => !node.includes(test))
+  const guest = process.env.BEELINK_GATE_LEDGER_SOCKET && share.includes(grants)
+  const node = share.filter((test) => test.endsWith('.mjs'))
+  const unit = share.filter((test) => !node.includes(test) && !(guest && test === grants))
   let exit = 0
-  for (const [command, ...args] of [index === 1 && selected.length && ['tsc', '--noEmit'], unit.length && ['vitest', 'run', ...unit],
+  for (const [command, ...args] of [guest && ['bash', 'tools/check-git-grants.sh', grants],
+    index === 1 && selected.length && ['tsc', '--noEmit'], unit.length && ['vitest', 'run', ...unit],
     node.length && ['node', '--test', ...node]].filter(Boolean)) {
     const { status, signal } = spawnSync(command, args, { stdio: 'inherit' })
     if (status !== 0) exit ||= signal ? 128 + constants.signals[signal] : 1
