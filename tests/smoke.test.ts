@@ -1168,31 +1168,19 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
     expect(args[i + 1]).toContain('permission posture')
   })
 
-  it('falls back to [SYSTEM INSTRUCTIONS] wrapper when system content exceeds argv cap', () => {
-    // Synthesize a system payload over the 120 KiB threshold. Models
-    // typically reject this as injection-shaped, but the spawn still
-    // succeeds — better than spawn E2BIG. This is the degraded
-    // failsafe path.
-    // An oversized ADDITIVE source. The replacement intent cannot exercise this
-    // path any more: it rides --system-prompt, which is a separate argument
-    // with its own budget, and wrapping a replacement into user content would
-    // stop it replacing anything at all.
-    const enormousSystemMessage = 'A'.repeat(125 * 1024)
-    const req = {
-      ...baseReq,
-      messages: [
-        { role: 'system' as const, content: enormousSystemMessage },
-        ...baseReq.messages,
-      ],
-    }
-    // argv should NOT carry --append-system-prompt because it overflows.
-    const args = b.buildArgs(req, null, 'byob')
-    expect(args).not.toContain('--append-system-prompt')
-    // stdin then folds the system content into the user message (fallback).
-    const { messages } = b.composeStdinInput(req, null)
-    expect(messages[0]?.content).toContain('[SYSTEM INSTRUCTIONS]')
-    expect(messages[0]?.content).toContain('[USER]')
-    expect(messages[0]?.content).toContain('summarize')
+  it('preserves both system roles when instructions exceed the argument limit', () => {
+    const text = 'é'.repeat(65 * 1024)
+    const req = { ...baseReq, messages: [{ role: 'system' as const, content: text }, ...baseReq.messages] }
+    const values = new Map<string, string>()
+    const args = b.buildArgs(req, null, 'byob', null, {
+      profilePrompt: { systemPrompt: 'replace ' + text, appendSystemPrompt: 'append' },
+      promptFile(kind, value) { values.set(kind, value); return kind + '.md' },
+    })
+    expect(args[args.indexOf('--system-prompt-file') + 1]).toBe('system.md')
+    expect(args[args.indexOf('--append-system-prompt-file') + 1]).toBe('append.md')
+    expect(values.get('system') === 'replace ' + text).toBe(true)
+    expect(values.get('append')?.startsWith('append\n\n' + text)).toBe(true)
+    expect(b.composeStdinInput(req, null).messages[0]?.content).toBe('summarize')
   })
 
 })

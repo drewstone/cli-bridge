@@ -26,6 +26,7 @@ import {
   assertWorkspacePlanSupported,
   CODEX_EXEC_RULES_FILE,
   codexDeveloperInstructionArgs,
+  HARNESS_LAUNCH_MATERIALIZE_OPTIONS,
   hashWorkspacePlan,
   type HarnessId,
   materializeProfile,
@@ -129,29 +130,22 @@ export function provisionProfileWorkspace(
   const workspaceCwd = requireMaterializationCwd(cwd, `${harness} AgentProfile materialization`)
   let scoped: PrivateProfileScope | undefined
   try {
-    const plan = materializeProfile(withResolvedResources(workspaceProfile(req, profile)), harness, {
-      skip: ['mcp'],
-      binds: harness !== 'codex' ? [] : req.jailSpec?.readConfine
-        ? ['codex.developer-instructions', 'codex.exec-rules'] : ['codex.developer-instructions'],
-    })
-    // Bind generated --settings to this exact profile. A resumed session retains its already-applied plan.
-    if (harness === 'claude-code' && sessionAppliedPlanDigest(session, workspaceCwd).appliedPlanDigest !== hashWorkspacePlan(plan)) {
-      const settingsPath = '.tangle/claude-settings.json'
-      const settings = plan.files.find((file) => file.relPath === settingsPath && file.source === 'generated')
-      if (settings) {
-        const scopedPath = `.tangle/claude-settings/${canonicalAgentProfileDigest(profile).slice('sha256:'.length)}.json`
-        settings.relPath = scopedPath
-        plan.flags = plan.flags.map((flag, index) =>
-          index > 0 && plan.flags[index - 1] === '--settings' && flag === settingsPath ? scopedPath : flag,
-        )
-      }
-    }
+    const resolved = withResolvedResources(workspaceProfile(req, profile))
+    const previous = sessionAppliedPlanDigest(session, workspaceCwd).appliedPlanDigest
+    const plan = harness === 'claude-code'
+      ? claudeWorkspacePlan(resolved, profile, previous)
+      : materializeProfile(resolved, harness, {
+        skip: ['mcp'],
+        binds: harness !== 'codex' ? [] : req.jailSpec?.readConfine
+          ? ['codex.developer-instructions', 'codex.exec-rules'] : ['codex.developer-instructions'],
+      })
     assertWorkspacePlanSupported(plan)
     // Freeze the complete identity before moving native resources; receipts and resumes use this digest.
     const planDigest = hashWorkspacePlan(plan)
-    const resumesSamePlan = sessionAppliedPlanDigest(session, workspaceCwd).appliedPlanDigest === planDigest
+    const resumesSamePlan = previous === planDigest
     scoped = harness === 'opencode' ? scopeOpencodeProfileConfig(plan, req.jailSpec)
-      : harness === 'codex' ? scopeCodexProfile(plan, req.jailSpec) : undefined
+      : harness === 'codex' ? scopeCodexProfile(plan, req.jailSpec)
+      : harness === 'claude-code' ? scopeClaudeSettings(plan, req.jailSpec) : undefined
     const applied = applyWorkspacePlan(
       plan,
       workspaceCwd,
@@ -317,6 +311,46 @@ function scopeOpencodeProfileConfig(
   })
 }
 
+const CLAUDE_PRIVATE_SETTINGS = '.cli-bridge-claude-profile/settings.json'
+
+function renameClaudeSettings(plan: WorkspacePlan, path: string): void {
+  const file = plan.files.find((f) => f.source === 'generated' && f.relPath === '.tangle/claude-settings.json')
+  if (!file) return
+  const index = plan.flags.indexOf('--settings')
+  if (index < 0 || plan.flags[index + 1] !== file.relPath || plan.flags.lastIndexOf('--settings') !== index)
+    throw new Error('Ambiguous Claude settings binding')
+  file.relPath = path
+  plan.flags[index + 1] = path
+}
+
+function claudeWorkspacePlan(resolved: AgentProfile, profile: AgentProfile, previous?: string): WorkspacePlan {
+  const current = materializeProfile(resolved, 'claude-code', {
+    ...HARNESS_LAUNCH_MATERIALIZE_OPTIONS['claude-code'], skip: ['mcp'],
+  })
+  // The plan names a stable binding. The native turn gets its own private absolute path.
+  renameClaudeSettings(current, CLAUDE_PRIVATE_SETTINGS)
+  if (!previous || previous === hashWorkspacePlan(current)) return current
+
+  // Resume an older file-based session only when the entire former plan matches.
+  const legacy = materializeProfile(resolved, 'claude-code', { skip: ['mcp'] })
+  if (previous === hashWorkspacePlan(legacy)) return legacy
+  renameClaudeSettings(legacy, `.tangle/claude-settings/${canonicalAgentProfileDigest(profile).slice('sha256:'.length)}.json`)
+  return previous === hashWorkspacePlan(legacy) ? legacy : current
+}
+
+function scopeClaudeSettings(plan: WorkspacePlan, jail: JailSpec | null | undefined): PrivateProfileScope | undefined {
+  const file = plan.files.find((f) => f.source === 'generated' && f.relPath === CLAUDE_PRIVATE_SETTINGS)
+  if (!file) return undefined
+  const index = plan.flags.indexOf('--settings')
+  if (index < 0 || plan.flags[index + 1] !== file.relPath) throw new Error('Missing Claude settings binding')
+  plan.files = plan.files.filter((item) => item !== file)
+  return inPrivateBridgeRoot(jail, '.cli-bridge-claude-profile-', 'readable', (root) => {
+    const { written } = applyWorkspacePlan({ ...plan, files: [file] }, root, { existingFiles: 'reject' })
+    plan.flags[index + 1] = join(root, file.relPath)
+    return { written }
+  })
+}
+
 /** Neither the replacement prompt nor the launcher-owned command policy belongs in the Git checkout. */
 function scopeCodexProfile(plan: WorkspacePlan, jail: JailSpec | null | undefined): PrivateProfileScope | undefined {
   const rules = plan.files.find((file) => file.relPath === CODEX_EXEC_RULES_FILE && file.source === 'generated')
@@ -336,9 +370,9 @@ function scopeCodexProfile(plan: WorkspacePlan, jail: JailSpec | null | undefine
 /** Apply into a per-turn bridge directory, bound into the turn's jail, that the next bridge start reaps after a SIGKILL. */
 function inPrivateBridgeRoot<T>(jail: JailSpec | null | undefined, prefix: string, mode: 'readable' | 'writable', apply: (root: string) => T): T & { cleanup(): void } {
   const root = createPrivateTemporaryRoot(tmpdir(), prefix)
-  if (mode === 'writable') registerJailWritable(jail, root.path)
-  else registerJailReadable(jail, root.path)
   try {
+    if (mode === 'writable') registerJailWritable(jail, root.path)
+    else registerJailReadable(jail, root.path)
     return { ...apply(root.path), cleanup: root.cleanup }
   } catch (error) {
     root.cleanup()

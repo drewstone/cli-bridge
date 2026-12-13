@@ -120,6 +120,8 @@ describeReal('Claude host isolation against the real CLI', () => {
     const hookMarker = join(root, 'host-hook-fired')
     mkdirSync(workspace, { recursive: true })
     plantHostUserLayer(home, workspace, hookMarker)
+    writeFileSync(join(workspace, 'CLAUDE.md'), '@AGENTS.md\n', { mode: 0o600 })
+    writeFileSync(join(workspace, 'AGENTS.md'), 'PROJECT_GUIDE_CANARY\n')
     // The profile's guard: it keeps the PreToolUse input and refuses the call
     // with the same decision shape an operator's own guard hook returns.
     const guard = join(root, 'profile-guard.sh')
@@ -164,6 +166,7 @@ describeReal('Claude host isolation against the real CLI', () => {
       messages: [{ role: 'user', content: 'say ok' }],
       agent_profile: {
         name: 'host-isolation-canary',
+        prompt: { instructions: ['GRAPH_STEP_CANARY'], appendSystemPrompt: 'GRAPH_CONTEXT_CANARY' },
         // Both reach the CLI only through the profile's generated --settings file.
         tools: { WebFetch: false },
         hooks: { PreToolUse: [{ matcher: 'Bash', command: guard }] },
@@ -205,7 +208,10 @@ describeReal('Claude host isolation against the real CLI', () => {
   // Compared as lists so a failure names the canaries instead of printing the request.
   it('sends the profile and workspace context to the model', () => {
     const sent = modelRequests()
-    const expected = ['PROFILE_INSTRUCTIONS_CANARY', 'PROFILE_SKILL_CANARY', 'PROJECT_SKILL_CANARY']
+    const expected = ['PROJECT_GUIDE_CANARY', 'GRAPH_STEP_CANARY', 'GRAPH_CONTEXT_CANARY',
+      'PROFILE_INSTRUCTIONS_CANARY', 'PROFILE_SKILL_CANARY', 'PROJECT_SKILL_CANARY']
+    expect(readFileSync(join(root, 'workspace/CLAUDE.md'), 'utf8')).toBe('@AGENTS.md\n')
+    expect(existsSync(join(root, 'workspace/.tangle/claude-settings.json'))).toBe(false)
     expect(expected.filter((canary) => !sent.includes(canary))).toEqual([])
   })
 

@@ -19,7 +19,10 @@
  * model-id prefixes makes the choice explicit at call time.
  */
 
-import { dirname } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
@@ -53,7 +56,7 @@ import { terminateSpawned } from '../executors/process-tree.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { codexExecOutputSchema } from './codex.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
-import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
+import { assertWorkspacePlanSupported, HARNESS_LAUNCH_MATERIALIZE_OPTIONS, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { withResolvedResources } from '../profile-resources.js'
 import {
   CLAUDE_NATIVE_IMPORT_VERSIONS,
@@ -196,9 +199,8 @@ export function sanitizeUpstreamErrorDetail(detail: string | undefined): string 
  * output style, enabled plugins, hooks and user-scope MCP servers. On
  * 2026-10-14 a profile run on beelink2 loaded the host CLAUDE.md and called the
  * host's own `operate` skill through this layer. `project` and `local` stay, so
- * the run workspace's CLAUDE.md and `.claude/` files, where the AgentProfile is
- * materialized, still load; `--settings` (the profile's generated settings)
- * applies whatever this list says.
+ * the workspace's CLAUDE.md and `.claude/` files still load. The profile adds
+ * its instructions through the native prompt and its controls through `--settings`.
  *
  * `--bare` also drops this layer, but it never reads OAuth credentials or the
  * keychain, which would sign every subscription seat out. This flag leaves auth
@@ -286,7 +288,7 @@ export class ClaudeBackend implements Backend {
     const req = claudeTransferChatRequest(request)
     const variant = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, null))
     profileExecutionIdentity(req, null, 'claude-code', variant)
-    assertWorkspacePlanSupported(materializeProfile(withResolvedResources(profile), 'claude-code', { skip: ['mcp'], binds: [] }))
+    assertWorkspacePlanSupported(materializeProfile(withResolvedResources(profile), 'claude-code', { ...HARNESS_LAUNCH_MATERIALIZE_OPTIONS['claude-code'], skip: ['mcp'] }))
   }
 
   async prepareContextTransfer(
@@ -319,6 +321,37 @@ export class ClaudeBackend implements Backend {
       })
     } catch (error) {
       provisioned.cleanup?.()
+      throw error
+    }
+  }
+
+  /** Both one-shot and retained execution own these files until the process settles. */
+  protected prepareLaunch(req: ChatRequest, session: SessionRecord | null, cwd: string | undefined) {
+    const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
+    const profile = provisionProfileWorkspace(req, session, 'claude-code', cwd,
+      profileExecutionIdentity(req, session, 'claude-code', effort))
+    let mcp: MaterializedMcpConfig | null = null
+    let prompts: ReturnType<typeof createPrivateTemporaryRoot> | undefined
+    const cleanup = () => {
+      try { mcp?.cleanup() } finally {
+        try { prompts?.cleanup() } finally { profile.cleanup?.() }
+      }
+    }
+    const promptFile = (kind: 'system' | 'append', text: string): string => {
+      if (!prompts) {
+        prompts = createPrivateTemporaryRoot(tmpdir(), '.cli-bridge-claude-prompt-')
+        registerJailReadable(req.jailSpec, prompts.path)
+      }
+      const path = join(prompts.path, kind + '.md')
+      writeFileSync(path, text, { mode: 0o600, flag: 'wx' })
+      return path
+    }
+    try {
+      mcp = writeMcpConfigFile(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }), req.session_id)
+      if (mcp) registerJailReadable(req.jailSpec, dirname(mcp.configPath))
+      return { profile, mcp, promptFile, cleanup }
+    } catch (error) {
+      cleanup()
       throw error
     }
   }
@@ -365,62 +398,16 @@ export class ClaudeBackend implements Backend {
     // JSON-mode directive, etc.) goes through --append-system-prompt
     // regardless of which user-message transport is chosen — see
     // buildArgs/composeStdinInput.
-    // Validate and apply the profile before allocating request-scoped MCP
-    // files. A rejected plan must never strand a config containing secrets.
-    //
-    // Ordered before composeStdinInput because the profile's additive prompt is
-    // part of the system content whose size decides argv-vs-stdin. Composing
-    // stdin against a smaller block than buildArgs will emit lets the two
-    // disagree at the cap, and the disagreement drops the system content from
-    // BOTH transports rather than degrading it into the user message.
-    const appliedReasoningEffort = nativeReasoningControl(
-      'claude-code',
-      resolveRequestedReasoningEffort(req, session),
-    )
-    const provisioned = provisionProfileWorkspace(
-      req,
-      session,
-      'claude-code',
-      cwd,
-      profileExecutionIdentity(req, session, 'claude-code', appliedReasoningEffort),
-    )
-    const profilePrompt = {
-      ...(provisioned.systemPrompt === undefined
-        ? {}
-        : { systemPrompt: provisioned.systemPrompt }),
-      ...(provisioned.appendSystemPrompt === undefined
-        ? {}
-        : { appendSystemPrompt: provisioned.appendSystemPrompt }),
-    }
-
-    const stdinInput = this.composeStdinInput(req, session, profilePrompt)
+    const launch = this.prepareLaunch(req, session, cwd)
+    try {
+    const provisioned = launch.profile
+    const stdinInput = this.composeStdinInput(req, session)
     const userText = stdinInput.messages[0]?.content ?? ''
     const userFitsInArgv = Buffer.byteLength(userText, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
-
-    // Materialize MCP servers (if any) into a temp config file BEFORE
-    // building args — buildArgs needs the path. Tracked so we can clean
-    // up the temp dir after the subprocess exits.
-    //
-    // One MCP authority reaches this point: profile MCP for an exact profile,
-    // otherwise body/header MCP. `resolveMcpServers` refuses mixed channels.
-    const mcpMaterialized = writeMcpConfigFile(
-      resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }),
-      req.session_id,
-    )
-    // The file holds the coordination bearer. Every exit, including a throw
-    // while building argv and an abort before the process try, removes it.
-    try {
-    // Under an fs-jail the fresh tmpfs over /tmp hides this host-/tmp config;
-    // expose its dir read-only so the confined claude can still read the
-    // `--mcp-config` path. Same idiom as kimi/opencode. Measured without it:
-    // `claude exited 1: Invalid MCP configuration: MCP config file not found`.
-    if (mcpMaterialized) {
-      registerJailReadable(req.jailSpec, dirname(mcpMaterialized.configPath))
-    }
     const findingsSchema = codexExecOutputSchema(req)
-    const args = this.buildArgs(req, session, mode, mcpMaterialized, {
+    const args = this.buildArgs(req, session, mode, launch.mcp, {
       userTextForArgv: userFitsInArgv ? userText : undefined,
-      profilePrompt,
+      profilePrompt: provisioned, promptFile: launch.promptFile,
     })
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env }
@@ -447,26 +434,20 @@ export class ClaudeBackend implements Backend {
     // later turn. Set after the plan env: it is host state, never profile input.
     childEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1'
     args.push(...provisioned.flags)
-    let spawned: Awaited<ReturnType<Spawner>>
-    try {
-      await admitNativeSubscription(req, { env: childEnv, args, flags: args,
-        cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
-      spawned = await this.spawner(this.bin, args, {
-        ...(this.name === 'claude-code' ? { nativeStore: 'claude-code' as const } : {}),
-        signal,
-        stdio: userFitsInArgv ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
-        cwd,
-        env: childEnv,
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
-        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
-        ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
-        ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
-        ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
-      })
-    } catch (error) {
-      mcpMaterialized?.cleanup()
-      throw error
-    }
+    await admitNativeSubscription(req, { env: childEnv, args, flags: args,
+      cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
+    const spawned = await this.spawner(this.bin, args, {
+      ...(this.name === 'claude-code' ? { nativeStore: 'claude-code' as const } : {}),
+      signal,
+      stdio: userFitsInArgv ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+      cwd,
+      env: childEnv,
+      ...(req.session_id ? { sessionId: req.session_id } : {}),
+      ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+      ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
+      ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
+      ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
+    })
     const child = spawned.child
     const releaseSpawner = spawned.release
     const nativeStore = spawned.effectiveNativeStore ? { effective_native_store: spawned.effectiveNativeStore } : {}
@@ -658,10 +639,9 @@ export class ClaudeBackend implements Backend {
       // A continuation needs proof the whole tree is gone: a scope that cgroup.kill emptied.
       watch.drained = (await terminateSpawned(spawned)) === 'stopped' && spawned.scope !== undefined
       releaseSpawner()
-      mcpMaterialized?.cleanup()
     }
     } finally {
-      mcpMaterialized?.cleanup()
+      launch.cleanup()
     }
   }
 
@@ -684,6 +664,7 @@ export class ClaudeBackend implements Backend {
       userTextForArgv?: string
       /** Prompt intents the profile plan carries, each bound to its own flag below. */
       profilePrompt?: { systemPrompt?: string; appendSystemPrompt?: string }
+      promptFile?: (kind: 'system' | 'append', text: string) => string
       /** One process for many stdin turns that asks the host before each tool. */
       retained?: true
     },
@@ -702,44 +683,17 @@ export class ClaudeBackend implements Backend {
     const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
     if (effort) args.push('--effort', effort)
 
-    // agent_profile.prompt.systemPrompt REPLACES claude-code's own system
-    // prompt, so it goes to `--system-prompt` and nowhere else. Folding it in
-    // with the additive block below (which this code used to do) left the
-    // 27,673-byte built-in prompt on the wire while the caller believed it was
-    // deleted — verified against claude-code 2.1.222: `--system-prompt` drops
-    // the built-in prompt, `--append-system-prompt` keeps it.
-    if (opts?.profilePrompt?.systemPrompt !== undefined) {
-      args.push('--system-prompt', opts.profilePrompt.systemPrompt)
+    // Claude accepts one replacement and one addition. Keep each in its native role
+    // even when a large profile exceeds the kernel's single-argument limit.
+    const prompt = (kind: 'system' | 'append', text: string) => {
+      const flag = kind === 'system' ? '--system-prompt' : '--append-system-prompt'
+      if (Buffer.byteLength(text, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES) args.push(flag, text)
+      else {
+        if (!opts?.promptFile) throw new BackendError('Claude needs a launch directory for large system instructions', 'not_configured')
+        args.push(flag + '-file', opts.promptFile(kind, text))
+      }
     }
-
-    // Fold every ADDITIVE system source into ONE --append-system-prompt.
-    // One, not several: claude-code-cli takes the LAST occurrence of the flag
-    // and silently discards earlier ones (verified on the wire — two
-    // --append-system-prompt values arrive as only the second), so a second
-    // occurrence would drop whichever source lost the race. Sources, in the
-    // order they compose:
-    //   1. agent_profile.prompt.appendSystemPrompt — the profile's own
-    //      addition, which is session-level configuration
-    //   2. Caller's role:'system' messages (AI SDK sends them this way)
-    //   3. Profile surface summary (skills/MCP/resources/permissions)
-    //   4. JSON-mode directive (when responseFormat: json_object), last so
-    //      nothing above can restate the output contract after it
-    //
-    // Why not stdin: an earlier version of this code flattened the
-    // whole messages[] array (including role:'system') with `[role]`
-    // tags and piped it through stdin. claude-code-cli reads
-    // `[system] You are a security auditor...` as user-supplied
-    // content that's trying to impersonate a system instruction —
-    // its prompt-injection heuristic refuses to execute the request
-    // and replies with a refusal explanation instead of invoking
-    // any tools. Observed across multiple audit-bench coord runs:
-    // 36-minute trials, zero tool calls, finish_reason=stop.
-    //
-    // The argv limit is MAX_ARG_STRLEN = 128 KiB per argument; we
-    // cap at 120 KiB for headroom. When system content overflows
-    // the cap, composeStdinInput's fallback wraps it into the user
-    // message — degraded (may trip injection heuristics) but the
-    // spawn still succeeds, which beats spawn E2BIG.
+    if (opts?.profilePrompt?.systemPrompt !== undefined) prompt('system', opts.profilePrompt.systemPrompt)
     const systemMessages = (req.messages ?? [])
       .filter((m) => m.role === 'system')
       .map((m) => contentToText(m.content))
@@ -750,12 +704,7 @@ export class ClaudeBackend implements Backend {
       renderLocalHarnessProfilePreamble(resolveAgentProfile(req, session)),
       wantsJsonObject(req) ? JSON_MODE_DIRECTIVE : null,
     ].filter((value): value is string => Boolean(value))
-    if (systemBlocks.length > 0) {
-      const merged = systemBlocks.join('\n\n')
-      if (Buffer.byteLength(merged, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES) {
-        args.push('--append-system-prompt', merged)
-      }
-    }
+    if (systemBlocks.length > 0) prompt('append', systemBlocks.join('\n\n'))
 
     // MCP wiring — the canonical custom-tool surface. A profile-less request
     // may pass body/header MCP; an exact profile uses `agent_profile.mcp` and
@@ -839,75 +788,12 @@ export class ClaudeBackend implements Backend {
     return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 
-  /**
-   * Compose the stdin payload for `--input-format stream-json`.
-   *
-   * Default path: stdin carries ONLY user-side content (current turn
-   * + multi-turn history). All system content — agent profile
-   * preamble, JSON-mode directive — goes through
-   * `--append-system-prompt` in argv because claude-code-cli applies
-   * it as a real system slot. Folding system content into a synthetic
-   * `[SYSTEM INSTRUCTIONS]` user-side wrapper trips the model's
-   * prompt-injection heuristic and it refuses to call tools.
-   *
-   * Fallback path (very rare): when system content exceeds the argv
-   * `--append-system-prompt` size cap (~120 KiB), `buildArgs` skips
-   * the flag and we wrap the system blocks into the user message
-   * here. The model may treat it as injection (degraded behavior)
-   * but the spawn still succeeds — better than `spawn E2BIG`.
-   *
-   * Multi-turn `messages[]` arrays serialize as one user message per
-   * element with `[role]` tags so tool-result content (role: 'tool')
-   * stays identifiable to the model.
-   */
-  composeStdinInput(
-    req: ChatRequest,
-    session: SessionRecord | null,
-    profilePrompt?: { systemPrompt?: string; appendSystemPrompt?: string },
-  ): { messages: Array<{ role: 'user'; content: string }> } {
-    const systemMessages = (req.messages ?? [])
-      .filter((m) => m.role === 'system')
-      .map((m) => contentToText(m.content))
-      .filter((s) => s.length > 0)
-    // Mirrors buildArgs's additive block exactly, including the profile's
-    // addition and its leading position — this function's only job is to
-    // predict whether that block fits argv, and a different block predicts the
-    // wrong answer. `profilePrompt.systemPrompt` is deliberately absent: it
-    // rides `--system-prompt`, which has no interaction with this cap and must
-    // never be wrapped into user content, where it would stop replacing
-    // anything.
-    const systemBlocks = [
-      profilePrompt?.appendSystemPrompt ?? null,
-      ...systemMessages,
-      renderLocalHarnessProfilePreamble(resolveAgentProfile(req, session)),
-      wantsJsonObject(req) ? JSON_MODE_DIRECTIVE : null,
-    ].filter((value): value is string => Boolean(value))
-
-    // Flatten only the non-system messages. `[role]` tags on user /
-    // assistant / tool messages are fine (claude-code-cli expects
-    // some conversation structure); only `[system]` tags trip the
-    // injection heuristic, and we route those to argv above.
-    const nonSystemMessages = (req.messages ?? []).filter((m) => m.role !== 'system')
-    const userText = this.flattenPrompt(nonSystemMessages)
-
-    // Mirror of `buildArgs`'s decision: if system content fits the
-    // argv cap, it lives in --append-system-prompt and stdin gets
-    // ONLY userText. Otherwise wrap (fallback).
-    const systemMerged = systemBlocks.join('\n\n')
-    const systemFitsInArgv = systemBlocks.length === 0
-      || Buffer.byteLength(systemMerged, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
-    const content = systemFitsInArgv
-      ? userText
-      : `[SYSTEM INSTRUCTIONS]\n${systemMerged}\n\n[USER]\n${userText}`
-
+  /** System instructions are delivered exclusively by the native prompt flags. */
+  composeStdinInput(req: ChatRequest, _session: SessionRecord | null): { messages: Array<{ role: 'user'; content: string }> } {
+    const content = this.flattenPrompt((req.messages ?? []).filter((message) => message.role !== 'system'))
     return { messages: [{ role: 'user', content }] }
   }
 
-  /**
-   * Parse `claude/sonnet` → `sonnet`, `claude` (bare) → null (default
-   * model). Claude Code accepts short aliases and full version ids; we
-   * pass whatever the caller wrote through unchanged.
-   */
   private extractModel(fullModel: string): string | null {
     if (fullModel.toLowerCase() === this.name) return null
     if (fullModel.startsWith(this.prefix)) {
