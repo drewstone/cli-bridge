@@ -281,6 +281,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
     expect(billed(deltas)).toBe(58)
     expect(billed(deltas)).toBeLessThanOrEqual(60)
     expect(modelCalls(deltas).map((usage) => usage.output_tokens)).toEqual([48, 10])
+    expect(modelCalls(deltas).map((usage) => usage.model_requests)).toEqual(own.map(() => 1))
   }, 120_000)
 
   it.each(['omitted', 'reasoning-subtotal'])('keeps the grant after a real tool call with %s usage', async coverage => {

@@ -548,7 +548,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         else if (eventUsage) {
           sawStepUsage = true
           if (eventUsage.output_tokens !== undefined) billedOutputTokens += eventUsage.output_tokens
-          yield { usage: { ...eventUsage, model_call: true } }
+          yield { usage: { ...eventUsage, model_call: true, model_requests: 1 } }
           if (outputCap) {
             // The output-budget plugin asks each call for only the remaining
             // allowance, so receipts normally land at or below the cap. This cut
