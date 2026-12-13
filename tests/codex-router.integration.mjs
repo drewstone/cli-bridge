@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
@@ -14,6 +14,7 @@ const { CodexBackend } = await tsImport('../src/backends/codex.ts', import.meta.
 const { hostSpawner } = await tsImport('../src/executors/host.ts', import.meta.url)
 const { hostRequestJail } = await tsImport('../src/jail/host-request.ts', import.meta.url)
 const { LinuxBwrapJail } = await tsImport('../src/jail/linux-bwrap.ts', import.meta.url)
+const { ensurePrivateDataDirectory } = await tsImport('../src/runtime/single-instance.ts', import.meta.url)
 const nativeCodex = resolve('node_modules/.bin/codex')
 
 const seen = []
@@ -53,7 +54,9 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
   const savedRouterUrl = process.env.CODEX_TANGLE_ROUTER_URL
   const savedKey = process.env.TANGLE_API_KEY
   const savedHome = process.env.CODEX_HOME
-  const home = await mkdtemp(join(tmpdir(), 'bridge-codex-router-'))
+  // Codex gives commands a private /dev. The suite's TMPDIR can live in /dev/shm.
+  const root = ensurePrivateDataDirectory(join(homedir(), '.cache', 'cli-bridge-native-conformance'))
+  const home = await mkdtemp(join(root, 'bridge-codex-router-'))
   process.env.CODEX_HOME = home
   process.env.CODEX_TANGLE_ROUTER_URL = `http://127.0.0.1:${server.address().port}/v1`
   process.env.TANGLE_API_KEY = 'test-tangle-key'
@@ -148,11 +151,11 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       assert.ok(seen.some((row) => row.tools?.includes('exec_command')))
       assert.ok(seen.every((row) => !row.tools?.includes('web_search')))
       assert.equal(results.size, probes.length)
-      assert.ok(results.get('probe_0').includes(remote))
       for (const [i, [cmd, expected]] of probes.entries()) {
         const output = results.get('probe_' + i)
         assert.match(output, expected, `${cmd} returned ${output}`)
       }
+      assert.ok(results.get('probe_0').includes(remote), results.get('probe_0'))
     } finally {
       if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL
       else process.env.GIT_CONFIG_GLOBAL = previous
