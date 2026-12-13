@@ -1,18 +1,24 @@
 // Real-codex integration: CodexBackend + hostSpawner + the pinned codex binary
 // against a loopback fake Router. Records only request shape facts, never header values.
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 
 const { CodexBackend } = await tsImport('../src/backends/codex.ts', import.meta.url)
 const { hostSpawner } = await tsImport('../src/executors/host.ts', import.meta.url)
+const { hostRequestJail } = await tsImport('../src/jail/host-request.ts', import.meta.url)
+const { LinuxBwrapJail } = await tsImport('../src/jail/linux-bwrap.ts', import.meta.url)
 const nativeCodex = resolve('node_modules/.bin/codex')
 
 const seen = []
+const commands = []
+const results = new Map()
 const server = createServer((req, res) => {
   let body = ''
   req.on('data', (chunk) => { body += chunk })
@@ -20,12 +26,22 @@ const server = createServer((req, res) => {
     let parsed = {}
     try { parsed = JSON.parse(body) } catch {}
     const auth = req.headers.authorization
-    seen.push({ method: req.method, url: req.url, auth: auth === `Bearer ${process.env.TANGLE_API_KEY}` ? 'router-key' : 'other', model: parsed.model ?? null })
+    const tools = parsed.tools?.map((tool) => tool.name || tool.type)
+    seen.push({ method: req.method, url: req.url, auth: auth === `Bearer ${process.env.TANGLE_API_KEY}` ? 'router-key' : 'other', model: parsed.model ?? null, tools })
     if (!req.url?.endsWith('/responses')) { res.writeHead(404); res.end(); return }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
     event('response.created', { response: { id: 'resp_probe' } })
-    event('response.output_item.done', { item: { type: 'message', role: 'assistant', id: 'msg_probe', content: [{ type: 'output_text', text: 'pong' }] } })
+    for (const item of parsed.input ?? []) {
+      if (item.type === 'function_call_output') results.set(item.call_id, item.output)
+    }
+    if (commands.length) {
+      commands.splice(0).forEach((cmd, i) => event('response.output_item.done', { item: {
+        type: 'function_call', id: 'command_' + i, call_id: 'probe_' + i, name: 'exec_command', arguments: JSON.stringify({ cmd }),
+      } }))
+    } else {
+      event('response.output_item.done', { item: { type: 'message', role: 'assistant', id: 'msg_probe', content: [{ type: 'output_text', text: 'pong' }] } })
+    }
     event('response.completed', { response: { id: 'resp_probe', usage: { input_tokens: 1, input_tokens_details: null, output_tokens: 1, output_tokens_details: null, total_tokens: 2 } } })
     res.end()
   })
@@ -75,4 +91,71 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     'a bare model must be refused not_configured',
   )
   assert.equal(seen.length, 0, 'no request may leave for a refused route')
+
+  if (new LinuxBwrapJail().isAvailable()) await t.test('a confined read-only plan can read the base and rejects Git publication before Git runs', async () => {
+    const cwd = join(home, 'work')
+    const remote = join(home, 'base.git')
+    await mkdir(cwd)
+    execFileSync('git', ['clone', '--quiet', '--no-local', '--bare', '--depth', '1', '.', remote])
+    const base = execFileSync('git', ['--git-dir', remote, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+    const config = join(home, 'gitconfig')
+    execFileSync('git', ['config', '--file', config, 'url.' + remote + '.insteadOf', 'https://github.com/example/repo.git'])
+    const previous = process.env.GIT_CONFIG_GLOBAL
+    process.env.GIT_CONFIG_GLOBAL = config
+    try {
+      // This rule must not enter the confined turn from the operator's home.
+      await mkdir(join(home, 'rules'))
+      await writeFile(join(home, 'rules', 'private.rules'), 'prefix_rule(pattern=["git"], decision="forbidden")\n')
+      const req = {
+        cwd, model: 'codex/openai/gpt-5.5', messages: [{ role: 'user', content: 'inspect base' }],
+        agent_profile: { name: 'plan', tags: ['reader'], tools: { websearch: false, webfetch: false },
+          permissions: { edit: 'deny', write: 'deny', apply_patch: 'deny', bash: {
+            'git commit *': 'deny', 'git push *': 'deny',
+            'bash *': 'deny', 'sh *': 'deny', 'dash *': 'deny', 'zsh *': 'deny',
+          } } },
+      }
+      req.jailSpec = hostRequestJail(req, 'codex', {
+        BRIDGE_JAIL_MODE: 'fs-jail', BRIDGE_JAIL_BACKEND: 'bwrap', BRIDGE_JAIL_NETWORK: 'none',
+        BRIDGE_JAIL_RW_PATHS: remote, BRIDGE_JAIL_RW_PROFILE_TAG: 'writer',
+      })
+      req.jailSpec.hostLoopbackPorts = [server.address().port]
+      assert.deepEqual(req.jailSpec.extraReadablePaths, [remote])
+      assert.ok(!req.jailSpec.extraWritablePaths)
+      const require = createRequire(import.meta.url)
+      const vendor = createRequire(require.resolve('@openai/codex/package.json')).resolve('@openai/codex-linux-' + process.arch + '/package.json')
+      const bin = join(dirname(vendor), 'vendor', process.arch === 'arm64' ? 'aarch64-unknown-linux-musl' : 'x86_64-unknown-linux-musl', 'bin', 'codex')
+      const confined = new CodexBackend({ bin, timeoutMs: 60_000, spawner: hostSpawner })
+      // Literal Git arguments remain readable. An opaque shell script is itself a denied command.
+      const denied = /rejected|forbidden|denied by policy/i
+      const readOnly = /permission denied|read-only file system|operation not permitted/i
+      const probes = [
+        ['git ls-remote --get-url https://github.com/example/repo.git', /\/base\.git/],
+        [`git --git-dir="${remote}" show ${base}:package.json`, /"name": "@tangle-network\/cli-bridge"/],
+        ['git commit --dry-run', denied],
+        ['git push --dry-run', denied],
+        ['git status --short && git push --dry-run', denied],
+        ['bash -lc "git push --dry-run"', denied],
+        ['sh -c "git push --dry-run"', denied],
+        ['/bin/bash -c "git push --dry-run"', denied],
+        ['touch limited', readOnly],
+        [`touch "${remote}/limited"`, readOnly],
+        // The native client reaches this server. A child command must be unable to connect even here.
+        [`"${process.execPath}" -e 'require("node:net").connect(${server.address().port},"127.0.0.1").on("connect",()=>process.exit(9)).on("error",e=>console.log("child",e.code))'`,
+          /child (?:EPERM|EACCES|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED)/],
+      ]
+      commands.push(...probes.map(([cmd]) => cmd))
+      for await (const _ of confined.chat(req, null, AbortSignal.timeout(60_000))) {}
+      assert.ok(seen.some((row) => row.tools?.includes('exec_command')))
+      assert.ok(seen.every((row) => !row.tools?.includes('web_search')))
+      assert.equal(results.size, probes.length)
+      assert.ok(results.get('probe_0').includes(remote))
+      for (const [i, [cmd, expected]] of probes.entries()) {
+        const output = results.get('probe_' + i)
+        assert.match(output, expected, `${cmd} returned ${output}`)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = previous
+    }
+  })
 }, 120_000)

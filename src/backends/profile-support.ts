@@ -24,6 +24,7 @@ import { ExecutorConfigurationError } from '../executors/types.js'
 import {
   applyWorkspacePlan,
   assertWorkspacePlanSupported,
+  CODEX_EXEC_RULES_FILE,
   codexDeveloperInstructionArgs,
   hashWorkspacePlan,
   type HarnessId,
@@ -108,6 +109,7 @@ export function provisionProfileWorkspace(
   written: string[]
   unsupported?: unknown[]
   workspacePlanDigest?: string
+  codexRulesFile?: string
   receipt?: ProfileMaterializationReceipt
   /**
    * Prompt intents the plan carries as launch arguments rather than files.
@@ -129,7 +131,8 @@ export function provisionProfileWorkspace(
   try {
     const plan = materializeProfile(withResolvedResources(workspaceProfile(req, profile)), harness, {
       skip: ['mcp'],
-      binds: harness === 'codex' ? ['codex.developer-instructions'] : [],
+      binds: harness !== 'codex' ? [] : req.jailSpec?.readConfine
+        ? ['codex.developer-instructions', 'codex.exec-rules'] : ['codex.developer-instructions'],
     })
     // Bind generated --settings to this exact profile. A resumed session retains its already-applied plan.
     if (harness === 'claude-code' && sessionAppliedPlanDigest(session, workspaceCwd).appliedPlanDigest !== hashWorkspacePlan(plan)) {
@@ -148,7 +151,7 @@ export function provisionProfileWorkspace(
     const planDigest = hashWorkspacePlan(plan)
     const resumesSamePlan = sessionAppliedPlanDigest(session, workspaceCwd).appliedPlanDigest === planDigest
     scoped = harness === 'opencode' ? scopeOpencodeProfileConfig(plan, req.jailSpec)
-      : harness === 'codex' ? scopeCodexInstructions(plan, req.jailSpec) : undefined
+      : harness === 'codex' ? scopeCodexProfile(plan, req.jailSpec) : undefined
     const applied = applyWorkspacePlan(
       plan,
       workspaceCwd,
@@ -172,6 +175,7 @@ export function provisionProfileWorkspace(
       written,
       workspacePlanDigest: planDigest,
       receipt,
+      ...(scoped?.codexRulesFile ? { codexRulesFile: scoped.codexRulesFile } : {}),
       ...(scoped ? { cleanup: scoped.cleanup } : {}),
     }
   } catch (error) {
@@ -226,6 +230,7 @@ const OPENCODE_PROFILE_RECEIPT_ROOT = '.cli-bridge-opencode-profile'
 
 /** Each scope moves its files out of `plan` into a private root and rebinds any plan flag that names them. */
 interface PrivateProfileScope {
+  codexRulesFile?: string
   /** Env this turn adds on top of the plan's own launch env. */
   env?: Record<string, string>
   /** Workspace-relative paths written under the private root, for the receipt. */
@@ -312,15 +317,19 @@ function scopeOpencodeProfileConfig(
   })
 }
 
-/** Codex reads replacement instructions only from the `-c model_instructions_file` file; keep it out of the git-visible task workspace. */
-function scopeCodexInstructions(plan: WorkspacePlan, jail: JailSpec | null | undefined): PrivateProfileScope | undefined {
-  const bound = plan.files.filter((file) => plan.flags.includes(`model_instructions_file=${file.relPath}`))
+/** Neither the replacement prompt nor the launcher-owned command policy belongs in the Git checkout. */
+function scopeCodexProfile(plan: WorkspacePlan, jail: JailSpec | null | undefined): PrivateProfileScope | undefined {
+  const rules = plan.files.find((file) => file.relPath === CODEX_EXEC_RULES_FILE && file.source === 'generated')
+  const bound = plan.files.filter((file) => file === rules || plan.flags.includes(`model_instructions_file=${file.relPath}`))
   if (bound.length === 0) return undefined
   plan.files = plan.files.filter((file) => !bound.includes(file))
   return inPrivateBridgeRoot(jail, '.cli-bridge-codex-profile-', 'readable', (root) => {
     const { flags, written } = applyWorkspacePlan({ ...plan, files: bound }, root, { existingFiles: 'reject' })
     plan.flags = flags
-    return { written: written.map((relPath) => posix.join('.cli-bridge-codex-profile', relPath)) }
+    return {
+      written: written.map((relPath) => posix.join('.cli-bridge-codex-profile', relPath)),
+      ...(rules ? { codexRulesFile: join(root, rules.relPath) } : {}),
+    }
   })
 }
 
