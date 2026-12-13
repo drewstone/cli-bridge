@@ -30,6 +30,7 @@ import {
 import {
   resolvePromptMessages,
 } from './profile-prompt.js'
+import { codexFileChanges, codexMcpArguments, codexToolOutput } from './codex-tool-result.js'
 import { contentToText, toolResult } from './content.js'
 import { validateUpstreamBaseUrl } from './pi-inference-transport.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
@@ -362,6 +363,8 @@ export class CodexBackend implements NativeSessionBackend {
 
         const item = asRecord(ev.item)
         const tool = item?.type
+        const failed = item?.status === 'failed' || item?.status === 'declined' || (typeof item?.exit_code === 'number' && item.exit_code !== 0)
+          || (tool === 'mcp_tool_call' && (item?.error != null || asRecord(item?.result)?.isError === true))
         if ((type === 'item.started' || type === 'item.completed')
           && (tool === 'command_execution' || tool === 'web_search' || tool === 'file_change' || tool === 'mcp_tool_call')) {
           // Separate pipes can race. If a tool arrives first, leave this attempt
@@ -373,12 +376,11 @@ export class CodexBackend implements NativeSessionBackend {
             if (type === 'item.started') publicCalls.set(id, call)
             else publicCalls.delete(id)
           }
-          const failed = item?.status === 'failed' || (typeof item?.exit_code === 'number' && item.exit_code !== 0)
           const activityType = type === 'item.started' ? 'tool.started' : failed ? 'tool.failed' : 'tool.completed'
           yield { activity: { type: activityType, tool, ...(call === undefined ? {} : { call }) } }
         }
         const toolCall = type === 'item.started' || type === 'item.completed' ? extractToolCall(item) : null
-        if (toolCall) {
+        if (toolCall && item) {
           // Announce a tool when it starts and answer it when it ends, so the
           // retained run shows which call was in flight if its runner dies.
           if (!watch.openTools.has(toolCall.id)) {
@@ -389,10 +391,9 @@ export class CodexBackend implements NativeSessionBackend {
           if (type === 'item.started') watch.openTools.set(toolCall.id, toolCall.name)
           else {
             watch.openTools.delete(toolCall.id)
-            yield { tool_results: [toolResult(toolCall.id, toolCall.name, item?.status === 'failed', item?.aggregated_output)] }
+            yield { tool_results: [toolResult(toolCall.id, toolCall.name, failed, codexToolOutput(item))] }
           }
-          // Fall through to extractText: a tool item can also carry a
-          // string result payload, which consumers audit as evidence.
+          continue
         }
 
         const text = extractText(ev)
@@ -974,8 +975,8 @@ function firstString(...values: unknown[]): string | undefined {
  * `codex exec --json` reports each tool invocation as an `item.started`
  * and then an `item.completed` whose `item.type` names the tool class:
  *   command_execution — {command, aggregated_output, exit_code, status}
- *   mcp_tool_call     — {server, tool, arguments?, status}
- *   web_search        — {query}
+ *   mcp_tool_call     — {server, tool, arguments?, result?, error?, status}
+ *   web_search        — {query, results?}
  *   file_change       — {changes:[{path,kind}], status}
  * These must surface as ChatDelta.tool_calls (not flattened to text):
  * downstream consumers audit tool usage per call — a treatment gate
@@ -1001,12 +1002,7 @@ function extractToolCall(
       if (!server && !tool) return null
       // Matches the MCP convention consumers key on: <server>_<tool>.
       const name = server && tool ? `${server}_${tool}` : server || tool
-      const args = item.arguments ?? {}
-      return {
-        id,
-        name,
-        arguments: typeof args === 'string' ? args : JSON.stringify(args),
-      }
+      return { id, name, arguments: codexMcpArguments(item.arguments) }
     }
     case 'web_search':
       return {
@@ -1018,7 +1014,7 @@ function extractToolCall(
       return {
         id,
         name: 'apply_patch',
-        arguments: JSON.stringify({ changes: item.changes ?? [] }),
+        arguments: JSON.stringify({ changes: codexFileChanges(item.changes) }),
       }
     default:
       return null

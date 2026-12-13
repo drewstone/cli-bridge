@@ -141,7 +141,16 @@ function nativeEvents(harness: Harness, finalText: string, terminal: boolean, re
     ...(reroute ? [rerouted, rerouted] : []),
     { type: 'item.completed', item: { id: 'progress', type: 'agent_message', text: progress } },
     { type: 'item.completed', item: { id: 'command', type: 'command_execution', command: 'echo protocol-fixture', status: 'completed', exit_code: 0 } },
-    { type: 'item.completed', item: { id: 'mcp', type: 'mcp_tool_call', server: 'fixture', tool: 'lookup', arguments: { key: 'fixture' }, status: 'completed' } },
+    { type: 'item.completed', item: {
+      id: 'mcp', type: 'mcp_tool_call', server: 'fixture', tool: 'lookup', arguments: { key: 'fixture' }, status: 'completed',
+      result: {
+        content: [{ type: 'text', text: '{"page":9,"accessToken":"private"}' }, { type: 'image', data: 'private' }],
+        structured_content: { page: 9, accessToken: 'private' }, _meta: { diagnostic: 'private' },
+      },
+    } },
+    { type: 'item.completed', item: {
+      id: 'patch', type: 'file_change', status: 'completed', changes: [{ path: 'report.md', kind: 'add', content: 'private' }],
+    } },
     { type: 'item.completed', item: { id: 'search', type: 'web_search', query: 'protocol fixture' } },
     { type: 'item.completed', item: { id: 'answer', type: 'agent_message', text: finalText } },
     ...(terminal ? [{ type: 'turn.completed', usage: { ...usage, cached_input_tokens: 7 } }] : []),
@@ -317,8 +326,17 @@ describe('native harness terminal result followed by actual process exit', () =>
             expect(deltas.filter((delta) => delta.finish_reason === (harness === 'codex' || harness === 'claude' ? 'tool_calls' : 'stop'))).toHaveLength(1)
             if (harness === 'claude') expect(deltas.flatMap((delta) => delta.tool_results ?? []))
               .toEqual([{ id: 'toolu_fixture', name: 'Bash', status: 'error', error: 'exit 1' }])
-            if (harness === 'codex') expect(deltas.flatMap((delta) => delta.tool_calls ?? [])
-              .map((call) => call.name)).toEqual(['bash', 'fixture_lookup', 'websearch'])
+            if (harness === 'codex') {
+              expect(deltas.flatMap((delta) => delta.tool_calls ?? []).map((call) => call.name))
+                .toEqual(['bash', 'fixture_lookup', 'apply_patch', 'websearch'])
+              expect(deltas.flatMap((delta) => delta.tool_results ?? [])).toEqual([
+                { id: 'command', name: 'bash', status: 'completed' },
+                { id: 'mcp', name: 'fixture_lookup', status: 'completed', output: '{"page":9,"accessToken":"<redacted>"}' },
+                { id: 'patch', name: 'apply_patch', status: 'completed', output: '{"changes":[{"path":"report.md","kind":"add"}]}' },
+                { id: 'search', name: 'websearch', status: 'completed' },
+              ])
+              expect(JSON.stringify(deltas)).not.toContain('private')
+            }
           } else {
             expect(run.snapshot().status).toBe('error')
             expect(run.failure()).toBeDefined()
