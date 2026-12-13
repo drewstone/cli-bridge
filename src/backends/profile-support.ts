@@ -111,6 +111,7 @@ export function provisionProfileWorkspace(
   unsupported?: unknown[]
   workspacePlanDigest?: string
   codexRulesFile?: string
+  opencodePrimaryAgentFile?: string
   receipt?: ProfileMaterializationReceipt
   /**
    * Prompt intents the plan carries as launch arguments rather than files.
@@ -170,6 +171,7 @@ export function provisionProfileWorkspace(
       workspacePlanDigest: planDigest,
       receipt,
       ...(scoped?.codexRulesFile ? { codexRulesFile: scoped.codexRulesFile } : {}),
+      ...(scoped?.opencodePrimaryAgentFile ? { opencodePrimaryAgentFile: scoped.opencodePrimaryAgentFile } : {}),
       ...(scoped ? { cleanup: scoped.cleanup } : {}),
     }
   } catch (error) {
@@ -225,6 +227,7 @@ const OPENCODE_PROFILE_RECEIPT_ROOT = '.cli-bridge-opencode-profile'
 /** Each scope moves its files out of `plan` into a private root and rebinds any plan flag that names them. */
 interface PrivateProfileScope {
   codexRulesFile?: string
+  opencodePrimaryAgentFile?: string
   /** Env this turn adds on top of the plan's own launch env. */
   env?: Record<string, string>
   /** Workspace-relative paths written under the private root, for the receipt. */
@@ -264,6 +267,12 @@ function scopeOpencodeProfileConfig(
 
   // Empty profiles still require isolated config; returning early would expose the shared project layer.
   const config = (configFile === undefined ? {} : JSON.parse(configFile.content)) as Record<string, unknown>
+  // Resolve against the generated plan before merging any ambient config or relocating files.
+  const primary = config.default_agent === undefined ? undefined : nativeFiles.find((file) =>
+    file.source === 'generated' && file.relPath === `${OPENCODE_NATIVE_DIR}/agents/${config.default_agent}.md`)
+  if (config.default_agent !== undefined && !primary) {
+    throw new Error('opencode materializer did not generate the selected primary agent')
+  }
   const instructions = config.instructions
   if (instructions !== undefined) {
     if (!Array.isArray(instructions) || !instructions.every((entry) => typeof entry === 'string')) {
@@ -298,6 +307,7 @@ function scopeOpencodeProfileConfig(
       ? config
       : { ...config, instructions: (instructions as string[]).map((entry) => join(root, entry)) }
     return {
+      ...(primary ? { opencodePrimaryAgentFile: join(root, primary.relPath) } : {}),
       env: {
         [OPENCODE_PROFILE_CONFIG_ENV]: opencodeProcessConfigValue(spawnConfig),
         [OPENCODE_DISABLE_PROJECT_CONFIG_ENV]: '1',

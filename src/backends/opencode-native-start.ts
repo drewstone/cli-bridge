@@ -97,7 +97,7 @@ export async function startOpencodeNativeSession(
     pinProtectedOpenCodeTurn(req, spec, env)
     // An optional control may exceed the host's environment limit even when the normal session fits.
     let textOnlyAgent: string | BackendError
-    try { textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env) }
+    try { textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env, provisioned.opencodePrimaryAgentFile) }
     catch (error) {
       if (!(error instanceof BackendError)) throw error
       textOnlyAgent = error
