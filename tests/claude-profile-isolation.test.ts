@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -30,22 +30,34 @@ describe('Claude profiles in a shared task workspace', () => {
         },
       },
     })
+    const plans: Array<ReturnType<typeof provisionProfileWorkspace>> = []
+    const apply = (request: ChatRequest, retained: SessionRecord | null = null) => {
+      const result = provisionProfileWorkspace(request, retained, 'claude-code', cwd)
+      plans.push(result)
+      return result
+    }
+    const path = (plan: ReturnType<typeof apply>) => plan.flags[plan.flags.indexOf('--settings') + 1]!
     try {
       const root = request('root-session', 'ROOT', { Read: true, Write: true })
       const child = request('child-session', 'ROOT', { Read: true })
-      const first = provisionProfileWorkspace(root, null, 'claude-code', cwd)
-      const second = provisionProfileWorkspace(child, null, 'claude-code', cwd)
+      const first = apply(root)
+      const second = apply(child)
       expect(readFileSync(join(cwd, '.claude/skills/method/SKILL.md'), 'utf8')).toContain('ROOT')
-      expect(first.flags[first.flags.indexOf('--settings') + 1]).not.toBe(second.flags[second.flags.indexOf('--settings') + 1])
+      expect(readFileSync(path(first), 'utf8')).not.toBe(readFileSync(path(second), 'utf8'))
       expect(readFileSync(join(cwd, 'PAYLOAD.txt'), 'utf8')).toBe('shared evidence\n')
-      expect(provisionProfileWorkspace(root, null, 'claude-code', cwd).flags).toEqual(first.flags)
       const retained = session(root, cwd, root.profile_materialization_receipt)
-      expect(provisionProfileWorkspace({ ...root }, retained, 'claude-code', cwd).workspacePlanDigest).toBe(first.workspacePlanDigest)
+      for (const next of [apply({ ...root }, retained), apply(root)]) {
+        expect(next.workspacePlanDigest).toBe(first.workspacePlanDigest)
+        expect(readFileSync(path(next), 'utf8')).toBe(readFileSync(path(first), 'utf8'))
+      }
+      expect(new Set(plans.map(path)).size).toBe(plans.length)
+      for (const plan of plans) expect(path(plan).startsWith(cwd + '/')).toBe(false)
       expect(root.profile_materialization_receipt?.effectiveProfileDigest).not.toBe(child.profile_materialization_receipt?.effectiveProfileDigest)
       // A skill the materializer recorded is replaced on re-apply (agent-profile-materialize 1.1.72); an edited one is refused.
       writeFileSync(join(cwd, '.claude/skills/method/SKILL.md'), 'agent edit\n')
       expect(() => provisionProfileWorkspace(request('conflicting-child', 'CHILD', { Read: true }), null, 'claude-code', cwd)).toThrow(/Refusing to replace/u)
     } finally {
+      for (const plan of plans) plan.cleanup?.()
       rmSync(cwd, { recursive: true, force: true })
     }
   })
@@ -58,7 +70,7 @@ describe('Claude profiles in a shared task workspace', () => {
       const oldReceipt = applyWorkspacePlan(oldPlan, cwd)
       const before = readFileSync(join(cwd, '.tangle/claude-settings.json'), 'utf8')
       const child: ChatRequest = { ...req, session_id: 'new-child', agent_profile: { name: 'new-child', tools: { Read: true, Write: true } } }
-      provisionProfileWorkspace(child, null, 'claude-code', cwd)
+      provisionProfileWorkspace(child, null, 'claude-code', cwd).cleanup?.()
       const result = provisionProfileWorkspace(req, session(req, cwd, oldReceipt), 'claude-code', cwd)
       expect(result.workspacePlanDigest).toBe(oldReceipt.workspacePlanDigest)
       expect(result.flags).toContain('.tangle/claude-settings.json')
@@ -95,6 +107,7 @@ describe('Claude profiles in a shared task workspace', () => {
         expect(observed.cwd).toBe(realpathSync(cwd))
         expect(observed.allow).toEqual(Object.keys(tools))
       }
+      for (const args of launches) expect(existsSync(args[args.indexOf('--settings') + 1]!)).toBe(false)
       expect(launches[0]).not.toContain('--bare')
       expect(launches[1]).not.toContain('--plugin-dir')
     } finally {
@@ -118,6 +131,7 @@ describe('Claude profiles in a shared task workspace', () => {
     // A bridge started from inside a Claude Code session inherits that session's identity.
     const parentSession = { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'parent', CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/parent.sock' }
     const saved = Object.fromEntries(Object.keys(parentSession).map((key) => [key, process.env[key]]))
+    writeFileSync(join(cwd, 'CLAUDE.md'), '@AGENTS.md\n', { mode: 0o600 })
     Object.assign(process.env, parentSession)
     try {
       const req: ChatRequest = {
@@ -130,8 +144,10 @@ describe('Claude profiles in a shared task workspace', () => {
       }
       for await (const _delta of backend.chat(req, null, new AbortController().signal)) { /* drain */ }
       const [launch] = launches
-      // The profile's own instructions are a project-layer file, which stays loaded.
-      expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')).toContain('Profile instructions.')
+      expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')).toBe('@AGENTS.md\n')
+      expect(existsSync(join(cwd, '.tangle'))).toBe(false)
+      expect(launch!.args.filter(arg => arg === '--append-system-prompt')).toHaveLength(1)
+      expect(launch!.args[launch!.args.indexOf('--append-system-prompt') + 1]).toContain('Profile instructions.')
       expect(launch!.args.slice(launch!.args.indexOf('--setting-sources'), launch!.args.indexOf('--setting-sources') + 2))
         .toEqual(['--setting-sources', 'project,local'])
       expect(launch!.args).toContain('--strict-mcp-config')

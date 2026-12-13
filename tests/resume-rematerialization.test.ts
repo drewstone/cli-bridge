@@ -1,14 +1,8 @@
-/**
- * Resume re-materialization — a session's second turn re-applies the same
- * workspace plan into the cwd the agent has been living in. claude-code
- * stores session memory in CLAUDE.md, so the agent editing that file between
- * turns is normal state. The session's recorded workspacePlanDigest, not the
- * current file bytes, decides whether re-application is a no-op.
- */
 import { describe, it, expect, afterEach } from 'vitest'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { applyWorkspacePlan, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import type { AgentProfile } from '@tangle-network/agent-interface'
 import { provisionProfileWorkspace } from '../src/backends/profile-support.js'
 import type { ChatRequest } from '../src/backends/types.js'
@@ -57,138 +51,81 @@ describe('resume re-materialization', () => {
     for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
 
-  it('re-applies an agent-edited workspace as a no-op when the session digest matches', () => {
-    const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-    // The agent stores session memory in its context file between turns.
-    appendFileSync(join(cwd, 'CLAUDE.md'), '\n- codeword: heliotrope\n')
-
-    const second = provisionProfileWorkspace(
-      request(),
-      sessionFor(cwd, first.workspacePlanDigest),
-      'claude-code',
-      cwd,
-    )
-    expect(second.workspacePlanDigest).toBe(first.workspacePlanDigest)
-    expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')).toContain('codeword: heliotrope')
-  })
-
-  it('materializes fully when the session digest was recorded for a different cwd', () => {
-    const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-
-    const otherCwd = root()
-    const second = provisionProfileWorkspace(
-      request(),
-      sessionFor(cwd, first.workspacePlanDigest),
-      'claude-code',
-      otherCwd,
-    )
-    expect(second.written).toContain('CLAUDE.md')
-    expect(readFileSync(join(otherCwd, 'CLAUDE.md'), 'utf8')).toContain('STANDING BRIEF')
-  })
-
-  // A generated context file carries the materializer's marker, so a changed
-  // plan replaces it instead of stopping the turn (agent-profile-materialize
-  // 0.19.1). The mid-session profile swap itself is refused earlier, at the
-  // session binding (tests/session-profile-binding.test.ts, 409).
-  it('replaces its own generated context file when the plan changes', () => {
-    const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-
-    const swapped: AgentProfile = {
-      ...PROFILE,
-      prompt: { ...PROFILE.prompt, instructions: ['A DIFFERENT BRIEF'] },
-    }
-    const second = provisionProfileWorkspace(
-      request(swapped),
-      sessionFor(cwd, first.workspacePlanDigest, swapped),
-      'claude-code',
-      cwd,
-    )
-    expect(second.workspacePlanDigest).not.toBe(first.workspacePlanDigest)
-    expect(second.written).toContain('CLAUDE.md')
-    const context = readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')
-    expect(context).toContain('A DIFFERENT BRIEF')
-    expect(context).not.toContain('STANDING BRIEF')
-  })
-
-  // agent-profile-materialize 0.25 replaces its generated section under a changed
-  // plan and keeps what the agent appended below it (the agent's memory).
-  it('replaces its generated context under a changed plan and keeps the agent-appended memory', () => {
-    const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-    appendFileSync(join(cwd, 'CLAUDE.md'), '\n- codeword: heliotrope\n')
-
-    const swapped: AgentProfile = {
-      ...PROFILE,
-      prompt: { ...PROFILE.prompt, instructions: ['A DIFFERENT BRIEF'] },
-    }
-    const second = provisionProfileWorkspace(
-      request(swapped),
-      sessionFor(cwd, first.workspacePlanDigest, swapped),
-      'claude-code',
-      cwd,
-    )
-    expect(second.workspacePlanDigest).not.toBe(first.workspacePlanDigest)
-    const context = readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')
-    expect(context).toContain('A DIFFERENT BRIEF')
-    expect(context).not.toContain('STANDING BRIEF')
-    expect(context).toContain('codeword: heliotrope')
-  })
-  // agent-profile-materialize 0.17.1 wrote the context file without the marker,
-  // and its plan digest for PROFILE differs from the 0.19.2 digest, so a session
-  // resumed across that upgrade re-applies the plan. The unmarked file is adopted
-  // once when its body is the planned body, and refused when the agent appended
-  // to it. Measured on a scratch 0.17.1 install (2026-09-06): its CLAUDE.md is the
-  // marked 0.19.2 output without the first line, and this digest is what it
-  // recorded for PROFILE.
-  const DIGEST_0_17_1 = 'sha256:563c4e49848303d4bd8978720c24ff2ac2d054cdd8bde233b320fe17fe4701d6'
-  const MARKER_PREFIX = '<!-- tangle-agent-profile-materialize:'
-  const stripMarker = (cwd: string): void => {
-    const path = join(cwd, 'CLAUDE.md')
-    const marked = readFileSync(path, 'utf8')
-    if (!marked.startsWith(MARKER_PREFIX)) throw new Error('turn 1 wrote an unmarked context file')
-    writeFileSync(path, marked.slice(marked.indexOf('\n') + 1))
+  const provision = (cwd: string, profile = PROFILE, retained: SessionRecord | null = null) => {
+    const plan = provisionProfileWorkspace(request(profile), retained, 'claude-code', cwd)
+    try {
+      if (!plan.workspacePlanDigest) throw new Error('Missing Claude workspace plan receipt')
+      const projectFile = plan.written.includes('CLAUDE.md')
+      expect(plan.systemPrompt).toBe(PROFILE.prompt!.systemPrompt)
+      return { digest: plan.workspacePlanDigest, addition: plan.appendSystemPrompt, projectFile }
+    } finally { plan.cleanup?.() }
   }
 
-  it('adopts an unmarked 0.17.1 context file once when its body matches the new plan', () => {
+  it('delivers the brief on every resume, including a different checkout, without creating a project file', () => {
     const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-    expect(first.workspacePlanDigest).not.toBe(DIGEST_0_17_1)
-    stripMarker(cwd)
-    expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8').startsWith('STANDING BRIEF')).toBe(true)
-
-    const second = provisionProfileWorkspace(
-      request(),
-      sessionFor(cwd, DIGEST_0_17_1),
-      'claude-code',
-      cwd,
-    )
-    expect(second.workspacePlanDigest).toBe(first.workspacePlanDigest)
-    expect(second.written).toContain('CLAUDE.md')
-    expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8').startsWith(MARKER_PREFIX)).toBe(true)
-  })
-
-  it('refuses an unmarked 0.17.1 context file that the agent edited', () => {
-    const cwd = root()
-    const first = provisionProfileWorkspace(request(), null, 'claude-code', cwd)
-    if (!first.workspacePlanDigest) throw new Error('turn 1 produced no plan digest')
-    stripMarker(cwd)
-    appendFileSync(join(cwd, 'CLAUDE.md'), '\n- codeword: heliotrope\n')
-
-    let message = ''
-    try {
-      provisionProfileWorkspace(request(), sessionFor(cwd, DIGEST_0_17_1), 'claude-code', cwd)
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error)
+    const first = provision(cwd)
+    expect(first.projectFile).toBe(false)
+    expect(first.addition).toContain('STANDING BRIEF')
+    const retained = sessionFor(cwd, first.digest)
+    for (const target of [cwd, root()]) {
+      expect(provision(target, PROFILE, retained)).toEqual(first)
+      expect(existsSync(join(target, 'CLAUDE.md'))).toBe(false)
     }
-    expect(message).toContain('Refusing to replace existing workspace file: CLAUDE.md')
-    expect(readFileSync(join(cwd, 'CLAUDE.md'), 'utf8')).toContain('codeword: heliotrope')
   })
+
+  it('changes the native brief without replacing the project instructions or appended memory', () => {
+    const cwd = root()
+    const path = join(cwd, 'CLAUDE.md')
+    writeFileSync(path, '@AGENTS.md\n')
+    const first = provision(cwd)
+    appendFileSync(path, '- codeword: heliotrope\n')
+    const original = '@AGENTS.md\n- codeword: heliotrope\n'
+    expect(provision(cwd, PROFILE, sessionFor(cwd, first.digest))).toEqual(first)
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    const swapped = { ...PROFILE, prompt: { ...PROFILE.prompt, instructions: ['A DIFFERENT BRIEF'] } }
+    const next = provision(cwd, swapped, sessionFor(cwd, first.digest, swapped))
+    expect(next.projectFile).toBe(false)
+    expect(next.digest).not.toBe(first.digest)
+    expect(next.addition).toContain('A DIFFERENT BRIEF')
+    expect(next.addition).not.toContain('STANDING BRIEF')
+    expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+
+  it('resumes an exact file-based plan only in the original checkout and preserves its memory', () => {
+    const cwd = root()
+    const legacy = materializeProfile(PROFILE, 'claude-code', { skip: ['mcp'] })
+    const old = applyWorkspacePlan(legacy, cwd)
+    const path = join(cwd, 'CLAUDE.md')
+    appendFileSync(path, '- codeword: heliotrope\n')
+    const original = readFileSync(path, 'utf8')
+    expect(original).toContain('STANDING BRIEF')
+    const retained = sessionFor(cwd, old.workspacePlanDigest)
+    const same = provision(cwd, PROFILE, retained)
+    expect(same.projectFile).toBe(true)
+    expect(same.digest).toBe(old.workspacePlanDigest)
+    expect(same.addition ?? '').not.toContain('STANDING BRIEF')
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    const other = root()
+    const fresh = provision(other, PROFILE, retained)
+    expect(fresh.projectFile).toBe(false)
+    expect(fresh.digest).not.toBe(same.digest)
+    expect(fresh.addition).toContain('STANDING BRIEF')
+    expect(existsSync(join(other, 'CLAUDE.md'))).toBe(false)
+  })
+
+  // The 0.17.1 materializer did not mark its output. A body match alone cannot establish ownership.
+  const digest017 = 'sha256:563c4e49848303d4bd8978720c24ff2ac2d054cdd8bde233b320fe17fe4701d6'
+  it.each(['STANDING BRIEF\n', 'STANDING BRIEF\n- codeword: heliotrope\n'])(
+    'preserves an unmarked pre-upgrade file byte-for-byte (%#)',
+    (body) => {
+      const cwd = root()
+      const path = join(cwd, 'CLAUDE.md')
+      writeFileSync(path, body)
+      const resumed = provision(cwd, PROFILE, sessionFor(cwd, digest017))
+      expect(resumed.projectFile).toBe(false)
+      expect(resumed.digest).not.toBe(digest017)
+      expect(resumed.addition).toContain('STANDING BRIEF')
+      expect(readFileSync(path, 'utf8')).toBe(body)
+    },
+  )
 })

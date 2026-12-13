@@ -1,19 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
 import {
   agentOutputSchema,
   canonicalCandidateDigest,
-  nativeReasoningControl,
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { ClaudeNativeSession } from './claude-native-session.js'
 import type { ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
-import { admitNativeSubscription, profileExecutionIdentity, provisionProfileWorkspace,
-  resolveRequestedReasoningEffort } from './profile-support.js'
-import { resolveMcpServers, writeMcpConfigFile } from './profile-mcp.js'
-import { registerJailReadable } from '../jail/index.js'
+import { admitNativeSubscription } from './profile-support.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertModeSupported } from '../modes.js'
@@ -52,15 +47,12 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     if (schemaArg !== undefined && Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
       throw new BackendError('Claude outputSchema exceeds the native argument limit', 'not_configured')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
-    const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
-    const provisioned = provisionProfileWorkspace(req, session, 'claude-code', cwd,
-      profileExecutionIdentity(req, session, 'claude-code', effort))
-    const mcp = writeMcpConfigFile(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }), req.session_id)
+    const launch = this.prepareLaunch(req, session, cwd)
     let spawned: Awaited<ReturnType<Spawner>> | null = null
     try {
-      if (mcp) registerJailReadable(req.jailSpec, dirname(mcp.configPath))
-      const args = this.buildArgs(req, session, mode, mcp, {
-        profilePrompt: { systemPrompt: provisioned.systemPrompt, appendSystemPrompt: provisioned.appendSystemPrompt },
+      const provisioned = launch.profile
+      const args = this.buildArgs(req, session, mode, launch.mcp, {
+        profilePrompt: provisioned, promptFile: launch.promptFile,
         retained: true,
       })
       if (schemaArg !== undefined) args.push('--json-schema', schemaArg)
@@ -85,7 +77,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
       const native = new ClaudeNativeSession(spawned, this.nativeCapabilities(), providerSessionId,
         this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : 0,
-        () => mcp?.cleanup(), schema === undefined ? undefined : canonicalCandidateDigest(schema))
+        launch.cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema))
       return Object.assign(native, {
         // A later turn reuses this process, so it re-presents the launch that was admitted.
         async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
@@ -94,8 +86,9 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         },
       })
     } catch (error) {
-      if (spawned) await terminateSpawned(spawned).finally(() => spawned?.release())
-      mcp?.cleanup()
+      try {
+        if (spawned) await terminateSpawned(spawned).finally(() => spawned?.release())
+      } finally { launch.cleanup() }
       throw error
     }
   }

@@ -177,8 +177,8 @@ importers:
         specifier: 5.10.35
         version: 5.10.35
       '@tangle-network/agent-profile-materialize':
-        specifier: 1.1.437
-        version: 1.1.437(@tangle-network/agent-interface@5.10.35)
+        specifier: 1.1.444
+        version: 1.1.444(@tangle-network/agent-interface@5.10.35)
       '@tangle-network/agent-trace-contract':
         specifier: ^2.1.0
         version: 2.1.0
@@ -618,8 +618,8 @@ packages:
     peerDependencies:
       '@tangle-network/agent-interface': 5.10.35
 
-  '@tangle-network/agent-profile-materialize@1.1.437':
-    resolution: {integrity: sha512-ckg/KH3g4EpPW+xw0cil1lJmOp5t/6JQuwhySBUYoehATIXzgQWQydLQUIBpCBxTny1oFLF4k9LFfKXTuLqDcw==}
+  '@tangle-network/agent-profile-materialize@1.1.444':
+    resolution: {integrity: sha512-ks4ZBYNIp5MHJCfWa6Rn7B47II/yydUSx7M8TgbMXe6tC2nRJptHB0lhmJ+WRVxcKDTF8uXIwP90UPG0vxMx2A==}
     peerDependencies:
       '@tangle-network/agent-interface': 5.10.35
 
@@ -1845,7 +1845,7 @@ snapshots:
     dependencies:
       '@tangle-network/agent-interface': 5.10.35
 
-  '@tangle-network/agent-profile-materialize@1.1.437(@tangle-network/agent-interface@5.10.35)':
+  '@tangle-network/agent-profile-materialize@1.1.444(@tangle-network/agent-interface@5.10.35)':
     dependencies:
       '@tangle-network/agent-interface': 5.10.35
 
