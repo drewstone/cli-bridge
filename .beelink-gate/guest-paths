@@ -1,3 +1,2 @@
 # An unrecognized change selects the full suite. Only the first shard runs the Git grant checks.
-# guest-size first-shard --mem 2G --cpus 2
 test:affected * first-shard

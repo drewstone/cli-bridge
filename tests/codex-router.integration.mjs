@@ -1,8 +1,10 @@
 // Real-codex integration: CodexBackend + hostSpawner + the pinned codex binary
 // against a loopback fake Router. Records only request shape facts, never header values.
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 
@@ -34,6 +36,9 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const savedRouterUrl = process.env.CODEX_TANGLE_ROUTER_URL
   const savedKey = process.env.TANGLE_API_KEY
+  const savedHome = process.env.CODEX_HOME
+  const home = await mkdtemp(join(tmpdir(), 'bridge-codex-router-'))
+  process.env.CODEX_HOME = home
   process.env.CODEX_TANGLE_ROUTER_URL = `http://127.0.0.1:${server.address().port}/v1`
   process.env.TANGLE_API_KEY = 'test-tangle-key'
   t.after(() => {
@@ -41,6 +46,9 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     else process.env.CODEX_TANGLE_ROUTER_URL = savedRouterUrl
     if (savedKey === undefined) delete process.env.TANGLE_API_KEY
     else process.env.TANGLE_API_KEY = savedKey
+    if (savedHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = savedHome
+    return rm(home, { recursive: true, force: true })
   })
 
   const backend = new CodexBackend({ bin: nativeCodex, timeoutMs: 60_000, spawner: hostSpawner })
