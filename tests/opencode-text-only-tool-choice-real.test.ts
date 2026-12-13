@@ -68,6 +68,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 interface Recorded {
   auth: string
   tools: string[]
+  system: string
+  conversation: string
 }
 
 describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
@@ -83,9 +85,17 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
       let body = ''
       req.on('data', (data: Buffer) => { body += data.toString('utf8') })
       req.on('end', () => {
-        const request = JSON.parse(body) as { tools?: Array<{ function?: { name?: string } }> }
+        const request = JSON.parse(body) as {
+          tools?: Array<{ function?: { name?: string } }>
+          messages: Array<{ role: string; content: unknown }>
+        }
+        const text = (system: boolean) => request.messages
+          .filter((m) => (m.role === 'system') === system)
+          .map((m) => typeof m.content === 'string' ? m.content : JSON.stringify(m.content))
+          .join('\n')
         recorded.push({
           auth: String(req.headers.authorization ?? ''),
+          system: text(true), conversation: text(false),
           tools: (request.tools ?? []).map((tool) => String(tool.function?.name ?? '')),
         })
         res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -132,14 +142,24 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
     return apiKey
   }
 
-  it('keeps a retained correction text-only between two normal turns in the same native session', async () => {
-    const provider = 'retained-control'
+  const replacement = 'Use the editor brief REPLACE-7542.'
+  const addition = 'Keep the release note APPEND-0931.'
+  const instruction = 'Check evidence GUIDANCE-8137.'
+  const prompts = [
+    { name: 'control', replace: false, append: false },
+    { name: 'replacement', replace: true, append: false },
+    { name: 'append', replace: false, append: true },
+    { name: 'combined', replace: true, append: true },
+  ]
+  const cases = prompts.flatMap((shape) => ['run', 'retained'].map((mode) => ({ ...shape, mode })))
+  it.each(cases)('keeps $name profile prompts and tool scope across $mode turns', async ({ name, replace, append, mode }) => {
+    const provider = `profile-${name}-${mode}`
     const key = providerConfig(provider, { enabled_providers: [provider], agent: { title: { disable: true } } })
     const model = `opencode/${provider}/m`
     const cwd = mkdtempSync(join(scratch, 'retained-'))
     const bridge = await startServer({
       config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: key, BRIDGE_TRACE: 'off',
-        BRIDGE_DATA_DIR: join(scratch, 'bridge'), BRIDGE_BACKENDS: 'opencode', OPENCODE_BIN: BIN }), port: 0 },
+        BRIDGE_DATA_DIR: join(scratch, provider), BRIDGE_BACKENDS: 'opencode', OPENCODE_BIN: BIN }), port: 0 },
       cwd, quiet: true, handleSignals: false,
     })
     const call = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
@@ -148,45 +168,84 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       })
-    const session = '/v1/sessions/retained-tools'
+    const session = `/v1/sessions/${provider}`
+    const profile = name === 'control' ? {} : {
+      agent_profile: {
+        name: 'editor', harness: 'opencode',
+        prompt: {
+          ...(replace ? { systemPrompt: replacement } : {}),
+          ...(append ? { appendSystemPrompt: addition } : {}),
+          instructions: [instruction],
+        },
+        tools: { webfetch: false },
+      },
+    }
+    const chat = async (message: string, options: Record<string, unknown>) => {
+      const res = await call('/v1/chat/completions', { model, cwd, messages: [{ role: 'user', content: message }], ...options })
+      expect(res.ok, await res.text()).toBe(true)
+    }
     try {
-      const endpoint = `/v1/capabilities?model=${encodeURIComponent(model)}`
-      const controls = async (headers?: Record<string, string>) => {
-        const response = await call(endpoint, undefined, headers)
-        expect(response.ok).toBe(true)
-        return (await response.json() as { retainedControl: { toolChoiceNone?: true } }).retainedControl
-      }
-      expect((await controls()).toolChoiceNone).toBeUndefined()
-      expect((await controls({ 'X-Tangle-Tool-Choice': 'none' })).toolChoiceNone).toBe(true)
-      const created = await call('/v1/sessions', { id: 'retained-tools', model, cwd })
-      expect(created.ok, await created.text()).toBe(true)
+      // Measure this installed runner's stock system prompt on the same provider and model.
+      const before = recorded.length
+      await chat('Reply to the control.', {})
+      const control = recorded.slice(before).find((r) => r.tools.includes('bash'))
+      const stock = control!.system.slice(0, 96)
+      expect(stock).toHaveLength(96)
       const nativeSessions = new Set<string>()
+      if (mode === 'retained') {
+        const endpoint = `/v1/capabilities?model=${encodeURIComponent(model)}`
+        const controls = async (headers?: Record<string, string>) => {
+          const response = await call(endpoint, undefined, headers)
+          expect(response.ok).toBe(true)
+          return (await response.json() as { retainedControl: { toolChoiceNone?: true } }).retainedControl
+        }
+        expect((await controls()).toolChoiceNone).toBeUndefined()
+        expect((await controls({ 'X-Tangle-Tool-Choice': 'none' })).toolChoiceNone).toBe(true)
+        const created = await call('/v1/sessions', { id: provider, model, cwd, ...profile })
+        expect(created.ok, await created.text()).toBe(true)
+      }
       for (const phase of ['before', 'correction', 'after']) {
-        const input = { run_id: `retained-${phase}`, message: `Reply to ${phase}` }
+        const input = { run_id: `${provider}-${phase}`, message: `Reply to ${phase} ${provider}.` }
         const start = recorded.length
-        const res = await call(`${session}/turns`, { ...input, ...(phase === 'correction' ? { tool_choice: 'none' } : {}) })
-        expect(res.ok, await res.text()).toBe(true)
-        await expect.poll(async () => {
-          const run = await (await call(`/v1/runs/${input.run_id}`)).json() as { terminal: boolean; status: string }
-          return run.terminal ? run.status : 'running'
-        }, { timeout: 45_000, interval: 100 }).toBe('done')
-        const current = await (await call(session)).json() as { internal_session_id: string }
-        expect(current.internal_session_id).toEqual(expect.any(String))
-        nativeSessions.add(current.internal_session_id)
-        const requests = recorded.slice(start).filter((r) => r.auth === `Bearer ${key}`)
-        expect(requests.length).toBeGreaterThan(0)
-        const tools = requests.flatMap((r) => r.tools)
-        if (phase === 'correction') {
-          expect(tools).toEqual([])
-          // Replaying the same durable identity without its tool restriction must conflict.
-          expect((await call(`${session}/turns`, input)).status).toBe(409)
+        const tools = phase === 'correction' ? { tool_choice: 'none' } : {}
+        if (mode === 'run') {
+          await chat(input.message, { session_id: provider, ...profile, ...tools })
         } else {
-          expect(tools).toContain('bash')
+          const res = await call(`${session}/turns`, { ...input, ...tools })
+          expect(res.ok, await res.text()).toBe(true)
+          await expect.poll(async () => {
+            const run = await (await call(`/v1/runs/${input.run_id}`)).json() as { terminal: boolean; status: string }
+            return run.terminal ? run.status : 'running'
+          }, { timeout: 45_000, interval: 100 }).toBe('done')
+          const current = await (await call(session)).json() as { internal_session_id: string }
+          expect(current.internal_session_id).toEqual(expect.any(String))
+          nativeSessions.add(current.internal_session_id)
+          // Replaying the same durable identity without its tool restriction must conflict.
+          if (phase === 'correction') expect((await call(`${session}/turns`, input)).status).toBe(409)
+        }
+        const requests = recorded.slice(start)
+        expect(requests).toHaveLength(1)
+        const [turn] = requests
+        expect(turn!.auth).toBe(`Bearer ${key}`)
+        expect(turn!.conversation.includes(`Reply to before ${provider}.`)).toBe(true)
+        expect(turn!.conversation.includes(input.message)).toBe(true)
+        expect(turn!.system.includes(stock)).toBe(!replace)
+        const expected = [replace && replacement, append && addition, name !== 'control' && instruction]
+        for (const marker of [replacement, addition, instruction]) {
+          expect(turn!.system.split(marker).length - 1).toBe(Number(expected.includes(marker)))
+          expect(turn!.conversation.includes(marker)).toBe(false)
+        }
+        const offsets = expected.flatMap((marker) => marker ? [turn!.system.indexOf(marker)] : [])
+        expect(offsets).toEqual([...offsets].sort((a, b) => a - b))
+        if (phase === 'correction') expect(turn!.tools).toEqual([])
+        else {
+          expect(turn!.tools).toContain('bash')
+          if (name !== 'control') expect(turn!.tools).not.toContain('webfetch')
         }
       }
-      expect(nativeSessions.size).toBe(1)
+      if (mode === 'retained') expect(nativeSessions.size).toBe(1)
     } finally {
-      await call(`${session}/close`, {}).catch(() => {})
+      if (mode === 'retained') await call(`${session}/close`, {}).catch(() => {})
       await bridge.close()
     }
   }, 180_000)
