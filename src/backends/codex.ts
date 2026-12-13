@@ -391,7 +391,11 @@ export class CodexBackend implements NativeSessionBackend {
           if (type === 'item.started') watch.openTools.set(toolCall.id, toolCall.name)
           else {
             watch.openTools.delete(toolCall.id)
-            yield { tool_results: [toolResult(toolCall.id, toolCall.name, failed, codexToolOutput(item))] }
+            const result = toolResult(toolCall.id, toolCall.name, failed, codexToolOutput(item))
+            if (tool === 'command_execution' && typeof item.exit_code === 'number' && Number.isSafeInteger(item.exit_code)) {
+              result.exit_code = item.exit_code
+            }
+            yield { tool_results: [result] }
           }
           continue
         }
