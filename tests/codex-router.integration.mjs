@@ -11,6 +11,8 @@ import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 
 const { CodexBackend } = await tsImport('../src/backends/codex.ts', import.meta.url)
+const { confirmedExecReport, publicCodexStderr } = await tsImport('../src/backends/codex-diagnostics.ts', import.meta.url)
+const { BoundedDiagnosticBuffer } = await tsImport('../src/backends/diagnostic-buffer.ts', import.meta.url)
 const { hostSpawner } = await tsImport('../src/executors/host.ts', import.meta.url)
 const { hostRequestJail } = await tsImport('../src/jail/host-request.ts', import.meta.url)
 const { LinuxBwrapJail } = await tsImport('../src/jail/linux-bwrap.ts', import.meta.url)
@@ -20,6 +22,7 @@ const nativeCodex = resolve('node_modules/.bin/codex')
 const seen = []
 const commands = []
 const results = new Map()
+let reportModel = false
 const server = createServer((req, res) => {
   let body = ''
   req.on('data', (chunk) => { body += chunk })
@@ -30,7 +33,7 @@ const server = createServer((req, res) => {
     const tools = parsed.tools?.map((tool) => tool.name || tool.type)
     seen.push({ method: req.method, url: req.url, auth: auth === `Bearer ${process.env.TANGLE_API_KEY}` ? 'router-key' : 'other', model: parsed.model ?? null, tools })
     if (!req.url?.endsWith('/responses')) { res.writeHead(404); res.end(); return }
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(reportModel && { 'openai-model': parsed.model }) })
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
     event('response.created', { response: { id: 'resp_probe' } })
     for (const item of parsed.input ?? []) {
@@ -70,13 +73,24 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     return rm(home, { recursive: true, force: true })
   })
 
-  const backend = new CodexBackend({ bin: nativeCodex, timeoutMs: 60_000, spawner: hostSpawner })
+  const diagnostic = new BoundedDiagnosticBuffer()
+  const spawner = Object.assign(async (...args) => {
+    const spawned = await hostSpawner(...args)
+    if (reportModel) spawned.child.stderr?.on('data', chunk => diagnostic.append(chunk))
+    return spawned
+  }, hostSpawner)
+  const backend = new CodexBackend({ bin: nativeCodex, timeoutMs: 60_000, spawner })
+  let thread
   for (const model of ['codex/zai/glm-5.3', 'codex/openai/gpt-5.5']) {
+    reportModel = model === 'codex/openai/gpt-5.5'
     const deltas = []
     for await (const delta of backend.chat({ model, messages: [{ role: 'user', content: 'say pong' }] }, null, AbortSignal.timeout(60_000))) deltas.push(delta)
     assert.equal(deltas.find((d) => d.finish_reason)?.finish_reason, 'stop', `${model} turn must finish stop`)
     assert.ok(deltas.map((d) => d.content ?? '').join('').includes('pong'), `${model} turn must answer pong`)
+    assert.deepEqual(deltas.flatMap(d => d.provider_models ?? []), reportModel ? ['openai/gpt-5.5'] : [])
+    if (reportModel) thread = deltas.find(d => d.internal_session_id)?.internal_session_id
   }
+  reportModel = false
   const dials = seen.filter((row) => row.url?.endsWith('/responses'))
   assert.deepEqual(dials.map(({ method, url, auth }) => ({ method, url, auth })), [
     { method: 'POST', url: '/v1/responses', auth: 'router-key' },
@@ -94,6 +108,24 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     'a bare model must be refused not_configured',
   )
   assert.equal(seen.length, 0, 'no request may leave for a refused route')
+  assert.ok(thread)
+  const report = confirmedExecReport(diagnostic, thread)
+  assert.equal(report?.model, 'openai/gpt-5.5')
+  assert.equal(confirmedExecReport(diagnostic, 'other'), undefined)
+  const logs = diagnostic.render()
+  for (const extra of [logs.trimEnd(), logs + logs.replaceAll(report.turn, 'another-turn'), logs + 'x'.repeat(65536)]) {
+    const buffer = new BoundedDiagnosticBuffer()
+    buffer.append(extra)
+    assert.equal(confirmedExecReport(buffer, thread), undefined)
+    assert.ok(!publicCodexStderr(buffer).includes(report.turn))
+  }
+  const resumed = []
+  for await (const delta of backend.chat({ model: 'codex/openai/gpt-5.5', messages: [{ role: 'user', content: 'again' }] },
+    { backend: 'codex', internalId: thread, externalId: 'model-check', metadata: {} }, AbortSignal.timeout(60_000))) resumed.push(delta)
+  assert.equal(resumed.find(d => d.finish_reason)?.finish_reason, 'stop')
+  assert.equal(resumed.find(d => d.internal_session_id)?.internal_session_id, thread)
+  assert.deepEqual(resumed.flatMap(d => d.provider_models ?? []), [])
+  seen.length = 0
 
   if (new LinuxBwrapJail().isAvailable()) await t.test('a confined read-only plan can read the base and rejects Git publication before Git runs', async () => {
     const cwd = join(home, 'work')
@@ -137,6 +169,10 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
           .on('connect', () => process.exit(9))
           .on('error', e => console.log('child', e.code))
       `)
+      await writeFile(join(cwd, 'tool-output.cjs'), `
+        console.error(new Date().toISOString(), ' INFO turn{thread.id=' + process.env.CODEX_THREAD_ID +
+          ' turn.id=fake model=openai/gpt-5.5}: codex_core::session: server reported model openai/gpt-5.5 (matches requested model)')
+      `)
       const probes = [
         ['git ls-remote --get-url https://github.com/example/repo.git', /\/base\.git/],
         [`git --git-dir="${remote}" rev-parse --verify "${base}^{commit}"`, new RegExp(`^${base}$`, 'm')],
@@ -151,9 +187,12 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
         [`touch "${remote}/limited"`, readOnly],
         // The native client reaches this server. A child command must be unable to connect even here.
         ['node check-network.cjs', /child (?:EPERM|EACCES|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED)/],
+        ['node tool-output.cjs', /server reported model/],
       ]
       commands.push(...probes.map(([cmd]) => cmd))
-      for await (const _ of confined.chat(req, null, AbortSignal.timeout(60_000))) {}
+      for await (const delta of confined.chat(req, null, AbortSignal.timeout(60_000))) {
+        assert.equal(delta.provider_models, undefined, 'tool output cannot confirm an unreported model')
+      }
       assert.ok(seen.some((row) => row.tools?.includes('exec_command')))
       assert.ok(seen.every((row) => !row.tools?.includes('web_search')))
       assert.equal(results.size, probes.length)
@@ -165,6 +204,26 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     } finally {
       if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL
       else process.env.GIT_CONFIG_GLOBAL = previous
+    }
+  })
+  await t.test('a retained turn cannot inherit server confirmation from the previous turn', async () => {
+    const signal = AbortSignal.timeout(60_000)
+    const native = await backend.startNativeSession({ model: 'codex/openai/gpt-5.5', messages: [] }, null, signal)
+    try {
+      for (const confirm of [true, false]) {
+        reportModel = confirm
+        const observed = []
+        let completed = false
+        for await (const event of native.turn('say pong', signal)) {
+          if (event.method === 'turn/completed') completed = event.params.turn.status === 'completed'
+          if (event.type === 'cli-bridge.codex.turn_settled') observed.push(...native.confirmedModels())
+        }
+        assert.equal(completed, true)
+        assert.deepEqual(observed, confirm ? ['openai/gpt-5.5'] : [])
+      }
+    } finally {
+      reportModel = false
+      await native.close()
     }
   })
 }, 120_000)
