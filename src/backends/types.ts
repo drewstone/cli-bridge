@@ -539,6 +539,8 @@ export interface ChatDelta {
     id: string
     name: string
     status: 'completed' | 'error'
+    /** Native process exit code, omitted when the harness reported only a status. */
+    exit_code?: number
     /** The tool's output on completion, as the harness rendered it for the model. */
     output?: string
     /** The harness's error text when `status` is `error`. */

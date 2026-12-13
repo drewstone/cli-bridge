@@ -141,6 +141,8 @@ function nativeEvents(harness: Harness, finalText: string, terminal: boolean, re
     ...(reroute ? [rerouted, rerouted] : []),
     { type: 'item.completed', item: { id: 'progress', type: 'agent_message', text: progress } },
     { type: 'item.completed', item: { id: 'command', type: 'command_execution', command: 'echo protocol-fixture', status: 'completed', exit_code: 0 } },
+    { type: 'item.completed', item: { id: 'failed', type: 'command_execution', command: 'exit 127', status: 'failed', exit_code: 127, aggregated_output: '' } },
+    { type: 'item.completed', item: { id: 'cancelled', type: 'command_execution', command: 'long-running', status: 'failed', exit_code: null } },
     { type: 'item.completed', item: {
       id: 'mcp', type: 'mcp_tool_call', server: 'fixture', tool: 'lookup', arguments: { key: 'fixture' }, status: 'completed',
       result: {
@@ -328,9 +330,11 @@ describe('native harness terminal result followed by actual process exit', () =>
               .toEqual([{ id: 'toolu_fixture', name: 'Bash', status: 'error', error: 'exit 1' }])
             if (harness === 'codex') {
               expect(deltas.flatMap((delta) => delta.tool_calls ?? []).map((call) => call.name))
-                .toEqual(['bash', 'fixture_lookup', 'apply_patch', 'websearch'])
+                .toEqual(['bash', 'bash', 'bash', 'fixture_lookup', 'apply_patch', 'websearch'])
               expect(deltas.flatMap((delta) => delta.tool_results ?? [])).toEqual([
-                { id: 'command', name: 'bash', status: 'completed' },
+                { id: 'command', name: 'bash', status: 'completed', exit_code: 0 },
+                { id: 'failed', name: 'bash', status: 'error', exit_code: 127 },
+                { id: 'cancelled', name: 'bash', status: 'error' },
                 { id: 'mcp', name: 'fixture_lookup', status: 'completed', output: '{"page":9,"accessToken":"<redacted>"}' },
                 { id: 'patch', name: 'apply_patch', status: 'completed', output: '{"changes":[{"path":"report.md","kind":"add"}]}' },
                 { id: 'search', name: 'websearch', status: 'completed' },
