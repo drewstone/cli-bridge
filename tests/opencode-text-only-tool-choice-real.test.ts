@@ -24,6 +24,8 @@
  * provider, no credentials, invented input only. Skipped when the binary is
  * absent, and by CLI_BRIDGE_SKIP_REAL_OPENCODE=1.
  */
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer, type Server } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
@@ -32,6 +34,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
 import { OpencodeBackend } from '../src/backends/opencode.js'
+import { startScopedInferenceProxy } from '../src/backends/pi-inference-transport.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 import { hostSpawner } from '../src/executors/host.js'
@@ -66,6 +69,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 `
 
 interface Recorded {
+  receivedAt: number
   auth: string
   tools: string[]
   system: string
@@ -94,11 +98,21 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
           .map((m) => typeof m.content === 'string' ? m.content : JSON.stringify(m.content))
           .join('\n')
         recorded.push({
+          receivedAt: Date.now(),
           auth: String(req.headers.authorization ?? ''),
           system: text(true), conversation: text(false),
           tools: (request.tools ?? []).map((tool) => String(tool.function?.name ?? '')),
         })
+        if (request.messages[0]?.content === 'Rate-limit this request.') {
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' })
+          res.end(JSON.stringify({ error: { code: '1302', message: 'Rate limit reached for requests' } }))
+          return
+        }
         res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (request.messages[0]?.content === 'Keep this probe streaming.') {
+          res.write(`: ${'streaming'.repeat(32)}\n\n`)
+          return
+        }
         res.end(sse([
           chunk({ role: 'assistant', content: 'A textual plan, no host action.' }),
           chunk({}, 'stop'),
@@ -340,6 +354,75 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
       },
     },
   })
+
+  it('coordinates real OpenCode sends across processes only after that funding source hits pressure', async () => {
+    const provider = 'shared-pressure'
+    const key = providerConfig(provider, { enabled_providers: [provider], agent: { title: { disable: true } } })
+    const target = { upstreamBaseUrl: baseURL, upstreamApiKey: key, model: 'm', apiMode: 'openai-completions' as const,
+      maxRequestBytes: 4 * 1024 * 1024, pressureRoot: join(scratch, 'pressure') }
+    const local = await startScopedInferenceProxy(target)
+    const other = await startScopedInferenceProxy({ ...target, upstreamApiKey: 'independent-plan' })
+    type Endpoint = Pick<typeof local, 'localBaseUrl' | 'scopedApiKey'>
+    const post = (proxy: Endpoint, content: string, signal?: AbortSignal) =>
+      fetch(`${proxy.localBaseUrl}/chat/completions`, {
+        method: 'POST', signal, headers: { authorization: `Bearer ${proxy.scopedApiKey}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content }] }),
+      })
+    // A second embedded Bridge. Kill only this child to exercise lease recovery without any cleanup.
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import { startScopedInferenceProxy } from './src/backends/pi-inference-transport.ts'
+      process.on('disconnect', () => process.exit(1))
+      process.once('message', async target => {
+        const { localBaseUrl, scopedApiKey } = await startScopedInferenceProxy(target)
+        process.send({ localBaseUrl, scopedApiKey })
+      })
+    `], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+    const exited = once(child, 'exit')
+    try {
+      const started = once(child, 'message')
+      child.send(target)
+      const [peer] = await Promise.race([started, exited.then(() => { throw new Error('peer exited before admission') })])
+      await (await post(other, 'Healthy request before pressure.')).text()
+      expect(existsSync(target.pressureRoot)).toBe(false)
+      const refused = await post(local, 'Rate-limit this request.')
+      expect(refused.status).toBe(429)
+      expect(refused.headers.get('retry-after')).toBe('1')
+      expect(await refused.json()).toEqual({ error: { code: '1302', message: 'Rate limit reached for requests' } })
+      const open = await post(peer, 'Keep this probe streaming.')
+      expect(open.ok).toBe(true)
+      const [rejected, admitted] = forKey(key)
+      expect(admitted!.receivedAt - rejected!.receivedAt).toBeGreaterThanOrEqual(1_000)
+      const independent = await post(other, 'Use another account.', AbortSignal.timeout(5_000))
+      expect(independent.ok).toBe(true)
+      await independent.text()
+
+      const abort = new AbortController()
+      const cancelled = post(local, 'Cancel before sending.', abort.signal)
+      await expect.poll(() => local.traffic().requests).toBe(2)
+      abort.abort()
+      await expect(cancelled).rejects.toThrow()
+      await expect.poll(() => local.traffic().rejectedRequests).toBe(1)
+
+      const cfg = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT!)
+      cfg.provider[provider].options = { baseURL: local.localBaseUrl, apiKey: local.scopedApiKey }
+      process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(cfg)
+      const resumed = turn({ projectConfig: {}, request: {
+        model: `opencode/${provider}/m`, session_id: 'after-pressure',
+        messages: [{ role: 'user', content: 'Continue after the other process exits.' }],
+      } })
+      await expect.poll(() => local.traffic().requests, { timeout: 60_000 }).toBe(3)
+      expect(local.traffic().generationRequests).toBe(1)
+      child.kill('SIGKILL')
+      await exited
+      expect(finish(await resumed)).toBe('stop')
+      expect(forKey(key).length).toBe(3)
+      expect(forKey(key)[2]!.conversation).toContain('Continue after the other process exits.')
+      expect(local.traffic()).toMatchObject({ generationRequests: 2, rejectedRequests: 1, failedRequests: 0 })
+    } finally {
+      if (!child.killed) child.kill()
+      await Promise.all([exited, local.close(), other.close()])
+    }
+  }, 150_000)
 
   it('keeps an ordinary request on its native coding tools and project MCP, completing normally', async () => {
     const key = providerConfig('probe-ordinary')
