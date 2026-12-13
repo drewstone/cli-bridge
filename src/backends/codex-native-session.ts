@@ -98,6 +98,33 @@ export class CodexNativeSession implements NativeSession {
   }
 
   providerSessionId(): string | null { return this.threadId }
+  /**
+   * Codex core emits this INFO event only for a matching ServerModel response header.
+   * The turn span alone records the configured model. Never read tool output, user text,
+   * the rollout, or another turn's diagnostics as evidence that the server returned it.
+   */
+  confirmedModels(): string[] {
+    const turn = this.turnState
+    if (!this.threadId || !turn?.settling || !turn.turnId) return []
+    const models = new Set<string>()
+    const logs = this.life.stderr.render().split('\n')
+    logs.pop()
+    for (const line of logs) {
+      if (!line.includes('server reported model')) continue
+      let event: Record<string, unknown> | undefined
+      try { event = record(JSON.parse(line)) } catch { continue }
+      if (event?.level !== 'INFO' || event.target !== 'codex_core::session' || !Array.isArray(event.spans)) continue
+      const message = stringField(record(event.fields)?.message)
+      const reported = message && /^server reported model (\S+) \(matches requested model\)$/u.exec(message)?.[1]
+      if (!reported) continue
+      const span = event.spans.map(record).reverse().find(s => s?.name === 'turn')
+      if (span?.['thread.id'] === this.threadId && span['turn.id'] === turn.turnId && span.model === reported) {
+        models.add(reported)
+      }
+    }
+    return [...models]
+  }
+
   isClosed(): boolean { return this.life.closed }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }

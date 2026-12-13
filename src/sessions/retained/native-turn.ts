@@ -835,7 +835,10 @@ function codexStep(
     return { type: 'warning', code: 'unsupported_interaction', message: 'Codex asked an approval cli-bridge cannot publish; it was declined' }
   }
   return (event) => {
-    if (event.type === CODEX_TURN_SETTLED) return [settledStatus(failure)]
+    if (event.type === CODEX_TURN_SETTLED) {
+      const confirmed = native.confirmedModels().filter(model => !models.has(model))
+      return [...confirmed.map(model => raw({ type: 'raw', data: { model, provider_models: [model] } })), settledStatus(failure)]
+    }
     if (event.type === 'warning') {
       return [{ type: 'warning', code: 'unsupported_interaction', message: `Codex sent ${String(event.method)}, which cli-bridge does not answer; it was refused` }]
     }
@@ -902,7 +905,7 @@ function codexStep(
       }, undefined))]
     }
     if (method === 'model/rerouted') {
-      // Codex names the served model only when it differs from the request, as on the one-shot path.
+      // Keep reroutes even if an earlier call in this turn also confirmed the original model.
       const model = stringValue(params.toModel)
       if (!model || models.has(model)) return []
       models.add(model)
