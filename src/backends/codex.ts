@@ -1,7 +1,7 @@
 /** Codex native execution and retained context import; cli-bridge owns the JSONL and app-server transports. */
 
 import { withResolvedResources } from '../profile-resources.js'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -516,6 +516,11 @@ export class CodexBackend implements NativeSessionBackend {
     if (req.subscriptionAdmission) launchEnv.CODEX_HOME ??= launchEnv.HOME ? join(launchEnv.HOME, '.codex') : undefined
     // Codex's exec override and thread settings both take precedence over a materialized -c sandbox_mode.
     const readOnly = provisioned.flags.includes('sandbox_mode="read-only"')
+    const rules = provisioned.codexRulesFile
+    if (rules && (!readOnly || !req.jailSpec?.readConfine || !provisioned.workspacePlanDigest)) {
+      provisioned.cleanup?.()
+      throw new BackendError('Codex command denials require a read-only, confined turn', 'capability_denied')
+    }
     if (args[0] === 'exec' && !readOnly) args.push('--dangerously-bypass-approvals-and-sandbox')
     // codex -c is last-wins: the Router route follows the split and profile flags.
     args.push(...provisioned.flags, ...routerArgs)
@@ -584,16 +589,27 @@ export class CodexBackend implements NativeSessionBackend {
     // Seed only an access-only credential into the writable jail home. The
     // source account file is never mounted or promoted from agent-writable state.
     if (req.jailSpec && jailHome) {
+      // A retained thread must resume with its own policy. Never seed a denial into another role's
+      // writable native home, or import the operator's personal rules.
+      const jailRel = rules ? '.codex-' + provisioned.workspacePlanDigest!.slice('sha256:'.length) : '.codex'
       req.jailSpec.authSources = [
         ...(req.jailSpec.authSources ?? []).filter((s) => s.envVar !== 'CODEX_HOME'),
         {
           source: jailHome.homePath,
-          jailRel: '.codex',
+          jailRel,
           mode: 'seed-writable',
           only: ['auth.json', 'config.toml'],
           envVar: 'CODEX_HOME',
         },
       ]
+      if (rules) {
+        req.jailSpec.authSources.push({
+          source: dirname(rules),
+          jailRel: join(jailRel, 'rules'),
+          mode: 'seed-writable',
+          only: [basename(rules)],
+        })
+      }
     }
 
     let spawned: Awaited<ReturnType<Spawner>>
