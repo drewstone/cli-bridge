@@ -38,6 +38,7 @@ import type { CodexCatalogReader, NativeModelFacts } from '../native-catalog.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { confirmedExecReport, publicCodexStderr } from './codex-diagnostics.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth } from './codex-auth.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentCapabilities, type ContextTransferRequest } from '@tangle-network/agent-interface'
@@ -323,7 +324,7 @@ export class CodexBackend implements NativeSessionBackend {
       let sawTerminal = false
       let usage: ChatDelta['usage']
       const servedModels = new Set<string>()
-      let beforeTools: string | null | undefined
+      let beforeTools: ReturnType<typeof confirmedExecReport> | null = undefined
       const publicCalls = new Map<string, number>()
 
       for await (const event of readProcessLines({ child, stdout: child.stdout })) {
@@ -363,7 +364,9 @@ export class CodexBackend implements NativeSessionBackend {
         const tool = item?.type
         if ((type === 'item.started' || type === 'item.completed')
           && (tool === 'command_execution' || tool === 'web_search' || tool === 'file_change' || tool === 'mcp_tool_call')) {
-          if (beforeTools === undefined) beforeTools = confirmedExecModel(stderr, internalSessionId)
+          // Separate pipes can race. If a tool arrives first, leave this attempt
+          // unconfirmed even if a matching diagnostic is delivered later.
+          if (beforeTools === undefined) beforeTools = confirmedExecReport(stderr, internalSessionId) ?? null
           const id = typeof item?.id === 'string' && item.id ? item.id : undefined
           const call = id ? publicCalls.get(id) ?? (watch.lastActivityCall = (watch.lastActivityCall ?? 0) + 1) : undefined
           if (id && call !== undefined) {
@@ -432,14 +435,18 @@ export class CodexBackend implements NativeSessionBackend {
         yield { ...terminalOutcome('codex', sawError, emittedToolCall), internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      await assertSuccessfulHarnessExit(spawned, 'codex', () => stderr.render())
+      await assertSuccessfulHarnessExit(spawned, 'codex', () => publicCodexStderr(stderr))
       if (!sawTerminal)
         throw new BackendError('Codex launch ended without a native terminal event', 'parse_error')
       if (await finishProcess() !== 'stopped')
         throw new BackendError('Codex process termination is unconfirmed', 'upstream')
       if (signal.aborted) throw new BackendError('Codex launch was aborted', 'aborted')
-      const confirmed = beforeTools === undefined ? confirmedExecModel(stderr, internalSessionId) : beforeTools
-      if (confirmed && !servedModels.has(confirmed)) yield { model: confirmed, provider_models: [confirmed] }
+      const confirmed = confirmedExecReport(stderr, internalSessionId)
+      if (confirmed && (!session?.internalId || session.internalId === internalSessionId)
+        && (beforeTools === undefined || beforeTools?.turn === confirmed.turn && beforeTools.model === confirmed.model)
+        && !servedModels.has(confirmed.model)) {
+        yield { model: confirmed.model, provider_models: [confirmed.model] }
+      }
       yield { finish_reason: emittedToolCall ? 'tool_calls' : 'stop', internal_session_id: internalSessionId, ...nativeStore }
     } finally {
       signal.removeEventListener('abort', onAbort)
@@ -628,10 +635,11 @@ export class CodexBackend implements NativeSessionBackend {
       // RPC and exec JSONL name reroutes only. Request Codex core's matching
       // ServerModel events with native turn spans, on the child's separate stderr.
       const retained = command.head[0] === 'app-server'
+      const observe = !launchEnv.RUST_LOG && !launchEnv.LOG_FORMAT
       const finalEnv = {
           ...launchEnv,
-          RUST_LOG: 'error,codex_core::tasks=info,codex_core::session=info,opentelemetry_sdk=off,opentelemetry_otlp=off',
-          ...(retained ? { LOG_FORMAT: 'json' } : {}),
+          ...(observe ? { RUST_LOG: 'error,codex_core::tasks=info,codex_core::session=info,opentelemetry_sdk=off,opentelemetry_otlp=off',
+            ...(retained ? { LOG_FORMAT: 'json' } : {}) } : {}),
           ...(jailHome?.subscription ? {
             OPENAI_API_KEY: undefined,
             OPENAI_BASE_URL: undefined,
@@ -649,7 +657,7 @@ export class CodexBackend implements NativeSessionBackend {
         stdio: command.stdio,
         cwd,
         env: finalEnv,
-        envPassthroughKeys: retained ? ['LOG_FORMAT', 'RUST_LOG'] : ['RUST_LOG'],
+        ...(observe ? { envPassthroughKeys: retained ? ['LOG_FORMAT', 'RUST_LOG'] : ['RUST_LOG'] } : {}),
         ...(externalId ? { sessionId: externalId } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -1026,20 +1034,6 @@ function extractToolCall(
 function extractText(ev: Record<string, unknown>): string | undefined {
   const [message, item, delta] = [asRecord(ev.message), asRecord(ev.item), asRecord(ev.delta)]
   return firstString(ev.text, ev.content, message?.text, message?.content, item?.text, item?.content, delta?.text, delta?.content)
-}
-
-/** Codex core reports this match only on a server-supplied header. A configured
- * model, matching text in the tool stream or a silent provider proves nothing. */
-function confirmedExecModel(stderr: BoundedDiagnosticBuffer, thread: string | undefined): string | null {
-  if (!thread || stderr.totalBytes !== stderr.retainedBytes) return null
-  const logs = stderr.render().split('\n')
-  logs.pop() // Do not trust an incomplete diagnostic.
-  for (const line of logs) {
-    if (!line.includes('server reported model')) continue
-    const report = /^\d{4}-\d\d-\d\dT[\d:.]+Z +INFO .*?turn\{[^{}]*?thread\.id=(\S+) turn\.id=[\w:-]+ model=([^\s}]+)[^{}]*\}.*?codex_core::session: server reported model (\S+) \(matches requested model\)$/u.exec(line)
-    if (report && report[1] === thread && report[2] === report[3]) return report[3] ?? null
-  }
-  return null
 }
 
 /** `codex exec --json` renders ModelReroute as an error item (exec/src/event_processor_with_jsonl_output.rs). */

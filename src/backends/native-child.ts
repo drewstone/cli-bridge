@@ -27,6 +27,8 @@ export interface NativeChildOptions {
   /** Names in errors: `process` for the pipe (`pi RPC`), `session` for the owner (`pi native session`). */
   names: { process: string; session: string }
   onStdout(chunk: string): void
+  /** Restrict diagnostics when a backend also receives private native telemetry on stderr. */
+  publicStderr?(buffer: BoundedDiagnosticBuffer): string
   /** Settle the owner's waiters once the child is closed, before cleanup starts. */
   onEnd(error: Error): void
   cleanup(): void | Promise<void>
@@ -131,7 +133,7 @@ export class NativeChild {
   }
 
   exitError(reason: string): Error {
-    const tail = redactedStderrTail(this.stderr.render())
+    const tail = redactedStderrTail(this.options.publicStderr?.(this.stderr) ?? this.stderr.render())
     return new Error(tail ? `${reason}: ${tail}` : reason)
   }
 

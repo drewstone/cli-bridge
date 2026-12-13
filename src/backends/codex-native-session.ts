@@ -14,6 +14,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { completeCodexLog, publicCodexStderr } from './codex-diagnostics.js'
+import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import {
   canonicalCandidateDigest,
   type AgentEnvironmentCapabilities,
@@ -53,6 +55,7 @@ export interface CodexNativeSessionOptions {
 }
 
 interface TurnState {
+  diagnostics: BoundedDiagnosticBuffer
   /** Codex's id for the running turn, from the `turn/start` answer or `turn/started`, whichever comes first. */
   turnId: string | null
   /** Steer `clientUserMessageId` -> the caller's control operation id. */
@@ -86,6 +89,7 @@ export class CodexNativeSession implements NativeSession {
     this.capabilities = options.capabilities
     this.life = new NativeChild(spawned, {
       names: { process: 'codex app-server', session: 'codex native session' },
+      publicStderr: publicCodexStderr,
       onStdout: (chunk) => this.consume(chunk),
       onEnd: (error) => {
         for (const waiters of [this.readers.splice(0), [...this.requests.values()]])
@@ -95,6 +99,7 @@ export class CodexNativeSession implements NativeSession {
       },
       cleanup: options.cleanup,
     })
+    this.life.child.stderr?.on('data', chunk => this.turnState?.diagnostics.append(chunk))
   }
 
   providerSessionId(): string | null { return this.threadId }
@@ -107,9 +112,9 @@ export class CodexNativeSession implements NativeSession {
     const turn = this.turnState
     if (!this.threadId || !turn?.settling || !turn.turnId) return []
     const models = new Set<string>()
-    const logs = this.life.stderr.render().split('\n')
-    logs.pop()
-    for (const line of logs) {
+    const log = completeCodexLog(turn.diagnostics)
+    if (!log) return []
+    for (const line of log.split('\n')) {
       if (!line.includes('server reported model')) continue
       let event: Record<string, unknown> | undefined
       try { event = record(JSON.parse(line)) } catch { continue }
@@ -147,7 +152,7 @@ export class CodexNativeSession implements NativeSession {
   async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
     if (this.life.closed || !this.threadId) throw new BackendError('codex native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('codex native session already has an active turn', 'upstream')
-    const state: TurnState = { turnId: null, steers: new Map(), settling: false }
+    const state: TurnState = { turnId: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer() }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })

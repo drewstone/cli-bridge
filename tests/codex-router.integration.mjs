@@ -11,6 +11,8 @@ import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 
 const { CodexBackend } = await tsImport('../src/backends/codex.ts', import.meta.url)
+const { confirmedExecReport, publicCodexStderr } = await tsImport('../src/backends/codex-diagnostics.ts', import.meta.url)
+const { BoundedDiagnosticBuffer } = await tsImport('../src/backends/diagnostic-buffer.ts', import.meta.url)
 const { hostSpawner } = await tsImport('../src/executors/host.ts', import.meta.url)
 const { hostRequestJail } = await tsImport('../src/jail/host-request.ts', import.meta.url)
 const { LinuxBwrapJail } = await tsImport('../src/jail/linux-bwrap.ts', import.meta.url)
@@ -71,7 +73,14 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     return rm(home, { recursive: true, force: true })
   })
 
-  const backend = new CodexBackend({ bin: nativeCodex, timeoutMs: 60_000, spawner: hostSpawner })
+  const diagnostic = new BoundedDiagnosticBuffer()
+  const spawner = Object.assign(async (...args) => {
+    const spawned = await hostSpawner(...args)
+    if (reportModel) spawned.child.stderr?.on('data', chunk => diagnostic.append(chunk))
+    return spawned
+  }, hostSpawner)
+  const backend = new CodexBackend({ bin: nativeCodex, timeoutMs: 60_000, spawner })
+  let thread
   for (const model of ['codex/zai/glm-5.3', 'codex/openai/gpt-5.5']) {
     reportModel = model === 'codex/openai/gpt-5.5'
     const deltas = []
@@ -79,6 +88,7 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     assert.equal(deltas.find((d) => d.finish_reason)?.finish_reason, 'stop', `${model} turn must finish stop`)
     assert.ok(deltas.map((d) => d.content ?? '').join('').includes('pong'), `${model} turn must answer pong`)
     assert.deepEqual(deltas.flatMap(d => d.provider_models ?? []), reportModel ? ['openai/gpt-5.5'] : [])
+    if (reportModel) thread = deltas.find(d => d.internal_session_id)?.internal_session_id
   }
   reportModel = false
   const dials = seen.filter((row) => row.url?.endsWith('/responses'))
@@ -98,6 +108,24 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
     'a bare model must be refused not_configured',
   )
   assert.equal(seen.length, 0, 'no request may leave for a refused route')
+  assert.ok(thread)
+  const report = confirmedExecReport(diagnostic, thread)
+  assert.equal(report?.model, 'openai/gpt-5.5')
+  assert.equal(confirmedExecReport(diagnostic, 'other'), undefined)
+  const logs = diagnostic.render()
+  for (const extra of [logs.trimEnd(), logs + logs.replaceAll(report.turn, 'another-turn'), logs + 'x'.repeat(65536)]) {
+    const buffer = new BoundedDiagnosticBuffer()
+    buffer.append(extra)
+    assert.equal(confirmedExecReport(buffer, thread), undefined)
+    assert.ok(!publicCodexStderr(buffer).includes(report.turn))
+  }
+  const resumed = []
+  for await (const delta of backend.chat({ model: 'codex/openai/gpt-5.5', messages: [{ role: 'user', content: 'again' }] },
+    { backend: 'codex', internalId: thread, externalId: 'model-check', metadata: {} }, AbortSignal.timeout(60_000))) resumed.push(delta)
+  assert.equal(resumed.find(d => d.finish_reason)?.finish_reason, 'stop')
+  assert.equal(resumed.find(d => d.internal_session_id)?.internal_session_id, thread)
+  assert.deepEqual(resumed.flatMap(d => d.provider_models ?? []), [])
+  seen.length = 0
 
   if (new LinuxBwrapJail().isAvailable()) await t.test('a confined read-only plan can read the base and rejects Git publication before Git runs', async () => {
     const cwd = join(home, 'work')
