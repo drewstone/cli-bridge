@@ -75,6 +75,8 @@ export class CodexContextTransfer implements PreparedContextTransfer {
     timer: ReturnType<typeof setTimeout>
   }>()
   private sequence = 0
+  private method = 'startup'
+  get lastMethod(): string { return this.method }
   private buffer = ''
   private readonly decoder = new StringDecoder('utf8')
   private closed = false
@@ -199,6 +201,7 @@ export class CodexContextTransfer implements PreparedContextTransfer {
   private rpc(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     this.signal.throwIfAborted()
     if (this.closed) return Promise.reject(new Error('Codex native import transport is closed'))
+    this.method = method
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

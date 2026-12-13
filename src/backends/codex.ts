@@ -114,7 +114,7 @@ export class CodexBackend implements NativeSessionBackend {
   /** The existing app-server transport reads the exact native route; it never creates a thread or turn. */
   readonly readCatalog: CodexCatalogReader = async ({ model, cwd, env, flags, signal }): Promise<NativeModelFacts> => {
     if (this.spawner.executionEnvironment !== 'host') return { provider: null, status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' }
-    const timeoutMs = 10_000, bounded = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs)])
+    signal?.throwIfAborted()
     const args = ['app-server', '--listen', 'stdio://']
     const selection = splitCodexModel(this.extractModel(model))
     if (selection.provider && selection.provider !== this.name) args.push('-c', `model_provider=${JSON.stringify(selection.provider)}`)
@@ -123,6 +123,9 @@ export class CodexBackend implements NativeSessionBackend {
     const effectiveEnv = sanitizeHostEnv(env, cwd)!
     // Pin the same native home as execution; a PATH wrapper must not allocate another account for a probe.
     effectiveEnv.CODEX_HOME ??= effectiveEnv.HOME ? join(effectiveEnv.HOME, '.codex') : undefined
+    const timeoutMs = 10_000
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout
     let native: CodexContextTransfer | undefined
     try {
       native = new CodexContextTransfer(await this.spawner(this.opts.bin, args, { signal: bounded, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: effectiveEnv }), undefined, bounded, () => {})
@@ -132,7 +135,10 @@ export class CodexBackend implements NativeSessionBackend {
       if (effectiveEnv.OPENAI_BASE_URL || effectiveEnv.CODEX_ACCESS_TOKEN) Object.assign(facts, { status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' })
       return facts
     } catch (error) {
-      throw bounded.aborted && !signal?.aborted ? new Error(`Codex subscription probe exceeded its own ${timeoutMs / 1000} s timeout`, { cause: error }) : error
+      signal?.throwIfAborted()
+      if (!timeout.aborted) throw error
+      throw new BackendError(`Codex subscription probe timed out after ${timeoutMs / 1000} s at ${native?.lastMethod ?? 'spawn'}`,
+        'timeout', error, { providerDispatch: 'not_started' })
     } finally { await native?.close() }
   }
 
