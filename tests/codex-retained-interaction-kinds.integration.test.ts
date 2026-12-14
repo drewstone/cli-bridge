@@ -165,6 +165,18 @@ describe('retained Codex session: question and plan interactions, plan mode and 
     expect((await turnStarts(cwd)).map((params) => params.collaborationMode ?? null)).toEqual([PLAN_MODE, null, null, { ...PLAN_MODE, mode: 'default' }])
   }, 60_000)
 
+  it('settles a plan run whose whole planning turn is read at once, as on a loaded host', async () => {
+    const { id, cwd } = await session()
+    const ran = await turn(id, { message: 'plan burst.txt burst', interactions: { plan: true }, provider_options: { permissionMode: 'plan' } },
+      () => ({ outcome: 'accepted', data: { decision: ['approve'] } }))
+    // The answer to `turn/start` is acted on after the planning turn is over; it must not name that turn again.
+    expect(ran.run, shown(ran.events)).toBe('done')
+    expect(ran.text).toEqual(['Here is the plan.', 'IMPLEMENTED burst.txt'])
+    expect(existsSync(join(cwd, 'burst.txt'))).toBe(true)
+    // The session takes a further turn.
+    expect((await turn(id, { message: 'remember fig' })).text).toEqual(['OK'])
+  }, 80_000)
+
   it('holds a planning turn for the decision before anything is written, then implements an approved plan', async () => {
     const { id, cwd } = await session()
     const plans: Event[] = []

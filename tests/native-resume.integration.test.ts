@@ -90,6 +90,10 @@ describe('retained sessions: continuing a session the runner started itself', ()
     await put(join(home, '.claude', 'projects', 'other', `${ELSEWHERE}.jsonl`), claudeTranscript(ELSEWHERE, other, 3, 'another directory'), 3)
     await put(join(home, '.codex', 'sessions', '2026', '01', '01', `rollout-2026-01-01T00-00-00-${THREAD}.jsonl`), [
       { timestamp: '2026-01-01T00:00:00.000Z', type: 'session_meta', payload: { id: THREAD, timestamp: '2026-01-01T00:00:00.000Z', cwd: work, originator: 'codex_cli_rs', cli_version: '0.177.4', source: 'cli' } },
+      // Codex 0.177.4 writes its own user-role records before the prompt the user typed.
+      { timestamp: '2026-01-01T00:00:00.500Z', type: 'response_item', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: '<permissions instructions>\nApproval policy is untrusted.' }] } },
+      { timestamp: '2026-01-01T00:00:00.600Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `# AGENTS.md instructions for ${work}\n\n<INSTRUCTIONS>\nKeep answers short.\n</INSTRUCTIONS>` }] } },
+      { timestamp: '2026-01-01T00:00:00.700Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n  <current_date>2026-01-01</current_date>\n</environment_context>' }] } },
       { timestamp: '2026-01-01T00:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'remember fig' }] } },
       { timestamp: '2026-01-01T00:00:02.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] } },
     ], 1)
