@@ -6,7 +6,7 @@
  * The model is a local recording endpoint, so the time is the runner's start, not a provider's.
  */
 import { createServer, type Server } from 'node:http'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -48,8 +48,10 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
     process.env.XDG_DATA_HOME = join(scratch, 'data')
     process.env.XDG_CACHE_HOME = join(scratch, 'cache')
     process.env.XDG_STATE_HOME = join(scratch, 'state')
-    // A new machine has an empty npm cache; a warm one hides OpenCode's cold installs.
-    process.env.npm_config_cache = join(scratch, 'npm-cache')
+    // A new machine's home, so its npm cache is empty: the gate's warm one hides OpenCode's cold installs, and the
+    // bridge passes a runner HOME but not npm's own settings.
+    process.env.HOME = join(scratch, 'home')
+    mkdirSync(process.env.HOME, { recursive: true })
   })
 
   afterAll(async () => {
@@ -87,6 +89,9 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
       return Date.now() - started
     }
     try {
+      // Setup lists the models first, as Braid does; that probe reads the installed OpenCode's version.
+      const models = await fetch(`${bridge.url}/v1/models`, { headers: { authorization: `Bearer ${key}` } })
+      expect(models.ok, await models.text()).toBe(true)
       const first = await turn()
       expect(first, `first profiled turn took ${first} ms`).toBeLessThan(FIRST_TURN_BUDGET_MS)
 

@@ -203,15 +203,10 @@ export class OpencodeBackend implements NativeSessionBackend {
   }
 
   /** One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. */
-  /** The installed version the health probe read, probing once when no probe has run yet. */
-  private async knownVersion(signal?: AbortSignal): Promise<string | undefined> {
-    if (this.installedVersion === undefined) await this.health(signal).catch(() => undefined)
-    return this.installedVersion
-  }
-
-  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
+  startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
+    // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
     return startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv,
-      version: await this.knownVersion(signal) }, req, session, signal)
+      version: this.installedVersion }, req, session, signal)
   }
 
   /** One turn; it continues once in the same native session when its runner dies (see `chatContinuing`). */
@@ -375,7 +370,8 @@ export class OpencodeBackend implements NativeSessionBackend {
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
-      await prepareOpencodePluginPackage(await this.knownVersion(signal), codingPlan?.env ?? childEnv)
+      // The version the health probe read; before any probe it is unknown, and OpenCode installs as it always has.
+      await prepareOpencodePluginPackage(this.installedVersion, codingPlan?.env ?? childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         nativeStore: 'opencode',
