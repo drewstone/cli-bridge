@@ -324,9 +324,45 @@ export async function copyAuthIntoJail(
  * scratch and git-ignored by `prepareJailHome`.
  *
  * Files are replaced via a same-directory temp + rename so a concurrent run
- * in the same workspace can never read a half-written credential.
+ * in the same workspace can never read a half-written credential. Directory
+ * seeds still use recursive `cp`; concurrent wraps that share one jail root
+ * therefore serialize through {@link withSeedAuthLock} so two `cp`s cannot
+ * race `mkdir` of the same subdirectory (measured EEXIST on
+ * `.config/opencode/plugins` under a multi-seat paper graph).
  */
 export async function seedAuthIntoJail(
+  root: string,
+  sources: JailAuthSource[] | undefined,
+): Promise<void> {
+  await withSeedAuthLock(root, () => seedAuthIntoJailUnlocked(root, sources))
+}
+
+/** In-process queue of outstanding seedAuthIntoJail work, keyed by canonical
+ * jail root. A Bridge process that wraps several seats into the same
+ * `.agent-home` must not interleave recursive directory copies. */
+const seedAuthLocks = new Map<string, Promise<unknown>>()
+
+async function withSeedAuthLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
+  const key = canonicalizeJailPath(resolve(root))
+  const previous = seedAuthLocks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const held = new Promise<void>((resolveHeld) => {
+    release = resolveHeld
+  })
+  // Chain behind the previous holder even if it rejected, so a failed seed
+  // does not leave later seats permanently blocked on a rejected promise.
+  const tail = previous.then(() => held, () => held)
+  seedAuthLocks.set(key, tail)
+  await previous.then(() => undefined, () => undefined)
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (seedAuthLocks.get(key) === tail) seedAuthLocks.delete(key)
+  }
+}
+
+async function seedAuthIntoJailUnlocked(
   root: string,
   sources: JailAuthSource[] | undefined,
 ): Promise<void> {
