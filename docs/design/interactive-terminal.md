@@ -176,3 +176,6 @@ Usage is per model call and additive (`usageMode: "delta"`).
 - A slash command the runner handles locally, with no model turn, writes no user message to most records, so the
   observer does not report it.
 - Sessions live in the Bridge's memory. A Bridge restart ends them.
+- The observer finds the runner's record through the Bridge's own environment (`HOME`, `CODEX_HOME`,
+  `PI_CODING_AGENT_DIR`, `XDG_DATA_HOME`). A launcher that moves the runner's store without the Bridge knowing leaves
+  the terminal working and the observer with status events only.
