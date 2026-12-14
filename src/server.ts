@@ -16,6 +16,7 @@ import { join, resolve } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
+import { signedInBackends } from './default-backends.js'
 import { JAIL_BACKEND_ENV, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV, anyBackendSpawnsOnHost, assertListenerConfig, loadConfig, localBackends, type Config } from './config.js'
 import { SessionStore } from './sessions/store.js'
 import { nativeRedactionHistorySchema } from './sessions/legacy-metadata.js'
@@ -447,6 +448,10 @@ async function disposeApp(built: Pick<Awaited<ReturnType<typeof buildApp>>, 'ses
 
 export async function startServer(options: StartServerOptions = {}): Promise<BridgeServer> {
   const config = structuredClone(options.config ?? loadConfig())
+  // A start that names no backends serves the runners this user is signed in to, and says which.
+  const chosen = !options.config && process.env.BRIDGE_BACKENDS === undefined
+  if (chosen) config.backends = await signedInBackends(config, options.cwd)
+  if (chosen && !options.quiet) console.log(`[cli-bridge] BRIDGE_BACKENDS is unset; signed-in runners: ${[...config.backends].join(', ')}`)
   const jailBackend = config.jailBackend ?? 'bwrap'
   config.jailBackend = jailBackend
   const selectedJail = selectJailBackend(process.platform, jailBackend)

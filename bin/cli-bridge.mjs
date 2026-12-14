@@ -1,24 +1,28 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
-import { detectLocalSeats, startServer } from '../index.mjs'
 
 try {
-  const { values } = parseArgs({ options: { seats: { type: 'boolean' }, 'retire-pools': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } })
-  if (values.help) console.log('Usage: cli-bridge [--seats | --retire-pools] [--json]')
+  const { values } = parseArgs({ options: { version: { type: 'boolean', short: 'v' }, seats: { type: 'boolean' },
+    'retire-pools': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } })
+  // The version and the usage line answer without loading the server.
+  if (values.version) console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
+  else if (values.help) console.log('Usage: cli-bridge [--version | --seats | --retire-pools] [--json]')
   else if (values['retire-pools']) {
     if (values.seats) throw new Error('--retire-pools cannot be combined with --seats')
     const { retirePools } = await import('./retire-pools.mjs')
     const receipt = await retirePools()
     console.log(values.json ? JSON.stringify(receipt) : `Retired ${Object.keys(receipt.slots).length} pool slots; containers and data preserved`)
   } else if (values.seats) {
+    const { detectLocalSeats } = await import('../index.mjs')
     const seats = await detectLocalSeats()
     console.log(values.json ? JSON.stringify(seats) : seats.map((seat) =>
       `${seat.harness}${seat.provider ? `/${seat.provider}` : ''}: ${seat.status} ` +
       `(${seat.authMode}${seat.credential === 'plan_key' ? ', plan key' : ''})${seat.fix ? `; run: ${seat.fix}` : ''}`).join('\n'))
   } else if (values.json) throw new Error('--json requires --seats or --retire-pools')
-  else await startServer()
+  else await (await import('../index.mjs')).startServer()
 } catch (error) {
-  const failure = { code: error.code ?? 'BRIDGE_START_FAILED', cause: error.message, fix: 'cli-bridge --help' }
+  const failure = { code: error.code ?? 'BRIDGE_START_FAILED', cause: error.message, fix: error.fix ?? 'cli-bridge --help' }
   if (process.argv.includes('--json')) console.log(JSON.stringify(failure))
   else console.error(`cli-bridge: ${failure.cause}; run: ${failure.fix}`)
   process.exitCode = 1

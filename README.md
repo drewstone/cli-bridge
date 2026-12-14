@@ -24,6 +24,12 @@ The unscoped npm package `cli-bridge` belongs to another project. The package
 includes the existing TypeScript server and its runtime loader, so it needs no
 repository build or development dependencies. The `cli-bridge` command starts the normal server.
 
+With `BRIDGE_BACKENDS` unset, `cli-bridge` serves the runners you are signed in to: it reads each installed runner's
+own login state (the facts `cli-bridge --seats` prints, no model turn), names the ones it chose on its first line and
+adds `sandbox` only when `SANDBOX_API_URL` and `SANDBOX_API_KEY` are set. With no runner signed in it exits 1 and
+points at `cli-bridge --seats`, which gives each runner's login command. Set `BRIDGE_BACKENDS` to choose the list
+yourself. `cli-bridge --version` prints the package version.
+
 Applications may import `{ loadConfig, startServer }` from `@tangle-network/cli-bridge` and call
 `await startServer({ config: { ...loadConfig(env), port: 0 }, cwd: workspace, handleSignals: false, quiet: true })`.
 `cwd` pins baseline model discovery to that workspace and the backend's default settings policy. Fresh admission uses each final invocation's cwd, environment and flags.
@@ -62,9 +68,9 @@ A key for any other provider stays `api_key`, whatever its name; nothing is infe
 Subscription-only admission (`BRIDGE_SUBSCRIPTIONS_ONLY=1`, the `tangle graph run` default) still requires an
 `authenticated` subscription fact, so a plan key passes it and a per-token key does not.
 
-The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs. A Beelink gate has
-neither, so its command fetches the pinned packages into a temporary prefix:
-`beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'n=$(mktemp -d) && trap "rm -rf $n" EXIT && npm install --prefix "$n" --no-save --ignore-scripts --no-audit --no-fund opencode-linux-x64@1.19.6 @moonshot-ai/kimi-code@2.7.2 >/dev/null && pnpm typecheck && OPENCODE_BIN="$n/node_modules/opencode-linux-x64/bin/opencode" KIMI_BIN="$n/node_modules/.bin/kimi" node --test tests/local-seats.integration.mjs'`.
+The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs
+(`opencode-linux-x64@1.19.6` and `@moonshot-ai/kimi-code@2.7.2` are the versions it was written against). Point
+`OPENCODE_BIN` and `KIMI_BIN` at them and run `pnpm typecheck && node --test tests/local-seats.integration.mjs`.
 Without them the test is skipped with that reason.
 
 ---
@@ -126,7 +132,10 @@ without verified subscription admission.
 
 ## Local checks
 
-Local Beelink gate (set `TOUCHED_INTEGRATION_TEST` to the affected integration test file; the gate installs from the frozen pnpm lockfile): `beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'pnpm typecheck && pnpm exec vitest run "$1"' _ "${TOUCHED_INTEGRATION_TEST:?set touched integration test path}"`. Live inference still runs locally through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
+After `pnpm install --frozen-lockfile`, run `pnpm typecheck` and the integration test the change touches:
+`pnpm exec vitest run <test file>` for a `*.test.ts` file, `node --test <test file>` for a `*.integration.mjs` file.
+`GATE_BASE=<base commit> pnpm run test:affected` typechecks and runs every test file the commits since that base reach.
+Live inference runs through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
 
 ## Releasing
 
@@ -213,7 +222,7 @@ retained sessions answer permission requests by their interaction policy. A stee
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
 Usage comes from `_meta.usage` on each prompt result.
 
-Run the real HTTP proof on a Beelink: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
+Run the real HTTP proof on a host with the Grok CLI signed in: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
 installed agent-host version, capabilities and seat inventory, then runs a profiled turn,
 native resume after a Bridge restart through `cursor/`, a steer of a running retained turn and
 cancellation that leaves no agent process.
@@ -359,7 +368,7 @@ curl http://127.0.0.1:3344/v1/chat/completions \
   -d '{
     "model": "codex/gpt-5.4-mini",
     "session_id": "agent-builder-local",
-    "cwd": "/Users/drew/webb/agent-builder",
+    "cwd": "/path/to/your/project",
     "agent_profile": {
       "name": "local-coder",
       "prompt": { "systemPrompt": "Be surgical. No placeholder logic." },
