@@ -85,6 +85,13 @@ interface TurnState {
   diagnostics: BoundedDiagnosticBuffer
   /** Codex's id for the running turn, from the `turn/start` answer or `turn/started`, whichever comes first. */
   turnId: string | null
+  /**
+   * The request for a Codex turn that nothing has named yet. The answer to `turn/start` is acted on after every
+   * line read with it, which can be the whole turn. So the first of the answer and `turn/started` names the turn,
+   * and an answer names only the turn it answers. A late answer would otherwise name a turn that is already over,
+   * and the run's next turn would never settle.
+   */
+  starting: symbol | null
   /** Steer `clientUserMessageId` -> the caller's control operation id. */
   steers: Map<string, string>
   /** `turn/completed` has been seen; nothing more may be written into this turn. */
@@ -239,7 +246,7 @@ export class CodexNativeSession implements NativeSession {
     if (this.life.closed || !this.threadId) throw new BackendError('codex native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('codex native session already has an active turn', 'upstream')
     const mode = options?.permissionMode === 'plan' ? 'plan' : 'default'
-    const state: TurnState = { turnId: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer(),
+    const state: TurnState = { turnId: null, starting: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer(),
       planning: mode === 'plan', plan: null }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
@@ -250,12 +257,14 @@ export class CodexNativeSession implements NativeSession {
       if (slash === 'compact' && images.length === 0) {
         // Codex compacts as a turn of its own, which its `turn/started` names; the thread's mode is not touched.
         state.planning = false
+        state.starting = Symbol('turn')
         await this.call('thread/compact/start', { threadId: this.threadId }, 'compaction', signal)
       } else {
         const input = [...(Array.isArray(slash) ? slash : textInput(prompt)), ...images]
+        const asked = (state.starting = Symbol('turn'))
         const started = await this.call('turn/start', { threadId: this.threadId, input, ...this.collaboration(mode) }, 'turn start', signal)
         this.mode = mode
-        state.turnId ??= stringField(record(started.turn)?.id)
+        nameTurn(state, stringField(record(started.turn)?.id), asked)
       }
       while (true) {
         const event = await this.next(signal)
@@ -349,11 +358,12 @@ export class CodexNativeSession implements NativeSession {
     if (!decision.approved && !decision.feedback) return settle()
     const mode = decision.approved ? 'default' : 'plan'
     state.planning = !decision.approved
+    const asked = (state.starting = Symbol('turn'))
     try {
       const started = await this.call('turn/start', { threadId: this.threadId,
         input: textInput(decision.approved ? CODEX_IMPLEMENT_PLAN : decision.feedback), ...this.collaboration(mode) }, 'turn start')
       this.mode = mode
-      state.turnId ??= stringField(record(started.turn)?.id)
+      nameTurn(state, stringField(record(started.turn)?.id), asked)
     } catch (error) {
       // No turn is left to wait for, so the run ends with the refusal.
       this.enqueue({ method: 'error', params: { willRetry: false, error: { message: error instanceof Error ? error.message : String(error) } } })
@@ -489,7 +499,7 @@ export class CodexNativeSession implements NativeSession {
     const turnId = stringField(params.turnId) ?? stringField(record(params.turn)?.id)
     if (method === 'turn/completed' && turnId) this.lastTurnId = turnId
     if (!state || state.settling) return
-    if (method === 'turn/started') state.turnId ??= turnId
+    if (method === 'turn/started') nameTurn(state, turnId)
     this.enqueue(message)
     const item = record(params.item)
     if (method === 'item/started' && item?.type === 'userMessage' && typeof item.clientId === 'string') {
@@ -536,6 +546,13 @@ export class CodexNativeSession implements NativeSession {
       signal.addEventListener('abort', onAbort, { once: true })
     })
   }
+}
+
+/** Name the Codex turn that was asked for, once; an answer (`asked`) names only its own turn (see {@link TurnState.starting}). */
+function nameTurn(state: TurnState, turnId: string | null, asked?: symbol): void {
+  if (!state.starting || !turnId || (asked && asked !== state.starting)) return
+  state.turnId = turnId
+  state.starting = null
 }
 
 /** The answer Codex expects for one approval: accept it, or decline it. */

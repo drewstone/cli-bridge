@@ -26,6 +26,8 @@ export interface NativeSessionRow {
 const TITLE_READ_BYTES = 256 * 1024
 const TITLE_LIMIT = 120
 const NATIVE_SESSION_ID = /^[\w.:-]{1,256}$/u
+/** User-role records Codex writes itself, before the prompt the user typed (measured on Codex 0.177.4). */
+const CODEX_OWN_USER_RECORD = /^(?:# AGENTS\.md instructions for |<environment_context>)/u
 
 const canonical = async (path: string): Promise<string> => await realpath(path).catch(() => resolve(path))
 
@@ -39,7 +41,7 @@ async function resumable(harness: string, home: string): Promise<(path: string) 
   return (path) => resolve(path).startsWith(root + sep)
 }
 
-/** The first line of the first prompt, from the head of the transcript only: a long session is not read whole. */
+/** The first line of the first prompt the user typed, from the head of the transcript only: a long session is not read whole. */
 function titleOf(harness: string, path: string, nativeSessionId: string): string | undefined {
   try {
     const descriptor = openSync(path, 'r')
@@ -52,6 +54,7 @@ function titleOf(harness: string, path: string, nativeSessionId: string): string
     for (const message of session.messages) {
       if (message.role !== 'user') continue
       const recorded = message.parts.find((part): part is { type: 'text'; text: string } => part.type === 'text')?.text
+      if (harness === 'codex' && recorded !== undefined && CODEX_OWN_USER_RECORD.test(recorded)) continue
       // Claude Code records a command the user typed inside tags; the title is what they typed.
       const text = recorded !== undefined && harness === 'claude-code' ? claudeTypedPromptText(recorded) : recorded
       const line = text?.split('\n').map((part) => part.trim()).find((part) => part.length > 0)
