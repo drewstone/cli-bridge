@@ -371,9 +371,9 @@ test('the model listing is reused until a runner is installed or signs in', { ti
     // Installing the runner adds an entry to a PATH directory: the next listing reads it.
     await writeFile(join(bin, 'claude'), `#!/bin/sh
 printf '%s\\n' "$*" >> '${calls}'
-case "$1" in
-  --version) echo '2.1.0 (Claude Code)' ;;
-  auth) if [ -f "$HOME/.claude/.credentials.json" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+case " $* " in
+  *' --version '*) echo '2.1.0 (Claude Code)' ;;
+  *' auth status '*) if [ -f "$HOME/.claude/.credentials.json" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
         else echo '{"loggedIn":false}'; exit 1; fi ;;
   *) exit 64 ;;
 esac
@@ -382,7 +382,7 @@ esac
     assert.ok(installed.length, 'the installed runner is listed')
     assert.ok(installed.every((row) => row.authentication.status === 'signed_out'), JSON.stringify(installed.map((row) => row.authentication)))
     const afterInstall = await reads()
-    assert.ok(afterInstall.some((line) => line.startsWith('auth status')), afterInstall.join(' | '))
+    assert.ok(afterInstall.some((line) => line.includes('auth status')), afterInstall.join(' | '))
 
     assert.deepEqual(await listing(), installed, 'an unchanged host gets the same listing')
     assert.deepEqual(await reads(), afterInstall, 'an unchanged host starts no native read')
