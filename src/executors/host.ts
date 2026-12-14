@@ -32,7 +32,7 @@ import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
 import { killDescendants, subreaperHelper } from './subreaper.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
-import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
+import { ExecutorSaturatedError, type ExecutorSlot, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
 import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
 
 interface Waiter {
@@ -252,10 +252,48 @@ function trackMode(): 'cgroup' | 'reaper' | 'group' {
   return cachedTrackMode
 }
 
+/**
+ * One spawn's place in the host semaphore, taken before the process starts. `end` gives it back when the
+ * process is gone. A probe holds no place and is only counted.
+ */
+async function takeHostPlace(opts: SpawnOpts): Promise<{ end(): void; slot?: ExecutorSlot }> {
+  let ended = false
+  if (opts.probe) {
+    hostProbes.inFlight += 1
+    hostProbes.started += 1
+    return { end: () => { if (!ended) { ended = true; hostProbes.inFlight -= 1 } } }
+  }
+  await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
+  let held = true
+  let resuming: Promise<boolean> | null = null
+  const giveBack = (): void => { if (held) { held = false; hostSemaphore().release() } }
+  return {
+    end: () => { ended = true; giveBack() },
+    slot: {
+      park: () => { if (!resuming) giveBack() },
+      resume: (deadlineMs, signal) => {
+        if (ended) return Promise.reject(new Error('the host process has exited and holds no executor slot'))
+        if (held) return Promise.resolve(false)
+        // One wait per parked place: a second caller joins it instead of taking a second place.
+        return resuming ??= hostSemaphore().acquire(deadlineMs, signal).then(() => {
+          resuming = null
+          if (ended) {
+            hostSemaphore().release()
+            throw new Error('the host process exited while its turn waited for an executor slot')
+          }
+          held = true
+          return true
+        }, (error: unknown) => {
+          resuming = null
+          throw error
+        })
+      },
+    },
+  }
+}
+
 export const hostSpawner: Spawner = async (bin, args, opts) => {
-  if (opts.probe) { hostProbes.inFlight += 1; hostProbes.started += 1 }
-  else await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
-  let released = false
+  const place = await takeHostPlace(opts)
   let releaseRequested = false
   let jailCleanup: (() => Promise<void> | void) | undefined
   let child: ChildProcess | undefined
@@ -299,11 +337,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
   }
   const cleanup = async (): Promise<void> => {
     await terminate()
-    if (!released) {
-      released = true
-      if (opts.probe) hostProbes.inFlight -= 1
-      else hostSemaphore().release()
-    }
+    place.end()
     if (jailCleanup) await jailCleanup()
   }
   const release = (): void => {
@@ -372,6 +406,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       terminate,
       release,
       spawnError: () => spawnError,
+      ...(place.slot ? { slot: place.slot } : {}),
       ...(jailed.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
     }
     return result

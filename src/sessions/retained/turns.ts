@@ -447,7 +447,7 @@ export class RetainedTurnRunner {
           if (this.nativeCoordination.get(native) !== coordination) {
             throw new RetainedSessionError('the live native session has a different Runtime coordination binding', 409, 'capability_denied')
           }
-          await admitNativeContinuation(request, native, existingControl)
+          await admitNativeContinuation(request, native, existingControl, run.signal)
           run.setNativeControl(native)
           nativeOwnedByRun = true
         }
@@ -532,6 +532,7 @@ export class RetainedTurnRunner {
         error,
         nativeOwnedByRun,
         priorTurns: retained.turns,
+        priorRunId: retained.runId,
       })
     }
     const updated = this.state.require(id)
@@ -824,13 +825,24 @@ function sessionRecordFor(record: RetainedSessionRecord): {
 }
 
 /** Recheck the exact retained invocation before transferring its live process into a new run. */
-async function admitNativeContinuation(request: ChatRequest, native: NativeSession, control: ReturnType<RunRegistry['nativeSession']>): Promise<void> {
+async function admitNativeContinuation(
+  request: ChatRequest,
+  native: NativeSession,
+  control: ReturnType<RunRegistry['nativeSession']>,
+  signal: AbortSignal,
+): Promise<void> {
   if (request.subscriptionAdmission) {
     await native.admitSubscription?.(request.subscriptionAdmission)
     request.subscriptionAdmission.require()
   }
   if (!control) throw new RetainedSessionError('native session ownership disappeared before continuation', 409, 'invalid_state')
-  if (!(await control.run.takeNativeControl(native))) throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
+  // An idle runner on a single-user Bridge gave its executor slot back (turn-commit.ts). It takes one again before
+  // it works; when every slot is busy the turn waits its deadline and is refused before anything reaches the runner.
+  const resumed = await native.executorSlot?.resume(request.acquireDeadlineMs, signal)
+  if (!(await control.run.takeNativeControl(native))) {
+    if (resumed) native.executorSlot?.park()
+    throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
+  }
 }
 
 type InteractionPolicy = NonNullable<RetainedTurnInput['interaction_policy']>
