@@ -180,10 +180,10 @@ function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
   return hash.digest('hex')
 }
 
-/** OpenCode's reads for its routes: the model list and resolved config, then the credential list, its own tier's
- * priced catalog and its full model list (for its keyless start model), which describing the routes repeats. */
+/** OpenCode's reads for its routes: the model list and resolved config, then the credential list and its own tier's
+ * priced catalog that describing the routes repeats. */
 const OPENCODE_READS: ReadonlyArray<readonly string[]> = [['models'], ['debug', 'config', '--pure'], ['auth', 'list', '--pure'],
-  ['models', 'opencode', '--verbose', '--pure'], ['models', '--pure']]
+  ['models', 'opencode', '--verbose', '--pure']]
 
 async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<BackendRegistry['all']>[number], signal?: AbortSignal): Promise<CatalogRow[]> {
   const data: CatalogRow[] = []
