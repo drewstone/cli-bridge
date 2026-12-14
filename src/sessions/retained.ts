@@ -118,6 +118,7 @@ export class RetainedSessionService {
       isClosing: (id) => this.closures.has(id),
       answerInteraction: (input, decision) => this.interactions.answerInteraction(input, decision),
       contextTransfers: this.contextTransfers,
+      interactionPolicy: options.interactionPolicy,
       changes: options.changes,
       admitSubscription: options.admitSubscription,
       prepareNativeCoordination: options.prepareNativeCoordination,

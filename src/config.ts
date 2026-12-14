@@ -110,6 +110,11 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
    * runner setup. `user` is the single-user Bridge: see {@link HostConfiguration}. Loopback binds only.
    */
   hostConfiguration?: HostConfiguration
+  /**
+   * `BRIDGE_INTERACTION_POLICY`. Set, the Bridge answers every retained session's prompts itself, whatever a session
+   * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
+   */
+  interactionPolicy?: OperatorInteractionPolicy
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
   /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
@@ -282,6 +287,31 @@ function parseHostConfiguration(value: string | undefined): HostConfiguration {
   return mode
 }
 
+/**
+ * Who answers a retained session's prompts when the operator decides it for the whole Bridge.
+ *
+ * A caller names `interaction_policy` per session and per turn, and a caller that names none gets `interactive`:
+ * each prompt waits for someone to answer it. A Bridge nobody watches (a fleet lane's, a batch host's) has no
+ * such person, and its callers change with every client release. The operator's policy is the server's own
+ * decision, as `BRIDGE_HOST_CONFIGURATION` is: it overrides the session's and the turn's, and it is not part of a
+ * session's create digest, which covers what the caller sent.
+ *
+ * - `unattended-allow`: a permission and a plan are granted; a question is declined.
+ * - `unattended-deny`: every prompt is declined.
+ */
+export type OperatorInteractionPolicy = 'unattended-allow' | 'unattended-deny'
+
+function parseInteractionPolicy(value: string | undefined): OperatorInteractionPolicy | undefined {
+  const policy = value?.trim().toLowerCase() || 'interactive'
+  if (policy === 'interactive') return undefined
+  if (policy !== 'unattended-allow' && policy !== 'unattended-deny') {
+    throw new Error(
+      `invalid BRIDGE_INTERACTION_POLICY: ${JSON.stringify(value)} (expected interactive, unattended-allow or unattended-deny)`,
+    )
+  }
+  return policy
+}
+
 export function anyBackendSpawnsOnHost(backends: Iterable<string>): boolean {
   return [...backends].some((name) => name !== 'sandbox')
 }
@@ -306,6 +336,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   assertListenerConfig({ host, port, bearer })
   const hostConfiguration = parseHostConfiguration(env.BRIDGE_HOST_CONFIGURATION)
   assertHostConfiguration({ host, hostConfiguration })
+  const interactionPolicy = parseInteractionPolicy(env.BRIDGE_INTERACTION_POLICY)
   // A caller may own the process deadline through `execution.timeoutMs`.
   // Codex defaults to its bounded native subscription policy; explicit operator/request values win.
   const defaultTimeout = parseExecutionTimeoutMs('CLI_TIMEOUT_MS', env.CLI_TIMEOUT_MS, 0)
@@ -328,6 +359,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     asyncDurableWrites: parseOnOff('BRIDGE_ASYNC_DURABLE_WRITES', env.BRIDGE_ASYNC_DURABLE_WRITES, false),
     backends,
     hostConfiguration,
+    ...(interactionPolicy ? { interactionPolicy } : {}),
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],
