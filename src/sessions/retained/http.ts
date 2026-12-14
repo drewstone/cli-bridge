@@ -98,6 +98,14 @@ export function mountRetainedSessions(
     }
   })
 
+  app.get('/v1/sessions/:id/commands', async (c) => {
+    try {
+      return c.json({ object: 'list', data: await service.commands(c.req.param('id'), c.req.raw.signal) })
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
   app.post('/v1/sessions/:id/turns', async (c) => {
     try {
       const result = await service.beginTurn(c.req.param('id'), service.parseTurn(await readBoundedJson(c.req.raw)), {

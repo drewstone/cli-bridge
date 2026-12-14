@@ -48,6 +48,7 @@ import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '..
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
+import { ClaudeChildTasks } from './claude-child-tasks.js'
 
 export interface NativeTurnInput {
   native: NativeSession
@@ -328,6 +329,7 @@ function settledStatus(failure: string | null): StreamEvent {
 
 /** Per process: Claude's `total_cost_usd` is cumulative per process, so each `result` sends only its increase. */
 const claudeCostTotals = new WeakMap<ClaudeNativeSession, number>()
+const claudeChildTasks = new WeakMap<ClaudeNativeSession, ClaudeChildTasks>()
 
 /**
  * Claude's step: one stream-json line to canonical events, or null to keep it
@@ -345,9 +347,17 @@ function claudeStep(
   let nextContentIndex = 0
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
+  const children = claudeChildTasks.get(native) ?? new ClaudeChildTasks()
+  claudeChildTasks.set(native, children)
   return (event) => {
     const type = String(event.type ?? '')
     const out: StreamEvent[] = []
+    if (type === 'system' && event.subtype !== 'init') {
+      const child = children.update(event, backendName, boundedRuntimeId)
+      return child ? [child] : null
+    }
+    // A subagent's own messages stay raw: its tool calls and text are not the run's.
+    if ((type === 'assistant' || type === 'user') && children.ownsMessage(event)) return null
     if (type === 'system' && event.subtype === 'init') {
       const id = stringValue(event.session_id)
       if (id) {

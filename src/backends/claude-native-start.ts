@@ -5,17 +5,21 @@ import {
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
+import { readClaudeCommands } from './claude-commands.js'
 import { ClaudeNativeSession } from './claude-native-session.js'
-import type { ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
+import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
 import { admitNativeSubscription } from './profile-support.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
-import { assertModeSupported } from '../modes.js'
+import { assertModeSupported, type BridgeMode } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 
 const ACK_TIMEOUT_CAP_MS = 30_000
+const COMMANDS_TIMEOUT_MS = 15_000
+/** A command list is a quick read; it does not queue long behind live sessions for a runner slot. */
+const COMMANDS_SLOT_WAIT_MS = 5_000
 
 /**
  * Claude Code with one retained process per session. Like Pi's, a retained
@@ -50,38 +54,16 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const schemaArg = schema === undefined ? undefined : JSON.stringify(schema)
     if (schemaArg !== undefined && Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
       throw new BackendError('Claude outputSchema exceeds the native argument limit', 'not_configured')
-    const userSetup = req.hostConfiguration === 'user'
-    // A jail gives the runner a jail home; the user's settings, hooks and memory are not in it.
-    if (userSetup && req.jailSpec)
-      throw new BackendError('a Claude session with the host user\'s configuration cannot run in a jail', 'capability_denied')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
-    const launch = this.prepareLaunch(req, session, cwd)
+    const launch = this.retainedLaunch(req, session, cwd, mode, schemaArg)
     let spawned: Awaited<ReturnType<Spawner>> | null = null
     try {
-      const provisioned = launch.profile
-      const args = this.buildArgs(req, session, mode, launch.mcp, {
-        profilePrompt: provisioned, promptFile: launch.promptFile,
-        retained: true,
-      })
-      if (schemaArg !== undefined) args.push('--json-schema', schemaArg)
-      args.push(...provisioned.flags)
-      const providerSessionId = session?.internalId || randomUUID()
-      if (!session?.internalId) args.push('--session-id', providerSessionId)
-      // Auto-memory is host state (claude.ts runRunner): off for an isolated session, the user's own for theirs.
-      const env: NodeJS.ProcessEnv = { ...process.env, ...provisioned.env,
-        ...(userSetup ? {} : { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }) }
+      const { args, env, providerSessionId } = launch
       const invocation = { env, args, flags: args, cwd: cwd ?? process.cwd(), model: req.model,
         executor: this.spawner.executionEnvironment }
       await admitNativeSubscription(req, invocation)
       req.subscriptionAdmission?.require()
-      spawned = await this.spawner(this.bin, args, {
-        ...(this.name === 'claude-code' ? { nativeStore: 'claude-code' as const } : {}),
-        signal, stdio: ['pipe', 'pipe', 'pipe'], cwd, env,
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
-        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
-        ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
-        ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
-      })
+      spawned = await this.spawnRetained(req, args, env, cwd, signal)
       const spawnError = spawned.spawnError?.()
       if (spawnError || !spawned.child.stdin || !spawned.child.stdout)
         throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
@@ -101,5 +83,63 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       } finally { launch.cleanup() }
       throw error
     }
+  }
+
+  /** The command list of a short-lived runner started the way this session's runner starts; it takes no turn. */
+  async nativeCommands(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    const mode = req.mode ?? 'byob'
+    assertModeSupported(this.name, mode, this.nativeModes)
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? undefined)
+    const launch = this.retainedLaunch(req, null, cwd, mode, undefined)
+    let spawned: Awaited<ReturnType<Spawner>> | null = null
+    try {
+      spawned = await this.spawnRetained({ ...req, acquireDeadlineMs: COMMANDS_SLOT_WAIT_MS }, launch.args, launch.env, cwd, signal)
+      const spawnError = spawned.spawnError?.()
+      if (spawnError || !spawned.child.stdin || !spawned.child.stdout)
+        throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
+      return await readClaudeCommands(spawned.child, COMMANDS_TIMEOUT_MS)
+    } finally {
+      try {
+        if (spawned) await terminateSpawned(spawned).finally(() => spawned?.release())
+      } finally { launch.cleanup() }
+    }
+  }
+
+  /** The arguments and environment one retained runner starts with. The caller runs `cleanup` when it ends. */
+  private retainedLaunch(req: ChatRequest, session: SessionRecord | null, cwd: string | undefined, mode: BridgeMode,
+    schemaArg: string | undefined) {
+    // A jail gives the runner a jail home; the user's settings, hooks and memory are not in it.
+    if (req.hostConfiguration === 'user' && req.jailSpec)
+      throw new BackendError('a Claude session with the host user\'s configuration cannot run in a jail', 'capability_denied')
+    const launch = this.prepareLaunch(req, session, cwd)
+    try {
+      const provisioned = launch.profile
+      const args = this.buildArgs(req, session, mode, launch.mcp, {
+        profilePrompt: provisioned, promptFile: launch.promptFile,
+        retained: true,
+      })
+      if (schemaArg !== undefined) args.push('--json-schema', schemaArg)
+      args.push(...provisioned.flags)
+      const providerSessionId = session?.internalId || randomUUID()
+      if (!session?.internalId) args.push('--session-id', providerSessionId)
+      // Auto-memory is host state (claude.ts runRunner): off for an isolated session, the user's own for theirs.
+      const env: NodeJS.ProcessEnv = { ...process.env, ...provisioned.env,
+        ...(req.hostConfiguration === 'user' ? {} : { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }) }
+      return { args, env, providerSessionId, cleanup: launch.cleanup }
+    } catch (error) {
+      launch.cleanup()
+      throw error
+    }
+  }
+
+  private async spawnRetained(req: ChatRequest, args: string[], env: NodeJS.ProcessEnv, cwd: string | undefined, signal?: AbortSignal) {
+    return await this.spawner(this.bin, args, {
+      ...(this.name === 'claude-code' ? { nativeStore: 'claude-code' as const } : {}),
+      signal, stdio: ['pipe', 'pipe', 'pipe'], cwd, env,
+      ...(req.session_id ? { sessionId: req.session_id } : {}),
+      ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+      ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
+      ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
+    })
   }
 }
