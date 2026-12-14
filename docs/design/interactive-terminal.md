@@ -123,11 +123,17 @@ The runner and its terminal belong to the Bridge process, not to any HTTP connec
   - with an evicted `since`: 410; the client reconnects without `since`.
 - The Bridge retains the first 64 KiB of output, which sets the terminal's modes, and the last 4 MiB per session.
 - Several connections may be attached at once; all receive output. Input order is arrival order.
-- Stop: `DELETE` with a stop command sends SIGTERM to the runner's process group, SIGKILL after 5 s, and
-  acknowledges `stopped`. Status becomes `exited` with reason `stopped`. A runner that quits by itself is `exited`.
-- A Bridge restart ends its runners (the terminal closes). v1 keeps sessions in memory: after a restart status is 404,
-  which the provider reports as `unknown`. The runner's own session record survives and can be resumed with a new
-  start.
+- Stop: `DELETE` with a stop command sends SIGTERM to the runner's process group, once, and gives the runner 30 s
+  to leave by itself. Only a runner still there after that gets SIGKILL. A runner can need the time: one took 9 s after
+  a single turn, and a launcher around a runner removes the credential it handed over only if it is not killed.
+  The request answers within 5 s: `stopped` when the runner has left, `stop_requested` while it is still leaving.
+  The exit then shows as status `exited` with reason `stopped`, as the terminal stream's `exit` frame and as the
+  observer's last event; a retry of the same stop answers `stopped` once it has. A runner that quits by itself is
+  `exited` with reason `exited`.
+- A Bridge restart ends its runners. On shutdown the Bridge tells each runner to leave and waits up to 3 s. A runner
+  whose Bridge is gone, by shutdown or by a crash, gets SIGHUP from the terminal helper, as from a closed terminal,
+  and SIGKILL only if it is still there 30 s later. v1 keeps sessions in memory: after a restart status is 404, which
+  the provider reports as `unknown`. The runner's own session record survives and can be resumed with a new start.
 
 ## Observer stream
 

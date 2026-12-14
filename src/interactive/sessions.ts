@@ -49,8 +49,13 @@ import { TerminalCursorEvicted, TerminalLog } from './terminal-log.js'
 const DEFAULT_COLS = 120
 const DEFAULT_ROWS = 36
 const MAX_RUNNING = 16
-const STOP_GRACE_MS = 5_000
-const KILL_GRACE_MS = 2_000
+/** A stop request answers within this long; a runner still leaving by then is acknowledged as `stop_requested`. */
+const STOP_REPLY_MS = 5_000
+/** After SIGTERM a runner has this long to leave by itself. One runner needed 9 s after a single turn, and a launcher
+ *  around a runner (one that hands it a credential and removes it afterwards) cleans up only if it is not killed. */
+const STOP_GRACE_MS = 30_000
+/** The Bridge's own shutdown has five seconds in all, so it waits less than that for its terminals. */
+const SHUTDOWN_WAIT_MS = 3_000
 /** A handle description is good for this long; attach again to refresh it. */
 const TERMINAL_REF_TTL_MS = 24 * 60 * 60 * 1000
 const UNOPENED_CONNECTION_MS = 60_000
@@ -88,6 +93,8 @@ interface Session {
   /** A terminal stream has been opened before, so the next cursorless one is a reattach. */
   streamed: boolean
   stopRequested: boolean
+  /** The one stop sequence of this session, shared by every caller that asks it to stop. */
+  stopping?: Promise<void>
   exit?: { endedAt: Date; reason: 'exited' | 'stopped'; exitCode?: number; exitSignal?: string }
   /** Prompt deliveries in order: a paste and its Enter are never split by the next prompt. */
   typing: Promise<void>
@@ -348,7 +355,9 @@ export class InteractiveSessions {
     }
     if (replayed) return { ...replayed, status: 'replayed', effect: session.exit ? (replayed.effect === 'not_live' ? 'not_live' : 'stopped') : replayed.effect }
     this.requireControl(session, command.control)
-    const stopped = session.exit ? null : await this.terminate(session)
+    // The runner is told once and has its grace either way; the request only waits a short while for it.
+    if (!session.exit) this.terminate(session)
+    const stopped = session.exit ? null : await this.left(session, STOP_REPLY_MS)
     const acknowledgement = AgentInteractiveSessionStopAcknowledgementSchema.parse({ ...base, status: 'accepted',
       effect: stopped === null ? 'not_live' : stopped ? 'stopped' : 'stop_requested' })
     this.remember(session, command.operationId, command.requestDigest, acknowledgement)
@@ -367,23 +376,31 @@ export class InteractiveSessions {
     return session.observer.read(since, signal)
   }
 
-  /** The Bridge is closing: its terminals close with it. */
+  /** The Bridge is closing: every runner is told to leave. One still leaving when the Bridge is gone gets SIGHUP from
+   *  the terminal helper, as from a closed terminal, and keeps the helper's grace before any kill. */
   async shutdown(): Promise<void> {
-    await Promise.all([...this.sessions.values()].filter((session) => !session.exit).map((session) => this.terminate(session)))
+    const live = [...this.sessions.values()].filter((session) => !session.exit)
+    for (const session of live) this.terminate(session)
+    await Promise.all(live.map((session) => this.left(session, SHUTDOWN_WAIT_MS)))
   }
 
-  /** SIGTERM to the runner's group, SIGKILL after the grace. True once the runner is gone. */
-  private async terminate(session: Session): Promise<boolean> {
+  /** SIGTERM to the runner's group, SIGKILL only if it is still there after the grace. One sequence per session,
+   *  however many callers ask: a second SIGTERM can make a runner drop the work it was finishing. */
+  private terminate(session: Session): void {
     session.stopRequested = true
-    const gone = async (ms: number): Promise<boolean> => {
-      let timer: NodeJS.Timeout | undefined
-      const timeout = new Promise<false>((done) => { timer = setTimeout(() => done(false), ms) })
-      try { return await Promise.race([session.pty.exited.then(() => true as const), timeout]) } finally { clearTimeout(timer) }
-    }
-    session.pty.signal('TERM')
-    if (await gone(STOP_GRACE_MS)) return true
-    session.pty.signal('KILL')
-    return gone(KILL_GRACE_MS)
+    session.stopping ??= (async () => {
+      session.pty.signal('TERM')
+      if (await this.left(session, STOP_GRACE_MS)) return
+      session.pty.signal('KILL')
+    })()
+  }
+
+  /** True if the runner is gone within `ms`. */
+  private async left(session: Session, ms: number): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined
+    // The timer never keeps a closing Bridge alive.
+    const timeout = new Promise<false>((done) => { timer = setTimeout(() => done(false), ms); timer.unref() })
+    try { return await Promise.race([session.pty.exited.then(() => true as const), timeout]) } finally { clearTimeout(timer) }
   }
 
   private applySize(session: Session, cols: number, rows: number): void {

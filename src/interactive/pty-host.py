@@ -14,7 +14,9 @@ and relays bytes until the runner exits.
 
 usage: pty-host.py <cols> <rows> -- <command> [args...]
 
-When fd 0 closes, the owner is gone: the runner's group gets SIGHUP, as it would from a closed terminal.
+When fd 0 closes or fd 1 breaks, the owner is gone: the runner's group gets SIGHUP, as it would from a closed
+terminal, and its output is dropped. A runner still there ORPHAN_GRACE_SECONDS later is killed, so a terminal never
+outlives its owner by more than that.
 """
 import errno
 import fcntl
@@ -31,6 +33,8 @@ import time
 CONTROL_FD = 3
 STATUS_FD = 4
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL, "HUP": signal.SIGHUP}
+# The same grace the owner gives a runner it stops (STOP_GRACE_MS in sessions.ts).
+ORPHAN_GRACE_SECONDS = 30.0
 
 
 def set_size(fd, cols, rows):
@@ -83,6 +87,14 @@ def main():
     control_open = True
     status = None
     drain_until = None
+    output_open = True
+    kill_at = None
+
+    def owner_gone():
+        nonlocal kill_at
+        if kill_at is None and status is None:
+            signal_group(pid, signal.SIGHUP)
+            kill_at = time.monotonic() + ORPHAN_GRACE_SECONDS
 
     while True:
         readers = [master]
@@ -105,7 +117,12 @@ def main():
                     raise
                 chunk = b""
             if chunk:
-                write_all(1, chunk)
+                if output_open:
+                    try:
+                        write_all(1, chunk)
+                    except BrokenPipeError:
+                        output_open = False
+                        owner_gone()
                 if drain_until is not None:
                     drain_until = time.monotonic() + 0.2
             elif status is not None:
@@ -127,7 +144,7 @@ def main():
                 pending_input += data
             else:
                 stdin_open = False
-                signal_group(pid, signal.SIGHUP)
+                owner_gone()
 
         if CONTROL_FD in readable:
             data = os.read(CONTROL_FD, 65536)
@@ -153,12 +170,18 @@ def main():
                     status = {"exitCode": os.WEXITSTATUS(raw)}
                 # A child of the runner can hold the terminal open; give its last output a moment.
                 drain_until = time.monotonic() + 0.2
+            elif kill_at is not None and time.monotonic() >= kill_at:
+                signal_group(pid, signal.SIGKILL)
+                kill_at = float("inf")
         elif drain_until is not None and time.monotonic() >= drain_until:
             break
 
     signal_group(pid, signal.SIGHUP)
     os.close(master)
-    write_all(STATUS_FD, (json.dumps(status) + "\n").encode())
+    try:
+        write_all(STATUS_FD, (json.dumps(status) + "\n").encode())
+    except BrokenPipeError:
+        pass
     return 0
 
 
