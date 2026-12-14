@@ -10,7 +10,9 @@ import {
   type AgentEnvironmentCapabilities,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { NativeSession } from './types.js'
+import { readFile } from 'node:fs/promises'
+import type { NativeSession, NativeTurnOptions } from './types.js'
+import { claudePermissionDecision } from './claude-interactions.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
@@ -33,7 +35,10 @@ export class ClaudeNativeSession implements NativeSession {
   private readonly echoes = new Map<string, Waiter<void>>()
   /** Steer uuid -> the caller's control operation id. */
   private readonly steers = new Map<string, string>()
-  private readonly permissions = new Map<string, Record<string, unknown>>()
+  private readonly permissions = new Map<string, { tool: string; input: Record<string, unknown> }>()
+  /** The permission mode Claude last reported, and the one a plan turn replaced. */
+  private permissionMode: string | null = null
+  private modeBeforePlan: string | null = null
   private readonly queue: Record<string, unknown>[] = []
   private readonly readers: Waiter<Record<string, unknown>>[] = []
   private turnCommands: Set<string> | null = null
@@ -70,16 +75,21 @@ export class ClaudeNativeSession implements NativeSession {
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
-  async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options: NativeTurnOptions = {}): AsyncIterable<unknown> {
     if (this.life.closed) throw new BackendError('claude native session is closed', 'upstream')
     if (this.turnCommands) throw new BackendError('claude native session already has an active turn', 'upstream')
+    const images = await Promise.all((options.images ?? []).map(async (image) => ({
+      type: 'image', source: { type: 'base64', media_type: image.mediaType, data: (await readFile(image.path)).toString('base64') },
+    })))
+    if (this.turnCommands) throw new BackendError('claude native session already has an active turn', 'upstream')
+    await this.enterPermissionMode(options.permissionMode === 'plan')
     const commands = new Set<string>()
     this.turnCommands = commands
     this.turnSettling = false
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      this.writeUser(randomUUID(), prompt)
+      this.writeUser(randomUUID(), prompt, images)
       while (true) {
         const event = await this.next(signal)
         yield event
@@ -133,11 +143,9 @@ export class ClaudeNativeSession implements NativeSession {
 
   /** Answer one `can_use_tool` request; resolves when Claude echoes the answer it consumed. */
   async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
-    const input = this.permissions.get(id)
-    if (this.life.closed || !input) throw new BackendError('Claude has no pending permission request with this id', 'capability_denied')
-    const decision = response.value === 'allow_once'
-      ? { behavior: 'allow', updatedInput: input }
-      : { behavior: 'deny', message: 'permission denied' }
+    const pending = this.permissions.get(id)
+    if (this.life.closed || !pending) throw new BackendError('Claude has no pending permission request with this id', 'capability_denied')
+    const decision = claudePermissionDecision(pending, response)
     try {
       this.write({ type: 'control_response', response: { subtype: 'success', request_id: id, response: decision } })
       await this.wait(this.echoes, id, this.ackTimeoutMs)
@@ -174,11 +182,27 @@ export class ClaudeNativeSession implements NativeSession {
     await this.life.closing
   }
 
-  private writeUser(uuid: string, text: string): void {
+  private writeUser(uuid: string, text: string, images: readonly Record<string, unknown>[] = []): void {
     this.unstarted.add(uuid)
     this.turnCommands?.add(uuid)
     this.write({ type: 'user', uuid, session_id: this.sessionId, parent_tool_use_id: null,
-      message: { role: 'user', content: [{ type: 'text', text }] } })
+      message: { role: 'user', content: [{ type: 'text', text }, ...images] } })
+  }
+
+  /**
+   * Plan mode is asked per turn. A plan turn remembers the mode it replaced; the next ordinary turn returns to
+   * it unless Claude already left plan mode itself, which an approved plan does.
+   */
+  private async enterPermissionMode(plan: boolean): Promise<void> {
+    if (plan === (this.permissionMode === 'plan')) return
+    if (!plan && this.modeBeforePlan === null) return
+    const mode = plan ? 'plan' : this.modeBeforePlan ?? 'default'
+    if (plan) this.modeBeforePlan = this.permissionMode ?? 'default'
+    else this.modeBeforePlan = null
+    const id = `cli-bridge-mode-${randomUUID()}`
+    this.write({ type: 'control_request', request_id: id, request: { subtype: 'set_permission_mode', mode } })
+    await this.wait(this.echoes, id, this.ackTimeoutMs)
+    this.permissionMode = mode
   }
 
   private write(value: Record<string, unknown>): void {
@@ -230,6 +254,7 @@ export class ClaudeNativeSession implements NativeSession {
     const { type } = message
     if ((type === 'user' || type === 'assistant') && message.isReplay !== true && typeof message.uuid === 'string')
       this.lastMessageUuid = message.uuid
+    if (type === 'system' && typeof message.permissionMode === 'string') this.permissionMode = message.permissionMode
     const uuid = typeof message.command_uuid === 'string' ? message.command_uuid : null
     const state = typeof message.state === 'string' ? message.state : null
     if (type === 'command_lifecycle' && uuid && state) {
@@ -242,7 +267,8 @@ export class ClaudeNativeSession implements NativeSession {
       const id = record(message.response)?.request_id
       if (typeof id === 'string') this.settle(this.echoes, id, undefined)
     } else if (type === 'control_request' && requestId) {
-      if (request?.subtype === 'can_use_tool') this.permissions.set(requestId, record(request.input) ?? {})
+      if (request?.subtype === 'can_use_tool')
+        this.permissions.set(requestId, { tool: typeof request.tool_name === 'string' ? request.tool_name : '', input: record(request.input) ?? {} })
       else {
         // Claude waits on every control request; refuse the ones the bridge does not implement.
         try {

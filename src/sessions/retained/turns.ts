@@ -23,6 +23,7 @@ import { RunAdmissionClosedError, RunIdentityConflictError, type RunRegistry } f
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { admittedTurnInteractions, isNativeBackend } from './capabilities.js'
+import { nativeTurnOptions } from './turn-options.js'
 import { assertRetainedBoundaryMatches, verifyRetainedBoundary } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
 import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
@@ -285,6 +286,8 @@ export class RetainedTurnRunner {
     }
     const replayed = this.replayedRunAdmission(retained, runId, executionId, providerName, environmentId, requestDigest)
     if (replayed) return replayed
+    const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: config.providerOptions,
+      cwd: retained.cwd, userHost: retained.metadata.host_configuration === 'user' })
     const existingControl = this.runs.nativeSession(id)
     if (existingControl && !existingControl.run.snapshot().terminal) {
       throw new RetainedSessionError(
@@ -465,10 +468,7 @@ export class RetainedTurnRunner {
         ...(native.providerSessionId() ? { internalId: native.providerSessionId() } : {}),
         ...(request.profile_materialization_receipt
           ? {
-              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<
-                string,
-                unknown
-              >,
+              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<string, unknown>,
             }
           : {}),
       })
@@ -477,6 +477,7 @@ export class RetainedTurnRunner {
         canonicalTurn({
           native: settledNative,
           toolChoice: input.tool_choice,
+          turnOptions,
           run,
           sessionId: id,
           prompt,
