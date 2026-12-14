@@ -10,7 +10,7 @@ import { closeSync, openSync, readSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve, sep } from 'node:path'
-import { maybeReaderFor, readSessionInput } from '@tangle-network/harness-sessions'
+import { claudeTypedPromptText, maybeReaderFor, readSessionInput } from '@tangle-network/harness-sessions'
 import type { BackendRegistry } from '../../backends/registry.js'
 import type { NativeSessionBackend } from '../../backends/types.js'
 import { RetainedSessionError } from './types.js'
@@ -51,7 +51,9 @@ function titleOf(harness: string, path: string, nativeSessionId: string): string
     const session = readSessionInput(harness, { text: head.slice(0, head.lastIndexOf('\n') + 1) }, { nativeSessionId }, { corruption: 'recover' })
     for (const message of session.messages) {
       if (message.role !== 'user') continue
-      const text = message.parts.find((part): part is { type: 'text'; text: string } => part.type === 'text')?.text
+      const recorded = message.parts.find((part): part is { type: 'text'; text: string } => part.type === 'text')?.text
+      // Claude Code records a command the user typed inside tags; the title is what they typed.
+      const text = recorded !== undefined && harness === 'claude-code' ? claudeTypedPromptText(recorded) : recorded
       const line = text?.split('\n').map((part) => part.trim()).find((part) => part.length > 0)
       if (line) return line.slice(0, TITLE_LIMIT)
     }

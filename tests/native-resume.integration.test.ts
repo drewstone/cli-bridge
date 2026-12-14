@@ -85,7 +85,8 @@ describe('retained sessions: continuing a session the runner started itself', ()
     await writeFile(join(root, 'bin', 'codex'), `#!${process.execPath}\n${await readFile(CODEX_FIXTURE, 'utf8')}`, { mode: 0o700 })
     // What the runners left behind when the user ran them in a terminal.
     await put(join(home, '.claude', 'projects', 'work', `${OLDER}.jsonl`), claudeTranscript(OLDER, work, 1, 'the word is plum\nand a second line'), 1)
-    await put(join(home, '.claude', 'projects', 'work', `${NEWER}.jsonl`), claudeTranscript(NEWER, work, 2, 'a newer session'), 2)
+    await put(join(home, '.claude', 'projects', 'work', `${NEWER}.jsonl`), claudeTranscript(NEWER, work, 2,
+      '<command-message>review-pr</command-message>\n<command-name>/review-pr</command-name>\n<command-args>42</command-args>'), 2)
     await put(join(home, '.claude', 'projects', 'other', `${ELSEWHERE}.jsonl`), claudeTranscript(ELSEWHERE, other, 3, 'another directory'), 3)
     await put(join(home, '.codex', 'sessions', '2026', '01', '01', `rollout-2026-01-01T00-00-00-${THREAD}.jsonl`), [
       { timestamp: '2026-01-01T00:00:00.000Z', type: 'session_meta', payload: { id: THREAD, timestamp: '2026-01-01T00:00:00.000Z', cwd: work, originator: 'codex_cli_rs', cli_version: '0.177.4', source: 'cli' } },
@@ -179,7 +180,8 @@ describe('retained sessions: continuing a session the runner started itself', ()
     const claude = await listed(user, { model: CLAUDE, cwd: work })
     expect(claude.status, JSON.stringify(claude.body)).toBe(200)
     expect(claude.body).toEqual({ object: 'list', data: [
-      { id: NEWER, cwd: work, updated_at: '2026-01-02T00:00:00.000Z', title: 'a newer session' },
+      // A session that began with a command is titled with what the user typed.
+      { id: NEWER, cwd: work, updated_at: '2026-01-02T00:00:00.000Z', title: '/review-pr 42' },
       { id: OLDER, cwd: work, updated_at: '2026-01-01T00:00:00.000Z', title: 'the word is plum' },
     ] })
     expect((await listed(user, { model: CLAUDE, cwd: work, limit: '1' })).body.data.map((row: Json) => row.id)).toEqual([NEWER])
