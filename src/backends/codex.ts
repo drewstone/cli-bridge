@@ -88,6 +88,7 @@ export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown>
 
 export class CodexBackend implements NativeSessionBackend {
   readonly userHostConfiguration = true
+  readonly nativeResume = true
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number

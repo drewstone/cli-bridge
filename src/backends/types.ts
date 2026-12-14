@@ -825,6 +825,8 @@ export interface NativeSessionBackend extends Backend {
   readonly nativeImageInput?: boolean
   /** True when a retained turn can run in the runner's plan mode ({@link NativeTurnOptions.permissionMode}). */
   readonly nativePlanMode?: boolean
+  /** True when a retained session can continue a session the runner started itself (`provider_options.nativeSessionId`). */
+  readonly nativeResume?: boolean
   /**
    * The runner's own commands for a session that would start from `req`, asked of the runner without a turn or a
    * model call. The request carries no agent profile and no MCP servers, so nothing is written into the workspace.

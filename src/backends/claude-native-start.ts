@@ -32,6 +32,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
   readonly userHostConfiguration = true
   readonly nativeImageInput = true
   readonly nativePlanMode = true
+  readonly nativeResume = true
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
