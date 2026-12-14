@@ -33,7 +33,7 @@ const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[
 fs.mkdirSync(path.dirname(file), { recursive: true })
 const record = (type, message) => fs.appendFileSync(file, JSON.stringify({ type, uuid: crypto.randomUUID(), timestamp: new Date().toISOString(), cwd, sessionId, message }) + '\n')
 const say = (text) => process.stdout.write(text + '\r\n')
-let turn = 0, held = null
+let turn = 0, held = null, leaving = false
 const assistant = (id, content, stop) => record('assistant', { id, role: 'assistant', model: 'fixture-model', content, stop_reason: stop,
   usage: { input_tokens: 23, output_tokens: 13 } })
 const finish = (id, tool, text) => {
@@ -47,6 +47,9 @@ const submit = (text) => {
   if (text === 'query') return process.stdout.write('\x1b[6n')
   // What a runner under tmux writes: a question inside a passthrough string, its escape doubled.
   if (text === 'wrapped') return process.stdout.write('\x1bPtmux;\x1b\x1b[c\x1b\\after-wrapped\r\n')
+  // A runner with work to finish before it goes: asked to stop, it takes eight seconds and leaves by itself.
+  // Asked twice, it drops the work and leaves at once, as many terminal programs do.
+  if (text === 'linger') process.on('SIGTERM', () => { if (leaving) process.exit(3); leaving = true; setTimeout(() => process.exit(0), 8000) })
   const id = 'msg_' + (turn += 1), tool = 'toolu_' + turn
   record('user', { role: 'user', content: text })
   assistant(id + '-a', [{ type: 'text', text: 'working on ' + text }, { type: 'tool_use', id: tool, name: 'Bash', input: { command: 'echo ' + text } }], 'tool_use')
@@ -343,4 +346,30 @@ describe('a retained terminal session through the Bridge', () => {
     const status = (await call('GET', `/${id}`)).body.data.status
     expect([status.state, status.reason, status.exitCode]).toEqual(['exited', 'exited', 0])
   }, 30_000)
+
+  it('lets a stopped runner finish leaving, and says so meanwhile', async () => {
+    const id = `leaving-${randomBytes(3).toString('hex')}`
+    const started = await call('POST', `/${id}`, startRequest(id, 'claude-code', { initialPrompt: 'linger' }))
+    expect(started.status, JSON.stringify(started.body)).toBe(200)
+    const observer = await open<RuntimeEventEnvelope>(`${bridge.url}/v1/interactive/${id}/events`)
+    await observer.waitFor((seen) => statuses(seen).at(-1) === 'completed:waiting-for-input', 'the opening turn to settle')
+
+    const material = { operationId: `stop-${randomUUID()}`, ref: started.body.data.ref, control: started.body.data.control }
+    const stop = { ...material, requestDigest: agentInteractiveSessionStopRequestDigest(material) }
+    const asked = await call('DELETE', `/${id}`, stop)
+    // The request answers before the runner is done; the runner is still there and still has its time.
+    expect([asked.body.data.status, asked.body.data.effect]).toEqual(['accepted', 'stop_requested'])
+    expect((await call('GET', `/${id}`)).body.data.status.state).toBe('running')
+    // A second request starts no second stop: a second SIGTERM would make this runner drop its work and exit 3.
+    const again = { ...material, operationId: `stop-${randomUUID()}` }
+    const second = call('DELETE', `/${id}`, { ...again, requestDigest: agentInteractiveSessionStopRequestDigest(again) })
+
+    await observer.waitFor((seen) => statuses(seen).at(-1) === 'cancelled:stopped', 'the runner to leave', 20_000)
+    expect(['stopped', 'stop_requested']).toContain((await second).body.data.effect)
+    const status = (await call('GET', `/${id}`)).body.data.status
+    // Exit code 0 is a runner that finished and left by itself. A killed one reports the signal instead.
+    expect([status.state, status.reason, status.exitCode, status.exitSignal]).toEqual(['exited', 'stopped', 0, undefined])
+    expect((await call('DELETE', `/${id}`, stop)).body.data).toMatchObject({ status: 'replayed', effect: 'stopped' })
+    observer.close()
+  }, 45_000)
 })
