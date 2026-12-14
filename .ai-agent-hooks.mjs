@@ -1,4 +1,4 @@
-// Keep Git hooks deterministic; invoke model review explicitly with `npm run review`.
+// Keep Git hooks deterministic; invoke model review explicitly with `ai-agent-hooks run review`.
 export default {
   artifactsDir: ".git/ai-agent-hooks/runs",
   hooks: {
@@ -26,7 +26,7 @@ export default {
         }
       ]
     },
-    // No git event fires this name; it runs only via `npm run review`. It diffs the branch against
+    // No git event fires this name; it runs only via `ai-agent-hooks run review`. It diffs the branch against
     // its upstream, the same range the pre-push gate used to review.
     review: {
       checks: [

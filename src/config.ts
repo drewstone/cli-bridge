@@ -295,7 +295,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const bearer = env.BRIDGE_BEARER?.trim() || null
   const dataDir = resolve(env.BRIDGE_DATA_DIR ?? './data')
   const backends = new Set(
-    (env.BRIDGE_BACKENDS ?? 'claude,kimi,gemini,sandbox')
+    // Unset: `sandbox` joins only with its API settings, so the default cannot fail on a backend nobody configured.
+    (env.BRIDGE_BACKENDS ?? `claude,kimi,gemini${env.SANDBOX_API_URL?.trim() && env.SANDBOX_API_KEY?.trim() ? ',sandbox' : ''}`)
       .split(',')
       .map(s => s.trim())
       .filter(Boolean)
