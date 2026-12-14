@@ -7,7 +7,8 @@
  * `<config>/projects/<cwd with every non-alphanumeric turned into a dash>/<sessionId>.jsonl`.
  * A root user has `parentUuid` null and string content. The assistant's parent
  * is that user, and its content is text parts. A `last-prompt` record names
- * the leaf. Exact version qualification is owned by
+ * the leaf. Claude 2.1.346 resumes the same records (the same script with
+ * CLAUDE_WANT_VERSION=2.1.346). Exact version qualification is owned by
  * tests/claude-context-transfer-real.test.ts.
  */
 import { createHash } from 'node:crypto'
@@ -27,7 +28,7 @@ import { BackendError, type PreparedContextTransfer, type ProfileMaterialization
  * tests/claude-context-transfer-real.test.ts. Add a version only after that
  * test passes against it (`claude --version`, or CLAUDE_BIN).
  */
-export const CLAUDE_NATIVE_IMPORT_VERSIONS: ReadonlySet<string> = new Set(['2.1.334'])
+export const CLAUDE_NATIVE_IMPORT_VERSIONS: ReadonlySet<string> = new Set(['2.1.334', '2.1.346'])
 
 export function qualifiedClaudeVersion(version: string | undefined): string | undefined {
   if (!version) return undefined
