@@ -12,6 +12,8 @@ import { boundedProbe, resolveHealthProbeTimeoutMs } from '../backends/health.js
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
+import { probeNativeStatus } from '../lib/native-status.js'
+import { readOpenCodeConfig } from '../local-seats.js'
 
 import type { ModelEntry } from '../model-entry.js'
 type CatalogRow = Omit<ModelEntry, 'authentication'>
@@ -27,8 +29,10 @@ const ALIASES: Record<string, readonly ModelSpec[]> = {
 // The opencode/pi catalogs are discovered live from each CLI's own model list
 // (see lib/model-discovery.ts). These curated arrays are the never-empty
 // FALLBACK seed used when discovery fails, and they also define which provider
-// prefixes are routable — discovery keeps only models under these providers,
-// dropping the CLI's free tiers and unconfigured providers.
+// prefixes are routable. OpenCode adds its own `opencode` tier (OpenCode lists only
+// the free models without a key) and each provider its resolved configuration
+// declares, such as a Tangle Sandbox's Router endpoint; other providers OpenCode
+// detects from the environment stay out.
 const OPENCODE_MODELS: ReadonlyArray<ModelSpec> = [
   { id: 'kimi-for-coding/k3', note: 'Kimi K3 via the Kimi Code subscription' },
   { id: 'zai-coding-plan/glm-5.3', note: 'GLM 5.3 via the Z.ai coding plan' },
@@ -94,10 +98,14 @@ export async function collectModels(deps: ModelCatalogDependencies, signal?: Abo
     const name = backend.name
     if (name === 'opencode' || name === 'pi') {
       const isPi = name === 'pi'
+      const bin = (isPi ? deps.piBin : deps.opencodeBin) ?? name
+      const declared = isPi ? [] : [...(await readOpenCodeConfig((args) => probeNativeStatus(bin, args,
+        { timeoutMs: 15_000, cwd: deps.cwd, signal, env: { ...process.env, OPENCODE_DB: ':memory:' } }))).providers.keys()]
+      signal?.throwIfAborted()
       add(name, await discoverModels(name, {
-        bin: (isPi ? deps.piBin : deps.opencodeBin) ?? name,
+        bin,
         args: isPi ? ['--offline', '--list-models'] : ['models'],
-        providers: isPi ? PI_PROVIDERS : OPENCODE_PROVIDERS,
+        providers: isPi ? PI_PROVIDERS : [...new Set([...OPENCODE_PROVIDERS, 'opencode', ...declared])],
         parse: isPi ? parsePiModels : parseOpencodeModels,
         fallback: isPi ? PI_MODELS : OPENCODE_MODELS,
       }, { cwd: deps.cwd, signal }), undefined, '/')
