@@ -204,11 +204,27 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   if (mode === 'unknown' && model && provider !== OPENCODE_ZAI_PLAN_PROVIDER) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
     const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
-    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row))
+    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row)) {
+      const start = provider === 'opencode' ? await openCodeFreeStartModel(probe, config ?? readOpenCodeConfig(probe)) : undefined
       Object.assign(seat, { provider, status: 'authenticated', authMode: 'free', source: 'native_catalog',
-        fix: `opencode models ${provider} --verbose --pure` })
+        fix: `opencode models ${provider} --verbose --pure`, ...(start ? { defaultModel: start } : {}) })
+    }
   }
   return seat
+}
+
+/**
+ * OpenCode names no default model when nothing is configured. With only its own free tier usable, OpenCode 1.19.6
+ * starts a turn on big-pickle (`opencode run` from an empty HOME logs `build · big-pickle`; Tangle Sandbox,
+ * 2026-12-14). Any configured model, stored credential, declared provider or provider key OpenCode finds in the
+ * environment lists other models, and then this names none.
+ */
+const OPENCODE_FREE_START_MODEL = 'opencode/big-pickle'
+async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<OpenCodeConfig>): Promise<string | undefined> {
+  if ((await config).model) return undefined
+  const listed = await probe(['models', '--pure'])
+  const ids = listed.code === 0 ? openCodeCatalogIds(listed.stdout) : []
+  return ids.includes(OPENCODE_FREE_START_MODEL) && ids.every((id) => id.startsWith('opencode/')) ? OPENCODE_FREE_START_MODEL : undefined
 }
 
 /**
@@ -295,6 +311,8 @@ function openCodeCatalogIds(output: string, provider?: string): string[] {
 async function opencodeInventory(store: Record<string, unknown>, probe: OpenCodeProbe): Promise<SeatRow[]> {
   const stored = Object.keys(store).filter((id) => nativeIdentifier(id) === id)
   const config = readOpenCodeConfig(probe)
+  // A stored credential lists that provider's models, so OpenCode then starts elsewhere than its free tier.
+  const start = stored.length ? Promise.resolve(undefined) : openCodeFreeStartModel(probe, config).catch(() => undefined)
   const [declared, free] = await Promise.all([
     config.then(({ providers, model }) => Promise.all([...providers].filter(([id]) => id !== 'opencode' && !stored.includes(id))
       .map(async ([id, entry]): Promise<[string, SeatRow] | undefined> => {
@@ -311,7 +329,7 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
     ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> =>
       [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
     ...declared.filter((row): row is [string, SeatRow] => row !== undefined),
-    ...(free ? [['opencode', free] as [string, SeatRow]] : []),
+    ...(free ? [['opencode', { ...free, ...await start.then((model) => model ? { defaultModel: model } : {}) }] as [string, SeatRow]] : []),
   ]
   const { model } = await config
   return rows.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, row]) =>
