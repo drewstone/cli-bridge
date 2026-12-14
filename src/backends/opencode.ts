@@ -62,6 +62,7 @@ import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continua
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
+import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
   OpencodeContextTransfer,
@@ -203,7 +204,9 @@ export class OpencodeBackend implements NativeSessionBackend {
 
   /** One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. */
   startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
-    return startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv }, req, session, signal)
+    // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
+    return startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv,
+      version: this.installedVersion }, req, session, signal)
   }
 
   /** One turn; it continues once in the same native session when its runner dies (see `chatContinuing`). */
@@ -367,6 +370,8 @@ export class OpencodeBackend implements NativeSessionBackend {
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
+      // The version the health probe read; before any probe it is unknown, and OpenCode installs as it always has.
+      await prepareOpencodePluginPackage(this.installedVersion, codingPlan?.env ?? childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         nativeStore: 'opencode',
