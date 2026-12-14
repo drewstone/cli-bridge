@@ -40,7 +40,7 @@ import {
   CLAUDE_PLAN_ANSWER_SPEC, CLAUDE_PLAN_TOOL, CLAUDE_QUESTION_TOOL, PLAN_FEEDBACK_FIELD, claudeQuestionAnswerSpec, claudeQuestions,
 } from '../../backends/claude-interactions.js'
 import { ACP_PERMISSION, ACP_TURN_SETTLED, AcpNativeSession } from '../../backends/acp-native-session.js'
-import { CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
+import { CODEX_CHILD_TURN, CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
 import {
   CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
 } from '../../backends/codex-interactions.js'
@@ -52,6 +52,7 @@ import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/ope
 import { opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
 import { ClaudeChildTasks } from './claude-child-tasks.js'
+import { CodexChildTasks } from './codex-child-tasks.js'
 
 export interface NativeTurnInput {
   native: NativeSession
@@ -333,6 +334,7 @@ function settledStatus(failure: string | null): StreamEvent {
 /** Per process: Claude's `total_cost_usd` is cumulative per process, so each `result` sends only its increase. */
 const claudeCostTotals = new WeakMap<ClaudeNativeSession, number>()
 const claudeChildTasks = new WeakMap<ClaudeNativeSession, ClaudeChildTasks>()
+const codexChildTasks = new WeakMap<CodexNativeSession, CodexChildTasks>()
 
 /**
  * Claude's step: one stream-json line to canonical events, or null to keep it
@@ -796,7 +798,8 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
  * reports no image view, so `view_image` is Codex's own tool name). Each `thread/tokenUsage/updated`
  * that moved the thread's total is one model call's usage. A `userMessage` item (the prompt or a steer) stays raw: it
  * is the consumption receipt. The first failure sticks, as in one-shot. A question Codex asks in plan mode and the
- * decision on a finished plan are interactions; the plan itself is also a `plan.submitted` event.
+ * decision on a finished plan are interactions; the plan itself is also a `plan.submitted` event. A sub-agent is a
+ * `child-task` (codex-child-tasks.ts); its own items are not the run's and never arrive here.
  */
 function codexStep(
   input: NativeTurnInput,
@@ -812,6 +815,8 @@ function codexStep(
   let processing = false
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
+  const children = codexChildTasks.get(native) ?? new CodexChildTasks()
+  codexChildTasks.set(native, children)
   // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (key: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
     let entry = parts.get(key)
@@ -873,6 +878,7 @@ function codexStep(
     const method = stringValue(event.method)
     const params = recordValue(event.params) ?? {}
     if (!method) return null
+    if (event.type === CODEX_CHILD_TURN) return children.turn(method, params, backendName, boundedRuntimeId)
     if (event.id !== undefined) {
       const nativeId = String(event.id)
       if (method === CODEX_QUESTION_REQUEST) {
@@ -929,6 +935,10 @@ function codexStep(
           id: boundedRuntimeId(`${run.id}:plan:${id}`), revision: 1, body, submittedAt: new Date().toISOString(),
         }) : null
         return plan ? [{ type: 'plan.submitted', plan }] : []
+      }
+      if (item.type === 'subAgentActivity' || item.type === 'collabAgentToolCall') {
+        const updates = children.item(item, backendName, boundedRuntimeId)
+        return updates.length > 0 ? updates : null
       }
       return tool(item, method === 'item/completed')
     }

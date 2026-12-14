@@ -787,6 +787,8 @@ export interface NativeSession {
   steer?(prompt: string, operationId?: string): Promise<void>
   abort(): Promise<void>
   respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void>
+  /** The runner's commands, asked of this live runner. A session without it is listed by {@link NativeSessionBackend.nativeCommands}. */
+  commands?(signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   contextBoundary(input: {
     runId: string
     provider: string
@@ -798,7 +800,6 @@ export interface NativeSession {
   close(): Promise<void>
 }
 
-/** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
 /** One command the runner itself offers. A turn whose text starts with `/name` runs it. */
 export interface NativeRunnerCommand {
   name: string
@@ -809,6 +810,7 @@ export interface NativeRunnerCommand {
   source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
 }
 
+/** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
 export interface NativeTurnOptions {
   /** Image files, handed to the runner as its own image input instead of a path the model must open. */
   images?: readonly { path: string; mediaType: string }[]

@@ -18,6 +18,12 @@
  *   In plan mode the model asks with `item/tool/requestUserInput` and ends its turn with a `plan` item; Codex asks
  *   nothing about the plan, so the Bridge holds the run open for the caller's decision (codex-interactions.ts).
  * - An input item `{ type: 'localImage', path }` reaches the model as an image.
+ * - `skills/list` names the skills Codex finds for a working directory, with no thread and no model call. A skill
+ *   runs when a turn's input carries `{ type: 'skill', name, path }` beside the text `$name ...`.
+ * - `thread/compact/start` compacts the thread as a turn of its own: `turn/started`, a `contextCompaction` item,
+ *   `turn/completed`.
+ * - A sub-agent has a thread of its own that reports on this connection. Its approval requests name that thread,
+ *   so the session answers for the sub-agents its thread started as it does for the thread itself.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -28,7 +34,7 @@ import {
   type AgentEnvironmentCapabilities,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { NativeSession, NativeTurnOptions } from './types.js'
+import type { NativeRunnerCommand, NativeSession, NativeTurnOptions } from './types.js'
 import { CODEX_IMPLEMENT_PLAN, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexPlanDecision, codexQuestionAnswer } from './codex-interactions.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
@@ -36,6 +42,11 @@ import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made frame ending a turn; Codex never sends this type. */
 export const CODEX_TURN_SETTLED = 'cli-bridge.codex.turn_settled'
+/** Bridge-made frame carrying a `turn/started` or `turn/completed` of a sub-agent's own thread. */
+export const CODEX_CHILD_TURN = 'cli-bridge.codex.child_turn'
+/** The one command the Bridge maps itself; Codex's own terminal names it the same. */
+const COMPACT_COMMAND: NativeRunnerCommand = { name: 'compact', description: 'Summarize the conversation so far to free up context', source: 'builtin' }
+const DESCRIPTION_LIMIT = 1_000
 /** Server requests Codex makes for an approval or an answer, answered through {@link CodexNativeSession.respondToNativeInteraction}. */
 export const CODEX_APPROVAL_REQUESTS = new Set([
   'item/commandExecution/requestApproval',
@@ -43,6 +54,11 @@ export const CODEX_APPROVAL_REQUESTS = new Set([
   'mcpServer/elicitation/request',
   CODEX_QUESTION_REQUEST,
 ])
+/** A turn's whole text as `/name` or `/name arguments`. A path such as `/usr/bin/env` is not one. */
+const SLASH_COMMAND = /^\/([A-Za-z0-9][\w.:-]*)(?:\s+([\s\S]*))?$/u
+/** Codex's skill scopes as the sources a command list names. */
+const SKILL_SOURCES: Readonly<Record<string, NativeRunnerCommand['source']>> = { user: 'user', repo: 'project', system: 'builtin', admin: 'managed' }
+type CodexSkill = NativeRunnerCommand & { path: string }
 const INTERRUPT_GRACE_MS = 1_000
 const CLOSE_GRACE_MS = 5_000
 const MAX_LINE_CHARS = 8 * 1024 * 1024
@@ -106,6 +122,9 @@ export class CodexNativeSession implements NativeSession {
   private model: string | null = null
   private effort: string | null = null
   private mode: 'plan' | 'default' = 'default'
+  private initialized = false
+  /** Threads of the sub-agents this thread started. */
+  private readonly children = new Set<string>()
   private readonly approvals = new Map<string, PendingApproval>()
   private readonly queue: Record<string, unknown>[] = []
   private readonly readers: Waiter<Record<string, unknown>>[] = []
@@ -160,11 +179,53 @@ export class CodexNativeSession implements NativeSession {
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
-  /** Initialize the server, then start a thread or resume the recorded one; an unknown id is refused, never replaced. */
-  async start(signal?: AbortSignal): Promise<void> {
+  private async initialize(signal?: AbortSignal): Promise<void> {
+    if (this.initialized) return
     await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' },
       capabilities: { experimentalApi: true } }, 'initialization', signal)
     this.write({ method: 'initialized', params: {} })
+    this.initialized = true
+  }
+
+  /** The enabled skills Codex finds for this working directory. It needs no thread and calls no model. */
+  private async skills(signal?: AbortSignal): Promise<CodexSkill[]> {
+    const listed = await this.call('skills/list', { cwds: [this.options.cwd] }, 'skills list', signal)
+    const entries = Array.isArray(listed.data) ? listed.data.map(record) : []
+    return entries.flatMap((entry) => Array.isArray(entry?.skills) ? entry.skills.map(record) : []).flatMap((skill) => {
+      const name = stringField(skill?.name), path = stringField(skill?.path)
+      if (!name || !path || skill?.enabled === false) return []
+      const description = stringField(skill?.description)?.slice(0, DESCRIPTION_LIMIT)
+      const source = typeof skill?.pluginId === 'string' ? 'plugin' as const : SKILL_SOURCES[stringField(skill?.scope) ?? '']
+      return [{ name, path, ...(description ? { description } : {}), ...(source ? { source } : {}) }]
+    })
+  }
+
+  /**
+   * The commands a turn runs by starting its text with `/name`: the compaction the Bridge maps to
+   * `thread/compact/start`, and Codex's enabled skills. Codex has no list of its terminal's other slash commands,
+   * and they are the terminal's own, so none is named here.
+   */
+  async commands(signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    await this.initialize(signal)
+    const out = new Map<string, NativeRunnerCommand>([[COMPACT_COMMAND.name, COMPACT_COMMAND]])
+    // Codex lists the nearest scope first; the first skill of a name is the one a mention runs.
+    for (const { path: _path, ...skill } of await this.skills(signal)) if (!out.has(skill.name)) out.set(skill.name, skill)
+    return [...out.values()]
+  }
+
+  /** What a turn whose text is `/name args` runs: the compaction, or a skill by its name. Any other text is a prompt as written. */
+  private async slash(prompt: string, signal: AbortSignal): Promise<'compact' | Record<string, unknown>[] | null> {
+    const match = SLASH_COMMAND.exec(prompt.trim())
+    if (!match) return null
+    const name = match[1] ?? '', rest = match[2]?.trim()
+    if (name === COMPACT_COMMAND.name) return rest ? null : 'compact'
+    const skill = (await this.skills(signal)).find((entry) => entry.name === name)
+    return skill ? [{ type: 'skill', name: skill.name, path: skill.path }, ...textInput(`$${skill.name}${rest ? ` ${rest}` : ''}`)] : null
+  }
+
+  /** Initialize the server, then start a thread or resume the recorded one; an unknown id is refused, never replaced. */
+  async start(signal?: AbortSignal): Promise<void> {
+    await this.initialize(signal)
     const { cwd, resumeThreadId } = this.options
     const thread = { cwd, approvalPolicy: 'untrusted', sandbox: this.options.readOnly ? 'read-only' : 'danger-full-access',
       ...(this.options.threadConfig ? { config: this.options.threadConfig } : {}) }
@@ -191,11 +252,20 @@ export class CodexNativeSession implements NativeSession {
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      const input = [...textInput(prompt), ...(options?.images ?? []).map((image) => ({ type: 'localImage', path: image.path }))]
-      const asked = (state.starting = Symbol('turn'))
-      const started = await this.call('turn/start', { threadId: this.threadId, input, ...this.collaboration(mode) }, 'turn start', signal)
-      this.mode = mode
-      nameTurn(state, stringField(record(started.turn)?.id), asked)
+      const images = (options?.images ?? []).map((image) => ({ type: 'localImage', path: image.path }))
+      const slash = await this.slash(prompt, signal)
+      if (slash === 'compact' && images.length === 0) {
+        // Codex compacts as a turn of its own, which its `turn/started` names; the thread's mode is not touched.
+        state.planning = false
+        state.starting = Symbol('turn')
+        await this.call('thread/compact/start', { threadId: this.threadId }, 'compaction', signal)
+      } else {
+        const input = [...(Array.isArray(slash) ? slash : textInput(prompt)), ...images]
+        const asked = (state.starting = Symbol('turn'))
+        const started = await this.call('turn/start', { threadId: this.threadId, input, ...this.collaboration(mode) }, 'turn start', signal)
+        this.mode = mode
+        nameTurn(state, stringField(record(started.turn)?.id), asked)
+      }
       while (true) {
         const event = await this.next(signal)
         yield event
@@ -403,8 +473,10 @@ export class CodexNativeSession implements NativeSession {
     const params = record(message.params) ?? {}
     const state = this.turnState
     if (rpcId !== null) {
-      // Codex waits on every server request. An approval of the running turn goes to the Bridge; the rest are refused.
-      if (state && !state.settling && CODEX_APPROVAL_REQUESTS.has(method) && params.threadId === this.threadId) {
+      // Codex waits on every server request. An approval of the running turn, or of a sub-agent this thread
+      // started, goes to the Bridge; the rest are refused.
+      const ours = params.threadId === this.threadId || (typeof params.threadId === 'string' && this.children.has(params.threadId))
+      if (state && !state.settling && CODEX_APPROVAL_REQUESTS.has(method) && ours) {
         this.approvals.set(String(rpcId), { rpcId, method, params })
         this.enqueue(message)
         return
@@ -418,7 +490,12 @@ export class CodexNativeSession implements NativeSession {
       return
     }
     const threadId = params.threadId ?? record(params.thread)?.id
-    if (threadId !== undefined && threadId !== this.threadId) return
+    if (threadId !== undefined && threadId !== this.threadId) {
+      // A sub-agent's thread: only its turn boundaries reach the run, as the life of that child task.
+      if (state && !state.settling && typeof threadId === 'string' && this.children.has(threadId) && (method === 'turn/started' || method === 'turn/completed'))
+        this.enqueue({ type: CODEX_CHILD_TURN, method, params })
+      return
+    }
     const turnId = stringField(params.turnId) ?? stringField(record(params.turn)?.id)
     if (method === 'turn/completed' && turnId) this.lastTurnId = turnId
     if (!state || state.settling) return
@@ -430,6 +507,9 @@ export class CodexNativeSession implements NativeSession {
       state.steers.delete(item.clientId)
       if (operationId) this.enqueue({ type: 'steer', operationId, clientUserMessageId: item.clientId, state: 'applied' })
     }
+    if (item?.type === 'subAgentActivity' && typeof item.agentThreadId === 'string') this.children.add(item.agentThreadId)
+    if (item?.type === 'collabAgentToolCall' && Array.isArray(item.receiverThreadIds))
+      for (const child of item.receiverThreadIds) if (typeof child === 'string') this.children.add(child)
     if (method === 'item/completed' && item?.type === 'plan' && state.planning && typeof item.id === 'string')
       state.plan = { id: item.id, text: typeof item.text === 'string' ? item.text : '' }
     if (method === 'turn/completed' && (!state.turnId || state.turnId === turnId)) {
