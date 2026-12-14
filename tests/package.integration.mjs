@@ -270,7 +270,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
   const announced = await listening(bare, port, () => bareDiagnostics)
   assert.match(announced, /signed-in runners: claude\n/u)
   const served = await (await fetch(`http://127.0.0.1:${port}/health`)).json()
-  assert.deepEqual(served.backends.map((backend) => backend.name), ['claude'])
+  // /health names the registered harness; BRIDGE_BACKENDS and the announced line use the backend name.
+  assert.deepEqual(served.backends.map((backend) => backend.name), ['claude-code'])
   bare.kill('SIGTERM')
   assert.deepEqual(await bareExited, [0, null], bareDiagnostics)
 })
