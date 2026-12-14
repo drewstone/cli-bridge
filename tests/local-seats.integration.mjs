@@ -299,14 +299,16 @@ test('keyless OpenCode and a provider OpenCode\'s own config declares are usable
   }
   const free = { provider: 'opencode', status: 'authenticated', authMode: 'free', credential: undefined, source: 'native_catalog', defaultModel: undefined }
 
-  // No login, no configuration: OpenCode's free tier is a usable seat, and a missing runner names its install command.
+  // No login, no configuration: OpenCode's free tier is a usable seat, defaulting to the model OpenCode starts a turn on,
+  // and a missing runner names its install command.
   let seats = await inventory()
-  assert.deepEqual(seats.filter((seat) => seat.harness === 'opencode').map(facts), [free])
+  assert.deepEqual(seats.filter((seat) => seat.harness === 'opencode').map(facts), [{ ...free, defaultModel: 'opencode/big-pickle' }])
   assert.equal(seats.find((seat) => seat.harness === 'codex').fix, 'npm install --global @openai/codex')
   let models = await catalog()
   const freeRows = models.filter((row) => row.id.startsWith('opencode/opencode/'))
   assert.ok(freeRows.length, `the catalog lists OpenCode's free models: ${models.map((row) => row.id).join(', ')}`)
   for (const row of freeRows) assert.deepEqual([row.provider, row.authentication.status, row.authentication.authMode], ['opencode', 'authenticated', 'free'], row.id)
+  assert.deepEqual(freeRows.filter((row) => row.default).map((row) => row.id), ['opencode/opencode/big-pickle'], 'the start model is the one default')
 
   // A bare start serves the runner that answers without a login step.
   const port = await new Promise((accept) => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => accept(port)) }) })
@@ -343,6 +345,7 @@ test('keyless OpenCode and a provider OpenCode\'s own config declares are usable
   assert.ok(declared, `the catalog lists the declared provider's model: ${models.map((row) => row.id).join(', ')}`)
   assert.deepEqual([declared.provider, declared.authentication.status, declared.authentication.authMode, declared.default],
     ['fixture-compat', 'configured', 'api_key', true])
+  assert.deepEqual(models.filter((row) => row.default).map((row) => row.id), [declared.id], 'the configured route is the one default')
 })
 
 // A first-run client discovers routes with a bounded GET /v1/models (Braid: 10 s); a fresh listing took 5 to 11 s in a
