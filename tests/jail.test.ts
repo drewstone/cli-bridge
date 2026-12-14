@@ -16,6 +16,7 @@ import {
   authSourcesFor,
   copyAuthIntoJail,
   removeStaleAuthCopies,
+  seedAuthIntoJail,
 } from '../src/jail/auth-preserve.js'
 import { ignoreJailRoot } from '../src/jail/types.js'
 import { anyBackendSpawnsOnHost, loadConfig } from '../src/config.js'
@@ -520,6 +521,35 @@ describe('auth preservation', () => {
 
     expect(await readFile(join(destination, 'settings.json'), 'utf8')).toBe('updated')
     expect(await readFile(join(destination, 'live-run.json'), 'utf8')).toBe('still in use')
+  })
+
+  it('serializes concurrent seedAuthIntoJail into the same jail root', async () => {
+    // Measured failure: multi-seat paper graphs wrap several OpenCode seats into
+    // one shared `.agent-home`; concurrent recursive `cp` raced mkdir of
+    // `.config/opencode/plugins` with EEXIST. Widen the race window with a
+    // nested plugins tree and assert many parallel seeds all complete.
+    const source = await tempDirectory()
+    await writeFile(join(source, 'auth.json'), '{"token":"shared"}')
+    for (let i = 0; i < 40; i++) {
+      const plugin = join(source, 'plugins', `p${i}`)
+      await mkdir(plugin, { recursive: true })
+      await writeFile(join(plugin, 'index.js'), `export default ${i}\n`)
+    }
+    const projectDir = await tempDirectory()
+    const root = join(projectDir, '.agent-home')
+    await mkdir(root, { recursive: true })
+    const sources = [{
+      source,
+      jailRel: '.config/opencode',
+      mode: 'seed-writable' as const,
+    }]
+
+    await Promise.all(Array.from({ length: 24 }, () => seedAuthIntoJail(root, sources)))
+
+    expect(await readFile(join(root, '.config', 'opencode', 'auth.json'), 'utf8')).toBe('{"token":"shared"}')
+    expect(await readFile(join(root, '.config', 'opencode', 'plugins', 'p0', 'index.js'), 'utf8')).toBe(
+      'export default 0\n',
+    )
   })
 
   it('removes dead-process Pi config copies without touching a live process copy', async () => {
