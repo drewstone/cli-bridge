@@ -92,6 +92,20 @@ function ensureGlobalPluginPackage(dir: string, version: string, env: NodeJS.Pro
   return pending
 }
 
+const warmed = new Set<string>()
+
+/**
+ * Starts the global install as soon as the health probe has read OpenCode's version, once per version, so it runs
+ * while a client reads the catalog instead of inside the first turn: on a clean beelink1 home the first turn took
+ * 7.3 s against 3.7 s for the next two (gate beelink1-7aeeef462725b5dd71b62b350479d8d8, 2026-12-14). A turn joins
+ * the install still running and retries one that failed; this never touches a turn's private directory.
+ */
+export function warmOpencodePluginPackage(version: string | undefined): void {
+  if (version === undefined || !/^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u.test(version) || warmed.has(version)) return
+  warmed.add(version)
+  void ensureGlobalPluginPackage(opencodeGlobalConfigDir(process.env), version, process.env)
+}
+
 /**
  * Prepares OpenCode's config directories before the bridge starts OpenCode `version` with `childEnv`: the global one
  * gets the plugin package once, and the turn's private one (OPENCODE_CONFIG_DIR, which the bridge creates fresh) links

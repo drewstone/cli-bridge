@@ -62,7 +62,7 @@ import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continua
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
-import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
+import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
   OpencodeContextTransfer,
@@ -145,6 +145,8 @@ export class OpencodeBackend implements NativeSessionBackend {
     // binary needs its own proof before advertisement.
     this.installedVersion = health.version
     this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedOpenCodeVersion(health.version) !== undefined
+    // Only the real host runner: a test's spawner reports versions no npm install should follow.
+    if (health.state === 'ready' && this.spawner === scopedHostSpawner) warmOpencodePluginPackage(health.version)
     return health
   }
 
