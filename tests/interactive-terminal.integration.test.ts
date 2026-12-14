@@ -234,7 +234,8 @@ describe('a retained terminal session through the Bridge', () => {
     const lastSeen = Math.max(...terminal.items.flatMap((frame) => frame.type === 'output' ? [frame.seq] : []))
     terminal.close()
     observer.close()
-    await expect.poll(async () => (await call('POST', `/${sessionId}/terminal/input`, { connectionId: attached.ref.connectionId, control, data: 'x' })).body.error?.code,
+    // An empty write types nothing; it only asks whether the killed client's connection is gone yet.
+    await expect.poll(async () => (await call('POST', `/${sessionId}/terminal/input`, { connectionId: attached.ref.connectionId, control, data: '' })).body.error?.code,
       { timeout: 10_000 }).toBe('unknown_connection')
     expect((await call('GET', `/${sessionId}`)).body.data.status.state).toBe('running')
 
