@@ -322,8 +322,9 @@ export class RetainedSessionService {
           ...(env ? { env } : {}),
           ...(mcp ? { mcp } : {}),
           interaction_policy: input.interaction_policy ?? 'interactive',
-          // The effective mode is part of the identity only when it is `user`: isolated digests stay what they were.
-          ...(hostConfiguration === 'user' ? { host_configuration: 'user' } : {}),
+          // The digest covers what the caller sent. The mode this Bridge applies to a create that names none is
+          // the server's decision: it is recorded in the metadata and shown in the view, never digested, or a
+          // caller checking the view against its own request would find another session.
         }),
         backend: backend.name,
         model: selectedModel,
