@@ -756,6 +756,7 @@ An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed s
 The session view names the mode in `host_configuration`.
 Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
 One-shot chat requests stay isolated.
+Codex runs one of your hooks only after you have trusted it in Codex itself; the Bridge never writes your Codex home, so it cannot trust a hook for you (measured on Codex 0.177.4: an untrusted hook is listed and skipped).
 
 ### Continuing a session you started in your terminal
 
