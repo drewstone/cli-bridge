@@ -95,12 +95,10 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         fix: credential ? fixFor(credential) : override ? fixFor(override) : 'claude auth status --json',
       }
     }
-    // OpenCode opens SQLite even for auth and model inventory. Admission runs before the
-    // jail prepares the persistent session database, and these queries need only config
-    // and credentials. Keep their transient SQLite state out of the actual session.
-    const statusEnv = key === 'opencode' ? { ...native.env, OPENCODE_DB: ':memory:' } : native.env
-    const opencode = (args: readonly string[]) => sharedOpenCodeRead([bin, args, options.cwd ?? '', statusEnv], () => probe(bin, args, statusEnv))
-    const result = key === 'opencode' ? await opencode([...native.flags, ...nativeArgs]) : await probe(bin, [...native.flags, ...nativeArgs], statusEnv)
+    // OpenCode opens SQLite even for auth and model inventory. Admission runs before the jail prepares the persistent
+    // session database, and these queries need only config and credentials; openCodeReader keeps that state in memory.
+    const opencode = openCodeReader(bin, { cwd: options.cwd, env: native.env, timeoutMs: timeout, signal: options.signal })
+    const result = key === 'opencode' ? await opencode([...native.flags, ...nativeArgs]) : await probe(bin, [...native.flags, ...nativeArgs], native.env)
     if (result.code === 'ENOENT') {
       delete fact.fix
       return { ...fact, status: 'missing', ...(installCommands[harness] ? { fix: installCommands[harness] } : {}) }
@@ -206,31 +204,58 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   if (mode === 'unknown' && model && provider !== OPENCODE_ZAI_PLAN_PROVIDER) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
     const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
-    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row))
+    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row)) {
+      const start = provider === 'opencode' ? await openCodeFreeStartModel(probe, config ?? readOpenCodeConfig(probe)) : undefined
       Object.assign(seat, { provider, status: 'authenticated', authMode: 'free', source: 'native_catalog',
-        fix: `opencode models ${provider} --verbose --pure` })
+        fix: `opencode models ${provider} --verbose --pure`, ...(start ? { defaultModel: start } : {}) })
+    }
   }
   return seat
 }
 
 /**
- * OpenCode's completed read-only answers (credential list, catalog, resolved configuration), shared for a few seconds
- * between reads with the same binary, arguments, directory and environment. `/v1/models` describes each OpenCode route
- * with the same reads, one route at a time: unshared, a Sandbox's 13 routes took 33.7 s. A timed out, aborted or
- * unstarted read is never shared, and no read is shared while it runs.
+ * OpenCode names no default model when nothing is configured. With only its own free tier usable, OpenCode 1.19.6
+ * starts a turn on big-pickle (`opencode run` from an empty HOME logs `build · big-pickle`; Tangle Sandbox,
+ * 2026-12-14). Any configured model, stored credential, declared provider or provider key OpenCode finds in the
+ * environment lists other models, and then this names none.
  */
-const openCodeReads = new Map<string, { at: number; result: NativeStatus }>()
-const OPENCODE_READ_SHARE_MS = 5_000
-async function sharedOpenCodeRead(identity: unknown, read: () => Promise<NativeStatus>): Promise<NativeStatus> {
-  const key = createHash('sha256').update(JSON.stringify(identity, (_, value: unknown) =>
-    value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort()) : value)).digest('hex')
-  const now = Date.now()
-  for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
-  const shared = openCodeReads.get(key)
-  if (shared) return shared.result
-  const result = await read()
-  if (typeof result.code === 'number') openCodeReads.set(key, { at: Date.now(), result })
-  return result
+const OPENCODE_FREE_START_MODEL = 'opencode/big-pickle'
+async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<OpenCodeConfig>): Promise<string | undefined> {
+  if ((await config).model) return undefined
+  const listed = await probe(['models', '--pure'])
+  const ids = listed.code === 0 ? openCodeCatalogIds(listed.stdout) : []
+  return ids.includes(OPENCODE_FREE_START_MODEL) && ids.every((id) => id.startsWith('opencode/')) ? OPENCODE_FREE_START_MODEL : undefined
+}
+
+/**
+ * OpenCode's read-only answers (credential list, catalog, resolved configuration), shared for ten seconds between reads
+ * with the same binary, arguments, directory and environment, and joined while one runs. `/v1/models` describes each
+ * OpenCode route with the same reads, one route at a time: unshared, a Sandbox's 13 routes took 33.7 s, past a first-run
+ * client's 10 s discovery bound. A read that timed out, was aborted or did not start is not kept.
+ */
+const openCodeReads = new Map<string, { at: number; result: Promise<NativeStatus> }>()
+const OPENCODE_READ_SHARE_MS = 10_000
+
+/** A bounded OpenCode read with the sharing above; seat inventory and the model route use the same identity. */
+export function openCodeReader(bin: string, options: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }): OpenCodeProbe {
+  // OpenCode opens SQLite even for auth and model inventory; keep that transient state out of any real session.
+  const env = { ...options.env, OPENCODE_DB: ':memory:' }
+  const cwd = options.cwd ?? process.cwd()
+  return (args) => {
+    const key = createHash('sha256').update(JSON.stringify([bin, args, cwd, Object.entries(env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)])).digest('hex')
+    const now = Date.now()
+    for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
+    const shared = openCodeReads.get(key)
+    if (shared) return shared.result
+    const result = probeNativeStatus(bin, args, { timeoutMs: options.timeoutMs, signal: options.signal, cwd: options.cwd, env })
+    const entry = { at: now, result }
+    openCodeReads.set(key, entry)
+    void result.then((read) => {
+      if (typeof read.code !== 'number' && openCodeReads.get(key) === entry) openCodeReads.delete(key)
+      else entry.at = Date.now()
+    }, () => { if (openCodeReads.get(key) === entry) openCodeReads.delete(key) })
+    return result
+  }
 }
 
 type OpenCodeProbe = (args: readonly string[]) => Promise<NativeStatus>
@@ -286,6 +311,8 @@ function openCodeCatalogIds(output: string, provider?: string): string[] {
 async function opencodeInventory(store: Record<string, unknown>, probe: OpenCodeProbe): Promise<SeatRow[]> {
   const stored = Object.keys(store).filter((id) => nativeIdentifier(id) === id)
   const config = readOpenCodeConfig(probe)
+  // A stored credential lists that provider's models, so OpenCode then starts elsewhere than its free tier.
+  const start = stored.length ? Promise.resolve(undefined) : openCodeFreeStartModel(probe, config).catch(() => undefined)
   const [declared, free] = await Promise.all([
     config.then(({ providers, model }) => Promise.all([...providers].filter(([id]) => id !== 'opencode' && !stored.includes(id))
       .map(async ([id, entry]): Promise<[string, SeatRow] | undefined> => {
@@ -302,7 +329,7 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
     ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> =>
       [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
     ...declared.filter((row): row is [string, SeatRow] => row !== undefined),
-    ...(free ? [['opencode', free] as [string, SeatRow]] : []),
+    ...(free ? [['opencode', { ...free, ...await start.then((model) => model ? { defaultModel: model } : {}) }] as [string, SeatRow]] : []),
   ]
   const { model } = await config
   return rows.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, row]) =>

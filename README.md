@@ -584,6 +584,12 @@ keep `provider: null`; configured credentials remain distinct from authenticated
 These fields describe native configuration; served model identity comes from a completed turn.
 `codex/default` remains a no-override route; use a concrete native default row when one is reported.
 
+The server answers from its last complete listing while the runners' credential, configuration and project files,
+the environment, and the home, XDG and `PATH` directories are unchanged. A login, a config edit or an install
+reaches the next request. After 30 seconds a request still gets that listing and starts a fresh read in the
+background; after 10 minutes it waits for one. Reads are shared, so a client that timed out joins the read on retry.
+Admission still checks native authentication at every invocation.
+
 Set `BRIDGE_SUBSCRIPTIONS_ONLY=1` (or captured `Config.subscriptionsOnly`) to require authenticated
 subscription evidence at every new native invocation and retained continuation. Replay, reads and
 cancellation remain available. Admission refusals use HTTP403 and the same SSE/durable error:
