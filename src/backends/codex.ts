@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { registerJailReadable } from '../jail/index.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
-import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend,
+import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeRunnerCommand, NativeSession, NativeSessionBackend,
   NativeSubscriptionInvocation, PreparedContextTransfer } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, BRIDGE_RESERVED_FAILURE_CODES, terminalOutcome } from './types.js'
@@ -64,6 +64,9 @@ export interface CodexBackendOptions {
 
 /** Bound on each app-server request of a retained session. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 30_000
+/** A command list answers a menu: it waits this long for a runner slot, and gives up after this long in all. */
+const COMMANDS_SLOT_WAIT_MS = 5_000
+const COMMANDS_TIMEOUT_MS = 15_000
 
 /**
  * The JSON Schema Codex `exec --output-schema` should constrain, taken from
@@ -257,6 +260,28 @@ export class CodexBackend implements NativeSessionBackend {
         admission.require()
       },
     })
+  }
+
+  /**
+   * The command list of a short-lived app-server started the way a session's runner starts. It opens no thread
+   * and calls no model. A session with a live runner asks that runner instead (`CodexNativeSession.commands`):
+   * an unconfined subscription runner holds the account queue for its whole life, so a second process waits
+   * behind it, and this one gives up after {@link COMMANDS_TIMEOUT_MS}.
+   */
+  async nativeCommands(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
+    const stop = AbortSignal.any([AbortSignal.timeout(COMMANDS_TIMEOUT_MS), ...(signal ? [signal] : [])])
+    const { cwd, spawned, releaseState } = await this.launch({ ...req, acquireDeadlineMs: COMMANDS_SLOT_WAIT_MS }, null, stop,
+      { head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
+    const native = new CodexNativeSession(spawned, { capabilities: this.nativeCapabilities(), cwd: cwd ?? process.cwd(),
+      resumeThreadId: null, readOnly: true, requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState })
+    try {
+      if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout)
+        throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
+      return await native.commands(stop)
+    } finally {
+      await native.close().catch(() => {})
+    }
   }
 
   /** One turn; it continues once in the same native thread when its runner dies (see `chatContinuing`). */

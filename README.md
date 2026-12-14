@@ -827,6 +827,7 @@ A retained Codex session answers on the same wire as the Claude Code session abo
 | asks to run a command, change a file or call an MCP tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
 | asks the user a question while planning | an `interaction` of kind `question`: one field per question, `q1`, `q2`, ..., a `select` with Codex's options, or free `text` when it offers none | `data: { "q1": ["Blue"] }`, or `declined` |
 | finishes a plan | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
+| starts a sub-agent | `child-task` events with one `childId` per sub-agent: `started`, `running`, then `completed`, `failed` or `cancelled` | nothing; an approval the sub-agent asks for is a `permission` interaction of the run |
 
 A turn plans with `provider_options: { "permissionMode": "plan" }`, which the Bridge sends as Codex's plan collaboration mode; the next ordinary turn returns the thread to its default mode.
 Codex asks a question in plan mode only. Outside it a question is part of the reply, and the answer is the next turn.
@@ -838,6 +839,15 @@ Codex ends a planning turn with the plan and asks nothing about it, so the Bridg
 - a refusal without feedback ends the run, and nothing is implemented.
 
 An `image` part with an absolute `path` reaches Codex as its own image input, under the path rule above.
+
+`GET /v1/sessions/:id/commands` lists `compact` and the skills Codex has enabled for the session's working directory, each with the `source` Codex gives it (`user`, `project`, `builtin`, `managed` or `plugin`).
+A session whose runner is alive asks that runner; before the first turn the Bridge asks a short-lived one that opens no thread.
+A turn whose whole text is `/compact` runs Codex's own compaction of the thread and has no reply text.
+A turn that starts with `/skill-name` runs that skill with the rest of the text as its request.
+Any other text that starts with `/` is a prompt as written: the other slash commands of Codex's terminal belong to the terminal, and the app-server has no call for them.
+
+A sub-agent runs on a Codex thread of its own. Its messages and tool calls are not parts of the run's message, and are not sent as events.
+A sub-agent that finished and is then given a follow-up stays `completed`: the Bridge reports its first task only.
 
 ### `POST /profiles/:id/v1/chat/completions`
 

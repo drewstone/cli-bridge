@@ -365,7 +365,7 @@ export class RetainedSessionService {
 
   /** The commands the session's runner offers. A turn whose text starts with `/name` runs one. */
   async commands(id: string, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
-    return await this.runnerCommands.list(this.state.require(id), signal)
+    return await this.runnerCommands.list(this.state.require(id), signal, this.state.nativeControl(id)?.session)
   }
 
   beginTurn(
