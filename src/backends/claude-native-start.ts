@@ -26,6 +26,8 @@ const ACK_TIMEOUT_CAP_MS = 30_000
 export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionBackend {
   readonly nativeModes = ['byob'] as const
   readonly userHostConfiguration = true
+  readonly nativeImageInput = true
+  readonly nativePlanMode = true
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -34,7 +36,8 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       sessions: { continue: true, list: true, messages: true },
       nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
       structuredOutput: { jsonSchema: true },
-      interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+      // `question` is Claude's AskUserQuestion and `plan` its ExitPlanMode; both wait on the caller like a permission.
+      interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
         secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
       workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
     }

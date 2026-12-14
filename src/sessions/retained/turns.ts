@@ -23,6 +23,7 @@ import { RunAdmissionClosedError, RunIdentityConflictError, type RunRegistry } f
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { admittedTurnInteractions, isNativeBackend } from './capabilities.js'
+import { nativeTurnOptions } from './turn-options.js'
 import { assertRetainedBoundaryMatches, verifyRetainedBoundary } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
 import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
@@ -406,6 +407,8 @@ export class RetainedTurnRunner {
       releaseNativeAttachment = run.reserveNativeControlAttachment()
       const request = this.requestFor(retained, input, prompt, interactions, interactionPolicy, config, contextMessages,
         options.childLineage)
+      const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: request.providerOptions,
+        cwd: retained.cwd, userHost: request.hostConfiguration === 'user', jailed: request.jailSpec !== undefined })
       await this.admitSubscription?.(request, backend.name, run.signal)
       // Read the working repository before the harness runs, so commits made by this turn are told from earlier ones.
       await this.changes?.begin({
@@ -465,10 +468,7 @@ export class RetainedTurnRunner {
         ...(native.providerSessionId() ? { internalId: native.providerSessionId() } : {}),
         ...(request.profile_materialization_receipt
           ? {
-              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<
-                string,
-                unknown
-              >,
+              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<string, unknown>,
             }
           : {}),
       })
@@ -477,6 +477,7 @@ export class RetainedTurnRunner {
         canonicalTurn({
           native: settledNative,
           toolChoice: input.tool_choice,
+          turnOptions,
           run,
           sessionId: id,
           prompt,
