@@ -41,6 +41,7 @@ import { mountProfiles } from './routes/profiles.js'
 import { mountResponses } from './routes/responses.js'
 import { mountSessions } from './routes/sessions.js'
 import { mountRuns } from './routes/runs.js'
+import { mountInteractive } from './routes/interactive.js'
 import { continueInterruptedRuns } from './runs/continue-interrupted.js'
 import { RetainedSessionService, mountRetainedSessions } from './sessions/retained.js'
 import { mountCadRender } from './routes/cad-render.js'
@@ -265,7 +266,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe })
   mountSessions(app, { sessions, retained })
   mountRetainedSessions(app, retained, { includeSessionList: false })
-  mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions })
+  mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
   mountProfiles(app, { catalog }); mountResponses(app)
   mountChatCompletions(app, {
     registry, callerTools,
