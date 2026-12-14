@@ -4,7 +4,7 @@
  * cancellation propagates without returning or caching a fallback.
  */
 
-import { probeNativeStatus } from './native-status.js'
+import { probeNativeStatus, type NativeStatus } from './native-status.js'
 
 export interface ModelSpec {
   id: string
@@ -22,6 +22,8 @@ export interface DiscoverySpec {
   parse: (stdout: string, providers: readonly string[]) => string[]
   /** Curated seed, used when discovery fails or returns nothing. Never empty. */
   fallback: readonly ModelSpec[]
+  /** Runs the listing instead of a fresh bounded process, e.g. one already started and shared. */
+  read?: (args: readonly string[]) => Promise<NativeStatus>
 }
 
 const TTL_MS = 5 * 60_000
@@ -69,7 +71,7 @@ export async function discoverModels(harness: string, spec: DiscoverySpec, optio
   if (cached && Date.now() - cached.at < TTL_MS) return cached.models
 
   try {
-    const result = await probeNativeStatus(spec.bin, spec.args, { timeoutMs: EXEC_TIMEOUT_MS, ...options })
+    const result = await (spec.read ? spec.read(spec.args) : probeNativeStatus(spec.bin, spec.args, { timeoutMs: EXEC_TIMEOUT_MS, ...options }))
     options.signal?.throwIfAborted()
     const ids = result.stdout ? spec.parse(result.stdout, spec.providers) : []
     if (!ids.length) throw new Error('Native model discovery returned no routable models')

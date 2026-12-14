@@ -84,16 +84,17 @@ interface ModelCatalogDependencies {
 /** The HTTP and local consumers use identical route collection and native facts. */
 export async function collectModels(deps: ModelCatalogDependencies, signal?: AbortSignal): Promise<ModelEntry[]> {
   signal?.throwIfAborted()
-  // Backends are read side by side and keep the registry's order: a first-run client bounds this whole route (Braid: 10 s).
-  const rows = await Promise.all(deps.registry.all().map((backend) => backendRows(deps, backend, signal)))
+  // Each backend is read and described side by side, in the registry's order: a first-run client bounds this whole
+  // route (Braid: 10 s), and one slow native reader (Codex's catalog, about 2 s) no longer waits behind the others.
+  // Descriptions never cross backends: every id carries its backend's prefix.
+  const described = await Promise.all(deps.registry.all().map(async (backend) => deps.describe(await backendRows(deps, backend, signal), signal)))
   signal?.throwIfAborted()
-  const described = await deps.describe(rows.flat(), signal)
-  signal?.throwIfAborted()
-  return described
+  return described.flat()
 }
 
-/** The reads that describing OpenCode's routes repeats: its credential list and its own tier's priced catalog. */
-const OPENCODE_DESCRIBE_READS: ReadonlyArray<readonly string[]> = [['auth', 'list', '--pure'], ['models', 'opencode', '--verbose', '--pure']]
+/** OpenCode's reads for its routes: the model list and resolved config, then the credential list and its own tier's
+ * priced catalog that describing the routes repeats. */
+const OPENCODE_READS: ReadonlyArray<readonly string[]> = [['models'], ['debug', 'config', '--pure'], ['auth', 'list', '--pure'], ['models', 'opencode', '--verbose', '--pure']]
 
 async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<BackendRegistry['all']>[number], signal?: AbortSignal): Promise<CatalogRow[]> {
   const data: CatalogRow[] = []
@@ -103,11 +104,11 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
       ...(model.note ? { note: model.note } : {}) })
   }
   const name = backend.name
-  // Describing OpenCode's routes needs these reads; started now, they run beside the health probe and the model list,
-  // and the descriptions join them (same binary, directory and environment).
+  // OpenCode's reads start now, beside the health probe and each other; the model list, the config and the route
+  // descriptions join them (same binary, directory and environment).
   const opencode = name === 'opencode'
     ? openCodeReader(deps.opencodeBin ?? name, { cwd: deps.cwd, env: process.env, timeoutMs: 15_000, signal }) : undefined
-  if (opencode) for (const args of OPENCODE_DESCRIBE_READS) void opencode(args)
+  if (opencode) for (const args of OPENCODE_READS) void opencode(args)
   const health = await boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
   signal?.throwIfAborted()
   if (health.state !== 'ready') return data
@@ -121,6 +122,7 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
       providers: isPi ? PI_PROVIDERS : [...new Set([...OPENCODE_PROVIDERS, 'opencode', ...declared])],
       parse: isPi ? parsePiModels : parseOpencodeModels,
       fallback: isPi ? PI_MODELS : OPENCODE_MODELS,
+      ...(opencode ? { read: (args: readonly string[]) => opencode(args) } : {}),
     }, { cwd: deps.cwd, signal }), undefined, '/')
   } else if (name === 'sandbox') {
     add((deps.catalog?.list() ?? []).map((entry) => ({ id: entry.id,
