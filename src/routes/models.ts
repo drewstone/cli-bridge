@@ -7,8 +7,12 @@
  * skips that prefix.
  */
 
+import { createHash } from 'node:crypto'
+import { readdirSync, statSync } from 'node:fs'
+import { delimiter, dirname, join } from 'node:path'
 import type { Hono } from 'hono'
 import { boundedProbe, resolveHealthProbeTimeoutMs } from '../backends/health.js'
+import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
@@ -83,13 +87,93 @@ interface ModelCatalogDependencies {
 
 /** The HTTP and local consumers use identical route collection and native facts. */
 export async function collectModels(deps: ModelCatalogDependencies, signal?: AbortSignal): Promise<ModelEntry[]> {
+  return (await readModels(deps, signal)).models
+}
+
+async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal): Promise<{ models: ModelEntry[]; complete: boolean }> {
   signal?.throwIfAborted()
-  // Each backend is read and described side by side, in the registry's order: a first-run client bounds this whole
-  // route (Braid: 10 s), and one slow native reader (Codex's catalog, about 2 s) no longer waits behind the others.
-  // Descriptions never cross backends: every id carries its backend's prefix.
-  const described = await Promise.all(deps.registry.all().map(async (backend) => deps.describe(await backendRows(deps, backend, signal), signal)))
+  const backends = deps.registry.all()
+  // Every health probe first, then each ready backend's rows and descriptions side by side, in the registry's order.
+  // A first-run client bounds this whole read (Braid: 10 s). The probes never share the CPU with OpenCode's catalog
+  // reads: run together on a Sandbox's two cores, one listing in three came back without OpenCode's routes.
+  const health = await Promise.all(backends.map((backend) => boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)))
   signal?.throwIfAborted()
-  return described.flat()
+  const described = await Promise.all(backends.map(async (backend, index) => {
+    if (health[index]!.state !== 'ready') return []
+    const rows = await backendRows(deps, backend, signal)
+    return rows.length ? deps.describe(rows, signal) : []
+  }))
+  signal?.throwIfAborted()
+  // A probe that failed or timed out may pass on the next read; a missing binary is the host's state.
+  return { models: described.flat(), complete: health.every(({ state }) => state !== 'error') }
+}
+
+/** A listing answers without a refresh for LISTING_FRESH_MS; until LISTING_MAX_AGE_MS it answers while one runs. */
+const LISTING_FRESH_MS = 30_000
+const LISTING_MAX_AGE_MS = 10 * 60_000
+
+/**
+ * GET /v1/models answers from the last listing while the native state it was read from is unchanged. A fresh read
+ * took 5 to 11 s in a Tangle Sandbox, and Braid gives each discovery 10 s. A read is shared and runs to completion,
+ * so a client that gave up and asks again joins it. Admission reads native state afresh before every dispatch, so
+ * a reused listing never admits a route.
+ */
+function createListing(deps: ModelCatalogDependencies): () => Promise<ModelEntry[]> {
+  type Listing = { fingerprint: string; started: number; models: Promise<ModelEntry[]> }
+  let current: Listing | undefined
+  let reading: Listing | undefined
+  const read = (fingerprint: string): Listing => {
+    const listing: Listing = { fingerprint, started: Date.now(), models: Promise.resolve([]) }
+    listing.models = readModels(deps).then(({ models, complete }) => {
+      if (complete && (!current || current.started <= listing.started)) current = listing
+      return models
+    }).finally(() => { if (reading === listing) reading = undefined })
+    reading = listing
+    return listing
+  }
+  return async () => {
+    const fingerprint = nativeStateFingerprint(deps)
+    const age = current ? Date.now() - current.started : Infinity
+    if (current?.fingerprint === fingerprint && age < LISTING_MAX_AGE_MS) {
+      if (age >= LISTING_FRESH_MS && !reading) read(fingerprint).models.catch(() => undefined)
+      return current.models
+    }
+    return (reading?.fingerprint === fingerprint ? reading : read(fingerprint)).models
+  }
+}
+
+/** Project files the runners read from the working directory. */
+const PROJECT_CONFIG = ['opencode.json', 'opencode.jsonc', '.opencode', '.claude/settings.json', '.claude/settings.local.json',
+  '.codex/config.toml', '.pi/settings.json']
+
+/**
+ * What a listing is read from, by file stats alone: the environment and working directory, each registered runner's
+ * credential and configuration files (the sources `authSourcesFor` copies into a jail), its project files, and the
+ * directories a login or an install adds an entry to (home, the XDG bases, each PATH directory). A source with a file
+ * list is read by those files only: Codex writes temporary files into its home on every read.
+ */
+function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
+  const hash = createHash('sha256')
+  const stat = (path: string): void => {
+    let state = 'absent'
+    try { const found = statSync(path); state = `${found.ino}:${found.size}:${found.mtimeMs}` } catch { /* An absent file is part of the state. */ }
+    hash.update(`${path}\0${state}\n`)
+  }
+  const env = process.env, home = backendHome(), cwd = deps.cwd ?? process.cwd()
+  hash.update(JSON.stringify([cwd, Object.entries(env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]))
+  for (const directory of [home, join(home, '.config'), join(home, '.local/share'), env.XDG_CONFIG_HOME, env.XDG_DATA_HOME,
+    env.CODEX_HOME && dirname(env.CODEX_HOME), env.PI_CODING_AGENT_DIR && dirname(env.PI_CODING_AGENT_DIR), cwd,
+    ...(env.PATH ?? '').split(delimiter)]) if (directory) stat(directory)
+  for (const file of PROJECT_CONFIG) stat(join(cwd, file))
+  for (const backend of deps.registry.all()) for (const { source, only } of authSourcesFor(backend.name)) {
+    let entries: readonly string[] | undefined = only
+    if (!entries) {
+      try { entries = readdirSync(source, { withFileTypes: true }).filter((entry) => !entry.isDirectory()).map(({ name }) => name).sort() }
+      catch { stat(source) }
+    }
+    for (const entry of entries ?? []) stat(join(source, entry))
+  }
+  return hash.digest('hex')
 }
 
 /** OpenCode's reads for its routes: the model list and resolved config, then the credential list and its own tier's
@@ -104,14 +188,11 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
       ...(model.note ? { note: model.note } : {}) })
   }
   const name = backend.name
-  // OpenCode's reads start now, beside the health probe and each other; the model list, the config and the route
-  // descriptions join them (same binary, directory and environment).
+  // OpenCode's reads start together; the model list, the config and the route descriptions join them (same binary,
+  // directory and environment).
   const opencode = name === 'opencode'
     ? openCodeReader(deps.opencodeBin ?? name, { cwd: deps.cwd, env: process.env, timeoutMs: 15_000, signal }) : undefined
   if (opencode) for (const args of OPENCODE_READS) void opencode(args)
-  const health = await boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
-  signal?.throwIfAborted()
-  if (health.state !== 'ready') return data
   if (name === 'opencode' || name === 'pi') {
     const isPi = name === 'pi'
     const declared = opencode ? [...(await readOpenCodeConfig(opencode)).providers.keys()] : []
@@ -134,5 +215,6 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
 }
 
 export function mountModels(app: Hono, deps: ModelCatalogDependencies): void {
-  app.get('/v1/models', async (c) => c.json({ object: 'list', data: await collectModels(deps, c.req.raw.signal) }))
+  const listing = createListing(deps)
+  app.get('/v1/models', async (c) => c.json({ object: 'list', data: await listing() }))
 }
