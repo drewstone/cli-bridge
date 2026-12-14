@@ -125,6 +125,11 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
     async describe(rows: readonly CatalogRow[], signal?: AbortSignal): Promise<ModelEntry[]> {
       signal?.throwIfAborted()
       const read = context('describe', cwd, signal)
+      // Each backend's facts are read in order and backends side by side, so one slow native reader (Codex's catalog
+      // takes about 2 s) does not hold every other backend's rows; the loop below then reads the settled cache.
+      await Promise.all([...new Set(rows.map((row) => row.backend))].map(async (backend) => {
+        for (const row of rows) if (row.backend === backend) await read(row).catch(() => undefined)
+      }))
       const output: ModelEntry[] = []
       for (const row of rows) {
         const facts = await read(row)

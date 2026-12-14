@@ -12,8 +12,7 @@ import { boundedProbe, resolveHealthProbeTimeoutMs } from '../backends/health.js
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
-import { probeNativeStatus } from '../lib/native-status.js'
-import { readOpenCodeConfig } from '../local-seats.js'
+import { openCodeReader, readOpenCodeConfig } from '../local-seats.js'
 
 import type { ModelEntry } from '../model-entry.js'
 type CatalogRow = Omit<ModelEntry, 'authentication'>
@@ -84,41 +83,52 @@ interface ModelCatalogDependencies {
 
 /** The HTTP and local consumers use identical route collection and native facts. */
 export async function collectModels(deps: ModelCatalogDependencies, signal?: AbortSignal): Promise<ModelEntry[]> {
-    signal?.throwIfAborted()
+  signal?.throwIfAborted()
+  // Backends are read side by side and keep the registry's order: a first-run client bounds this whole route (Braid: 10 s).
+  const rows = await Promise.all(deps.registry.all().map((backend) => backendRows(deps, backend, signal)))
+  signal?.throwIfAborted()
+  const described = await deps.describe(rows.flat(), signal)
+  signal?.throwIfAborted()
+  return described
+}
+
+/** The reads that describing OpenCode's routes repeats: its credential list and its own tier's priced catalog. */
+const OPENCODE_DESCRIBE_READS: ReadonlyArray<readonly string[]> = [['auth', 'list', '--pure'], ['models', 'opencode', '--verbose', '--pure']]
+
+async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<BackendRegistry['all']>[number], signal?: AbortSignal): Promise<CatalogRow[]> {
   const data: CatalogRow[] = []
-  const add = (backend: string, models: readonly ModelSpec[], prefix = `${backend}/`, providerSeparator?: '/' | '@'): void => {
-    for (const model of models) data.push({ id: prefix + model.id, object: 'model', backend,
+  const add = (models: readonly ModelSpec[], prefix = `${backend.name}/`, providerSeparator?: '/' | '@'): void => {
+    for (const model of models) data.push({ id: prefix + model.id, object: 'model', backend: backend.name,
       provider: providerSeparator ? model.id.split(providerSeparator)[0]! : null,
       ...(model.note ? { note: model.note } : {}) })
   }
-  for (const backend of deps.registry.all()) {
-    const health = await boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
-    signal?.throwIfAborted()
-    if (health.state !== 'ready') continue
-    const name = backend.name
-    if (name === 'opencode' || name === 'pi') {
-      const isPi = name === 'pi'
-      const bin = (isPi ? deps.piBin : deps.opencodeBin) ?? name
-      const declared = isPi ? [] : [...(await readOpenCodeConfig((args) => probeNativeStatus(bin, args,
-        { timeoutMs: 15_000, cwd: deps.cwd, signal, env: { ...process.env, OPENCODE_DB: ':memory:' } }))).providers.keys()]
-      signal?.throwIfAborted()
-      add(name, await discoverModels(name, {
-        bin,
-        args: isPi ? ['--offline', '--list-models'] : ['models'],
-        providers: isPi ? PI_PROVIDERS : [...new Set([...OPENCODE_PROVIDERS, 'opencode', ...declared])],
-        parse: isPi ? parsePiModels : parseOpencodeModels,
-        fallback: isPi ? PI_MODELS : OPENCODE_MODELS,
-      }, { cwd: deps.cwd, signal }), undefined, '/')
-    } else if (name === 'sandbox') {
-      add(name, (deps.catalog?.list() ?? []).map((entry) => ({ id: entry.id,
-        note: entry.profile.description ?? 'sandbox AgentProfile' })))
-      data.push({ id: 'sandbox', object: 'model', backend: name, provider: null,
-        note: 'inline profile mode — pass full AgentProfile in body field `agent_profile`' })
-    } else add(name, ALIASES[name] ?? [], undefined, name === 'claudish' ? '@' : undefined)
-  }
-  const described = await deps.describe(data, signal)
+  const name = backend.name
+  // Describing OpenCode's routes needs these reads; started now, they run beside the health probe and the model list,
+  // and the descriptions join them (same binary, directory and environment).
+  const opencode = name === 'opencode'
+    ? openCodeReader(deps.opencodeBin ?? name, { cwd: deps.cwd, env: process.env, timeoutMs: 15_000, signal }) : undefined
+  if (opencode) for (const args of OPENCODE_DESCRIBE_READS) void opencode(args)
+  const health = await boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
   signal?.throwIfAborted()
-  return described
+  if (health.state !== 'ready') return data
+  if (name === 'opencode' || name === 'pi') {
+    const isPi = name === 'pi'
+    const declared = opencode ? [...(await readOpenCodeConfig(opencode)).providers.keys()] : []
+    signal?.throwIfAborted()
+    add(await discoverModels(name, {
+      bin: (isPi ? deps.piBin : deps.opencodeBin) ?? name,
+      args: isPi ? ['--offline', '--list-models'] : ['models'],
+      providers: isPi ? PI_PROVIDERS : [...new Set([...OPENCODE_PROVIDERS, 'opencode', ...declared])],
+      parse: isPi ? parsePiModels : parseOpencodeModels,
+      fallback: isPi ? PI_MODELS : OPENCODE_MODELS,
+    }, { cwd: deps.cwd, signal }), undefined, '/')
+  } else if (name === 'sandbox') {
+    add((deps.catalog?.list() ?? []).map((entry) => ({ id: entry.id,
+      note: entry.profile.description ?? 'sandbox AgentProfile' })))
+    data.push({ id: 'sandbox', object: 'model', backend: name, provider: null,
+      note: 'inline profile mode — pass full AgentProfile in body field `agent_profile`' })
+  } else add(ALIASES[name] ?? [], undefined, name === 'claudish' ? '@' : undefined)
+  return data
 }
 
 export function mountModels(app: Hono, deps: ModelCatalogDependencies): void {
