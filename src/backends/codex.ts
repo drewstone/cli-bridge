@@ -254,6 +254,7 @@ export class CodexBackend implements NativeSessionBackend {
       throw error
     }
     return Object.assign(native, {
+      ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
         await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)

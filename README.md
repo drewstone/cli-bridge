@@ -650,7 +650,7 @@ The report also carries an `executor` object: the executor semaphore's own count
 
 | Field | Meaning |
 | --- | --- |
-| `in_flight` | Slots held by a live spawned process. |
+| `in_flight` | Slots held by live spawned processes. The idle runner of a `user`-mode session holds none. |
 | `max` | `BRIDGE_HOST_MAX_CONCURRENCY`. |
 | `queued` | Callers waiting for a slot right now. |
 | `acquire_deadline_ms` | Default wait a request with no `execution.acquireTimeoutMs` gets. |
@@ -756,6 +756,7 @@ An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed s
 The session view names the mode in `host_configuration`.
 Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
 One-shot chat requests stay isolated.
+An open session in `user` mode holds an executor slot only while a turn runs, so more conversations can stay open than `BRIDGE_HOST_MAX_CONCURRENCY` (see [Waiting for a slot, and being refused](#waiting-for-a-slot-and-being-refused)).
 Codex runs one of your hooks only after you have trusted it in Codex itself; the Bridge never writes your Codex home, so it cannot trust a hook for you (measured on Codex 0.177.4: an untrusted hook is listed and skipped).
 
 ### Continuing a session you started in your terminal
@@ -1209,6 +1210,10 @@ For `pi`, the RPC child holds its slot from spawn to session termination, includ
 Size `BRIDGE_HOST_MAX_CONCURRENCY` against peak concurrent live sessions — leads plus workers — not against peak concurrent turns. An account-admitted fleet can set both `BRIDGE_HOST_MAX_CONCURRENCY=0` and `BRIDGE_HOST_CHAT_MAX_ACTIVE=0` to admit every turn; uncapped admission uses `BRIDGE_HOST_CHAT_RESERVED_ACTIVE=0` (also its default in that mode). Actual process lifetimes and cancellation still own release.
 A fleet of one lead and three workers holds four slots for the whole run, so the default cap of 4 is already full and a fifth session waits.
 One-shot backends (`claude`, `codex`, `opencode`, `kimi-code`, `gemini`) hold a slot only for the turn.
+On a single-user Bridge (`BRIDGE_HOST_CONFIGURATION=user`) an open Claude Code or Codex session holds a slot only while one of its turns runs.
+Between turns its runner stays alive and holds none, so `BRIDGE_HOST_MAX_CONCURRENCY` bounds running turns there, not open conversations.
+A turn that finds every slot busy waits its deadline and is refused like a new session, before anything reaches the runner; the session stays open and a later turn runs.
+Each open session is still one runner process until it is closed.
 
 ### Waiting for a slot, and being refused
 

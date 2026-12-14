@@ -18,6 +18,7 @@ import type { SessionRecord } from '../sessions/store.js'
 import type { BridgeMode } from '../modes.js'
 import type { JailSpec } from '../jail/index.js'
 import type { EffectiveNativeStore } from '../jail/types.js'
+import type { ExecutorSlot } from '../executors/types.js'
 import type { NativeResumeBackend } from './runner-continuation.js'
 import type { CallerTrace } from '../trace/ids.js'
 import type {
@@ -773,6 +774,11 @@ export interface PreparedContextTransfer {
  */
 export interface NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
+  /**
+   * The runner process's place in its executor's concurrency bound, when the executor can give it back while
+   * the runner idles between turns. The retained session service parks it for a session on a single-user Bridge.
+   */
+  readonly executorSlot?: ExecutorSlot
   isClosed(): boolean
   onClose(listener: (reason: Error) => void): () => void
   whenClosed(): Promise<void>

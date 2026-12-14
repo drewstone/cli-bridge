@@ -60,6 +60,10 @@ export async function commitCompletedTurn(input: {
     internalId: native.providerSessionId() ?? latest.internalId,
     contextBoundary: boundary,
   })
+  // On a single-user Bridge an open session is one of that person's conversations: between turns its runner
+  // stays alive and holds no executor slot, so the bound counts running turns. The next turn takes a slot again
+  // (admitNativeContinuation). An isolated session keeps its slot for the life of the runner.
+  if (latest.metadata.host_configuration === 'user') native.executorSlot?.park()
 }
 
 /**
