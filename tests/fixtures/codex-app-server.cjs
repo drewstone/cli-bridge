@@ -12,7 +12,11 @@
 // Measured on Codex 0.177.4: `turn/start` may name a `collaborationMode`, which the thread keeps for later turns.
 // In plan mode `ask <id>` asks `item/tool/requestUserInput` (outside it Codex refuses the tool) and `plan <file>`
 // ends the turn with a `plan` item; `Implement the plan.` outside plan mode writes that file. `describe` reports
-// the turn's `localImage` input item.
+// the turn's `localImage` input item. `skills/list` names the skills under `skills/` of the Codex home, and a turn
+// whose input carries a `skill` item answers with that skill's last line. `thread/compact/start` compacts as a turn
+// of its own with a `contextCompaction` item. `spawn <file> [v1]` starts a sub-agent on a thread of its own, which
+// asks approval for a command that writes the file; the parent thread reports it with `subAgentActivity` items, or
+// with `collabAgentToolCall` items naming the child when `v1` asks for the older tool family's lines.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
@@ -53,6 +57,17 @@ const rolloutPrompt = (threadId) => {
   }
   return ''
 }
+/** The skills under `skills/` of the Codex home, as `skills/list` reports them. */
+const skills = () => {
+  const root = path.join(home, 'skills')
+  if (!home || !fs.existsSync(root)) return []
+  return fs.readdirSync(root).sort().flatMap((name) => {
+    const file = path.join(root, name, 'SKILL.md')
+    if (!fs.existsSync(file)) return []
+    const description = /^description:\s*(.+)$/mu.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? ''
+    return [{ name, description, path: file, scope: 'user', enabled: !name.startsWith('disabled-'), pluginId: null }]
+  })
+}
 const item = (threadId, turnId, value, started = true) => notify(started ? 'item/started' : 'item/completed', { item: value, threadId, turnId })
 const sleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms)
@@ -69,7 +84,44 @@ async function runTurn(threadId, turnId, text, input) {
   }
   let reply
   const [verb, arg, branch] = text.split(/\s+/u)
-  if (verb === 'wait') {
+  const skill = input.find((part) => part.type === 'skill')
+  if (skill) {
+    // Codex puts the skill's file before the model with the user's text.
+    reply = `SKILL ${skill.name} ${fs.readFileSync(skill.path, 'utf8').trim().split('\n').at(-1)} TEXT ${text}`
+  } else if (verb === 'spawn') {
+    const child = randomUUID(), childTurn = randomUUID(), older = branch === 'v1'
+    const turn = (status) => ({ threadId: child, turn: { id: childTurn, items: [], status, error: null } })
+    const spawn = older
+      ? { type: 'collabAgentToolCall', id: `call_${randomUUID()}`, tool: 'spawnAgent', status: 'inProgress', senderThreadId: threadId, receiverThreadIds: [],
+        prompt: `write ${arg}\nand say so`, model: '', reasoningEffort: null, agentsStates: {} }
+      : { type: 'subAgentActivity', id: `call_${randomUUID()}`, kind: 'started', agentThreadId: child, agentPath: '/root/writer', model: 'fixture-model', reasoningEffort: null }
+    item(threadId, turnId, spawn)
+    item(threadId, turnId, older ? { ...spawn, status: 'completed', receiverThreadIds: [child], model: 'fixture-model',
+      agentsStates: { [child]: { status: 'pendingInit', message: null } } } : spawn, false)
+    notify('thread/started', { thread: { id: child } })
+    notify('turn/started', turn('inProgress'))
+    const wait = { type: 'collabAgentToolCall', id: `call_${randomUUID()}`, tool: 'wait', status: 'inProgress', senderThreadId: threadId,
+      receiverThreadIds: older ? [child] : [], prompt: null, model: null, reasoningEffort: null, agentsStates: {} }
+    item(threadId, turnId, wait)
+    // The child's own items carry its thread id; they are not the parent turn's.
+    const said = { type: 'agentMessage', id: `msg_${randomUUID()}`, text: 'CHILD WORKING' }
+    item(child, childTurn, said)
+    item(child, childTurn, said, false)
+    const command = `/bin/bash -lc 'touch ${arg}'`
+    const answer = await ask('item/commandExecution/requestApproval', { kind: 'command', threadId: child, turnId: childTurn, itemId: `call_${randomUUID()}`,
+      command, cwd: process.cwd(), availableDecisions: ['accept', 'decline', 'cancel'] })
+    log({ approval: 'child command', answer })
+    const accepted = answer.decision === 'accept'
+    if (accepted) fs.writeFileSync(path.join(process.cwd(), arg), 'written by the child')
+    notify('turn/completed', turn(accepted ? 'completed' : 'failed'))
+    if (!older) {
+      const done = { type: 'subAgentActivity', id: `subagent-completed-${childTurn}`, kind: 'completed', agentThreadId: child, agentPath: '/root/writer', model: null, reasoningEffort: null }
+      item(threadId, turnId, done)
+      item(threadId, turnId, done, false)
+    }
+    reply = accepted ? 'CHILD WROTE' : 'CHILD REFUSED'
+    item(threadId, turnId, { ...wait, status: 'completed', agentsStates: older ? { [child]: { status: accepted ? 'completed' : 'errored', message: reply } } : {} }, false)
+  } else if (verb === 'wait') {
     const id = `call_${randomUUID()}`
     const tool = { type: 'mcpToolCall', id, server: 'conformance', tool: 'wait_seconds', status: 'inProgress', arguments: { seconds: Number(arg) }, result: null, error: null }
     item(threadId, turnId, tool)
@@ -154,7 +206,7 @@ async function runTurn(threadId, turnId, text, input) {
     thread.memory = arg
     reply = 'OK'
   } else if (verb === 'recall') {
-    reply = `you said ${thread.memory}`
+    reply = `you said ${thread.memory}${thread.compactions ? ` (compacted ${thread.compactions})` : ''}`
   } else reply = `ECHO(${text})`
   const message = { type: 'agentMessage', id: `msg_${randomUUID()}`, text: '' }
   item(threadId, turnId, message)
@@ -209,11 +261,25 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       item(params.threadId, turnId, prompt)
       item(params.threadId, turnId, prompt, false)
       const turn = active
-      void runTurn(params.threadId, turnId, String(params.input?.[0]?.text ?? ''), params.input ?? []).then(() => {
+      void runTurn(params.threadId, turnId, String((params.input ?? []).find((part) => part.type === 'text')?.text ?? ''), params.input ?? []).then(() => {
         notify('turn/completed', { threadId: params.threadId, turn: { id: turnId, items: [], status: turn.interrupted ? 'interrupted' : 'completed', error: null } })
         if (active === turn) active = null
       })
       return undefined
+    }
+    case 'skills/list': return reply({ data: (params.cwds ?? []).map((cwd) => ({ cwd, skills: skills(), errors: [] })) })
+    case 'thread/compact/start': {
+      if (active) return refuse('a turn is already running')
+      const turn = (status) => ({ threadId: params.threadId, turn: { id: turnId, items: [], status, error: null } })
+      const turnId = randomUUID()
+      const compaction = { type: 'contextCompaction', id: randomUUID() }
+      const thread = threads.get(params.threadId)
+      thread.compactions = (thread.compactions ?? 0) + 1
+      reply({})
+      notify('turn/started', turn('inProgress'))
+      item(params.threadId, turnId, compaction)
+      item(params.threadId, turnId, compaction, false)
+      return notify('turn/completed', turn('completed'))
     }
     case 'turn/steer': {
       if (!active || active.turnId !== params.expectedTurnId) return refuse('no active turn to steer')
