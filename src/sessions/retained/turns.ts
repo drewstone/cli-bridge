@@ -45,7 +45,7 @@ import type { TurnLaneOptions, TurnLanes } from './turn-lane.js'
 import { ENVIRONMENT_ID, RetainedSessionError, type RetainedSessionServiceOptions, type RetainedTurnResult } from './types.js'
 import type { RetainedContextTransfers } from './context-transfer.js'
 
-export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination'> {
+export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy'> {
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
@@ -88,6 +88,7 @@ export class RetainedTurnRunner {
   private readonly changes: RetainedTurnRunnerOptions['changes']
   private readonly admitSubscription: RetainedTurnRunnerOptions['admitSubscription']
   private readonly prepareNativeCoordination: RetainedTurnRunnerOptions['prepareNativeCoordination']
+  private readonly operatorInteractionPolicy: RetainedTurnRunnerOptions['interactionPolicy']
   private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
   private readonly finalizations = new Map<string, Promise<void>>()
@@ -104,6 +105,7 @@ export class RetainedTurnRunner {
     this.changes = options.changes
     this.admitSubscription = options.admitSubscription
     this.prepareNativeCoordination = options.prepareNativeCoordination
+    this.operatorInteractionPolicy = options.interactionPolicy
   }
 
   async beginTurn(id: string, input: RetainedTurnInput, options: RetainedBeginTurnOptions = {}): Promise<RetainedTurnResult> {
@@ -225,7 +227,10 @@ export class RetainedTurnRunner {
     const runId = input.run_id!
     const executionId = input.execution_id ?? input.turn_id ?? runId
     const interactions = admittedTurnInteractions(retained.capabilities, input.interactions)
-    const interactionPolicy = input.interaction_policy ?? sessionInteractionPolicy(retained.metadata.interaction_policy)
+    // The operator's policy is the Bridge's own decision and wins over the turn's and the session's. It stays out of
+    // the turn's request digest below, which covers what the caller sent.
+    const interactionPolicy = this.operatorInteractionPolicy
+      ?? input.interaction_policy ?? sessionInteractionPolicy(retained.metadata.interaction_policy)
     const providerName = input.provider ?? ENVIRONMENT_ID
     const environmentId = input.environment_id ?? ENVIRONMENT_ID
     const contextMessages = input.context_transfer === undefined

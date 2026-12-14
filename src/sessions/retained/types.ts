@@ -96,6 +96,8 @@ export interface RetainedSessionServiceOptions {
   changes?: import('../../change-ledger/recorder.js').ChangeRecorder
   /** The Bridge's `BRIDGE_HOST_CONFIGURATION`; absent means `isolated`. */
   hostConfiguration?: 'isolated' | 'user'
+  /** The Bridge's `BRIDGE_INTERACTION_POLICY`: it answers every turn's prompts; absent, the session and the turn choose. */
+  interactionPolicy?: 'unattended-allow' | 'unattended-deny'
   inputQueueMaxDepth?: number
   inputQueueTimeoutMs?: number
   healthProbeTimeoutMs?: number

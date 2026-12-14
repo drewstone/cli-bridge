@@ -799,6 +799,8 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 A turn runs in the runner's plan mode with `provider_options: { "permissionMode": "plan" }`; the next ordinary turn returns to the mode it replaced.
 A turn receives a kind only when its `interactions` map admits it, and a turn that omits the map admits every kind `GET /v1/capabilities` lists.
 On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question.
+`BRIDGE_INTERACTION_POLICY=unattended-allow` or `unattended-deny` makes that the operator's decision for every retained session on the Bridge, whatever a session or a turn asks, for a Bridge nobody watches.
+A prompt it answers appears in the run's events as an `interaction_answered_by_policy` warning; the session's `create_request_digest` still covers only what the caller sent.
 
 An `image` part with an absolute `path` reaches the runner as an image block as well as a line naming the file.
 The file must lie inside the session's `cwd`; a `host_configuration: "user"` session may name any file that user can read.
