@@ -80,6 +80,12 @@ export async function recoverFailedTurnAdmission(input: {
   /** True once this run owned a native child, so a leftover process may exist. */
   nativeOwnedByRun: boolean
   priorTurns: number
+  /**
+   * The session's runId before this admission overwrote it. When nothing was
+   * started, restore it so the durable context boundary still matches and a
+   * later turn can continue (e.g. after `executor_saturated` on resume).
+   */
+  priorRunId: string | null
 }): Promise<never> {
   const { store, sessionId, runId, requestDigest, run } = input
   run.failCanonicalSetup(input.error)
@@ -99,6 +105,9 @@ export async function recoverFailedTurnAdmission(input: {
   try {
     const current = store.getRetained(sessionId)
     if (current?.runId === runId && current.status !== 'closed') {
+      // Exact prior state only when nothing was started: keep the prior runId so
+      // verifyRetainedBoundary still sees contextBoundary.runId === record.runId.
+      const restorePrior = !input.nativeOwnedByRun && input.priorTurns > 0
       store.updateRetained(sessionId, {
         status:
           cleanupFailure || persistenceFailure
@@ -110,7 +119,7 @@ export async function recoverFailedTurnAdmission(input: {
                 : input.priorTurns > 0
                   ? 'idle'
                   : 'created',
-        runId,
+        runId: restorePrior ? input.priorRunId : runId,
       })
     }
   } catch (failure) {

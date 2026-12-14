@@ -532,6 +532,7 @@ export class RetainedTurnRunner {
         error,
         nativeOwnedByRun,
         priorTurns: retained.turns,
+        priorRunId: retained.runId,
       })
     }
     const updated = this.state.require(id)
