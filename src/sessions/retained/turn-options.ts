@@ -22,7 +22,7 @@ export async function nativeTurnOptions(input: {
   backend: NativeSessionBackend
   parts: RetainedTurnInput['parts']
   providerOptions: Record<string, unknown> | undefined
-  cwd: string
+  cwd: string | null
   userHost: boolean
   jailed: boolean
 }): Promise<NativeTurnOptions | undefined> {
@@ -33,7 +33,8 @@ export async function nativeTurnOptions(input: {
     throw new RetainedSessionError(`backend ${input.backend.name} has no plan mode for a retained turn`, 501, 'capability_denied')
   const images: { path: string; mediaType: string }[] = []
   if (input.backend.nativeImageInput === true && !input.jailed) {
-    const root = await realpath(input.cwd).catch(() => resolve(input.cwd))
+    const cwd = input.cwd
+    const root = cwd === null ? null : await realpath(cwd).catch(() => resolve(cwd))
     for (const part of input.parts ?? []) {
       if (part.type !== 'image' || !part.path) continue
       const refuse = (reason: string): never => {
@@ -43,7 +44,7 @@ export async function nativeTurnOptions(input: {
       if (!mediaType || !Object.values(IMAGE_MEDIA_TYPES).includes(mediaType)) refuse('is not a PNG, JPEG, GIF or WebP image')
       if (!isAbsolute(part.path)) refuse('must be an absolute path')
       const path = await realpath(part.path).catch(() => refuse('cannot be read on the Bridge host'))
-      if (!input.userHost && !path.startsWith(root + sep)) refuse('is outside the session working directory')
+      if (!input.userHost && (root === null || !path.startsWith(root + sep))) refuse('is outside the session working directory')
       const file = await stat(path)
       if (!file.isFile() || file.size === 0 || file.size > MAX_IMAGE_BYTES) refuse('is not a readable image file of at most 20 MB')
       images.push({ path, mediaType: mediaType! })

@@ -66,7 +66,8 @@ export class RetainedInteractions {
       ...input.request.binding,
       requestDigest: input.request.requestDigest,
     }
-    const granted = input.request.kind === 'plan' ? { [PLAN_DECISION_FIELD]: ['approve'] } : { [PERMISSION_GRANT_FIELD]: ['allow_once'] }
+    const granted: Record<string, string[]> = input.request.kind === 'plan'
+      ? { [PLAN_DECISION_FIELD]: ['approve'] } : { [PERMISSION_GRANT_FIELD]: ['allow_once'] }
     const response = decision === 'allow'
       ? { id: input.request.id, outcome: 'accepted' as const, data: granted }
       : { id: input.request.id, outcome: 'cancelled' as const }
