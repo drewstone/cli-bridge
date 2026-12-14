@@ -254,12 +254,14 @@ export class SessionObserver {
         if (part.type === 'text' && part.text.length > 0) {
           this.append(`part:${id}`, { type: 'message.part.updated', part: { id, sessionID, messageID, type: 'text', text: bounded(part.text) } }, message.at)
         } else if (part.type === 'reasoning' && !part.redacted && part.text.length > 0) {
-          this.append(`part:${id}`, { type: 'message.part.updated', part: { id, sessionID, messageID, type: 'reasoning', text: bounded(part.text) } }, message.at)
+          const reasoning = { id, sessionID, messageID, type: 'reasoning' as const, text: bounded(part.text) }
+          this.append(`part:${id}`, { type: 'message.part.updated', part: reasoning }, message.at)
         } else if (part.type === 'tool-call') {
           const call = calls.get(part.toolCallId)
           if (call && !call.inherited) {
             this.append(`tool:${call.id}`, { type: 'message.part.updated', part: {
-              id: boundedId(`tool:${call.id}`), sessionID, messageID, type: 'tool', callID: boundedId(call.id), tool: boundedId(call.name), state: toolState(call),
+              id: boundedId(`tool:${call.id}`), sessionID, messageID, type: 'tool',
+              callID: boundedId(call.id), tool: boundedId(call.name), state: toolState(call),
             } }, call.endedAt ?? call.startedAt ?? message.at)
           }
         }
@@ -271,7 +273,8 @@ export class SessionObserver {
     }
     session.modelCalls.forEach((_, index) => emitUsage(index))
     if (session.ending.status === 'error' && session.ending.error) {
-      this.append(`ending:${session.ending.at ?? session.modelCalls.length}`, { type: 'warning', code: 'turn-error', message: bounded(session.ending.error.message).slice(0, 4_000) }, session.ending.at)
+      const message = bounded(session.ending.error.message).slice(0, 4_000)
+      this.append(`ending:${session.ending.at ?? session.modelCalls.length}`, { type: 'warning', code: 'turn-error', message }, session.ending.at)
     }
   }
 
@@ -293,7 +296,10 @@ export class SessionObserver {
     // Only valid canonical events leave this stream; what the record held that cannot be one is named.
     const envelope = parsed.success ? parsed.data : RuntimeEventEnvelopeSchema.parse({
       ...candidate,
-      event: { type: 'warning', code: 'observer-event-dropped', message: `${key}: ${parsed.error.issues[0]?.message ?? 'not a canonical event'}`.slice(0, 4_000) },
+      event: {
+        type: 'warning', code: 'observer-event-dropped',
+        message: `${key}: ${parsed.error.issues[0]?.message ?? 'not a canonical event'}`.slice(0, 4_000),
+      },
     })
     this.latest = envelope.sequence
     this.events.push(envelope)
@@ -374,7 +380,8 @@ function toolState(call: SessionToolCall): ToolState {
   if (call.status === 'completed') {
     return { status: 'completed', input, output, ...(Number.isNaN(start) || Number.isNaN(end) ? {} : { time: { start, end } }) }
   }
-  return { status: 'error', input, error: (call.status === 'interrupted' ? 'interrupted' : output || 'tool call failed').slice(0, 16_000), ...(output ? { output } : {}) }
+  const error = (call.status === 'interrupted' ? 'interrupted' : output || 'tool call failed').slice(0, 16_000)
+  return { status: 'error', input, error, ...(output ? { output } : {}) }
 }
 
 function toolInput(value: unknown): Record<string, unknown> {
@@ -388,7 +395,8 @@ function safeJson(value: unknown): string {
 }
 
 function bounded(text: string): string {
-  return text.length <= CONTENT_CHARS ? text : `${text.slice(0, CONTENT_CHARS)}\n[truncated: ${text.length - CONTENT_CHARS} more characters in the runner's record]`
+  if (text.length <= CONTENT_CHARS) return text
+  return `${text.slice(0, CONTENT_CHARS)}\n[truncated: ${text.length - CONTENT_CHARS} more characters in the runner's record]`
 }
 
 function boundedId(value: string): string {

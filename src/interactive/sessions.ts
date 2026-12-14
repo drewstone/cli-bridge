@@ -291,7 +291,10 @@ export class InteractiveSessions {
     session.lastActivityAt = new Date()
   }
 
-  resize(sessionId: string, input: { connectionId: string; control: AgentInteractiveSessionControlClaim; cols: number; rows: number }): { cols: number; rows: number } {
+  resize(
+    sessionId: string,
+    input: { connectionId: string; control: AgentInteractiveSessionControlClaim; cols: number; rows: number },
+  ): { cols: number; rows: number } {
     const session = this.writable(sessionId, input.connectionId, input.control)
     this.applySize(session, input.cols, input.rows)
     return session.log.dimensions

@@ -29,7 +29,13 @@ const TMUX_PASSTHROUGH = `${ESC}Ptmux;`
 /** Status, cursor, attribute, keyboard, version, mode, window, graphics and parameter reports. */
 const CONTROL_QUERY = /^\x1b\[(?:\??\d*(?:;\d+)*n|[>=]?[\d;]*c|\?u|>[\d;]*q|\??[\d;]+\$p|(?:1[1345689]|2[01])(?:;\d+)*t|\?[\d;]+S|\d*x|\?[\d;]*m)$/
 /** Colour and clipboard reads, notification support, and the iTerm2 reports. */
-const SYSTEM_QUERY = /^\x1b\](?:\d+;(?:[^\x07\x1b]*;)?\?|99;[^;\x07\x1b]*p=\?[^\x07\x1b]*|1337;(?:Capabilities|ReportCellSize|ReportVariable=[^\x07\x1b]*))(?:\x07|\x1b\\)$/
+const SYSTEM_QUERY = new RegExp([
+  '^\\x1b\\](?:',
+  '\\d+;(?:[^\\x07\\x1b]*;)?\\?',                                    // a colour or the clipboard
+  '|99;[^;\\x07\\x1b]*p=\\?[^\\x07\\x1b]*',                            // notification support
+  '|1337;(?:Capabilities|ReportCellSize|ReportVariable=[^\\x07\\x1b]*)', // iTerm2 reports
+  ')(?:\\x07|\\x1b\\\\)$',
+].join(''))
 
 type State = 'ground' | 'escape' | 'intermediate' | 'control' | 'system' | 'systemEscape' | 'string' | 'stringEscape' | 'long' | 'longEscape'
 
