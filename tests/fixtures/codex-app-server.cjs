@@ -9,6 +9,10 @@
 // an image with the items measured on Codex 0.172.0: a commentary message, an `imageView` item for its code-mode
 // call, then the answer. `thread/resume` also accepts a thread whose rollout file lies under `sessions/` of the
 // Codex home, with the memory of a first prompt `remember <word>`.
+// Measured on Codex 0.177.4: `turn/start` may name a `collaborationMode`, which the thread keeps for later turns.
+// In plan mode `ask <id>` asks `item/tool/requestUserInput` (outside it Codex refuses the tool) and `plan <file>`
+// ends the turn with a `plan` item; `Implement the plan.` outside plan mode writes that file. `describe` reports
+// the turn's `localImage` input item.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
@@ -55,7 +59,7 @@ const sleep = (ms) => new Promise((resolve) => {
   active.stop = () => { clearTimeout(timer); resolve() }
 })
 
-async function runTurn(threadId, turnId, text) {
+async function runTurn(threadId, turnId, text, input) {
   const thread = threads.get(threadId)
   const usage = { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 }
   const call = (inputTokens, cached, output) => {
@@ -123,6 +127,29 @@ async function runTurn(threadId, turnId, text) {
     item(threadId, turnId, view)
     item(threadId, turnId, view, false)
     reply = JSON.stringify({ viewed: arg })
+  } else if (verb === 'ask') {
+    if (thread.mode !== 'plan') reply = 'request_user_input is unavailable in Default mode'
+    else {
+      const answer = await ask('item/tool/requestUserInput', { threadId, turnId, itemId: `call_${randomUUID()}`, isBlocking: true, autoResolutionMs: null,
+        questions: [{ id: arg, header: 'Color', question: 'Which color?', isOther: true, isSecret: false,
+          options: [{ label: 'Blue', description: 'the blue one' }, { label: 'Red', description: 'the red one' }] }] })
+      reply = `ANSWERED ${JSON.stringify(answer.answers ?? null)}`
+    }
+  } else if (verb === 'plan' && thread.mode === 'plan') {
+    const plan = { type: 'plan', id: randomUUID(), text: '' }
+    item(threadId, turnId, plan)
+    item(threadId, turnId, { ...plan, text: `# Plan\n1. write ${arg}\n` }, false)
+    thread.planned = arg
+    reply = 'Here is the plan.'
+  } else if (text === 'Implement the plan.' && thread.planned) {
+    if (thread.mode === 'plan') reply = 'STILL PLANNING'
+    else {
+      fs.writeFileSync(path.join(process.cwd(), thread.planned), 'implemented')
+      reply = `IMPLEMENTED ${thread.planned}`
+    }
+  } else if (verb === 'describe') {
+    const image = input.find((part) => part.type === 'localImage')
+    reply = image ? `IMAGE ${path.basename(image.path)} ${fs.statSync(image.path).size} bytes` : 'NO IMAGE'
   } else if (verb === 'remember') {
     thread.memory = arg
     reply = 'OK'
@@ -155,8 +182,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialized': return undefined
     case 'thread/start': {
       const id = randomUUID()
-      threads.set(id, { memory: null })
-      reply({ thread: { id, cwd: params.cwd } })
+      threads.set(id, { memory: null, mode: 'default', planned: null })
+      reply({ thread: { id, cwd: params.cwd }, model: 'fixture-model', reasoningEffort: null })
       return notify('thread/started', { thread: { id } })
     }
     case 'thread/resume': {
@@ -164,13 +191,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (!threads.has(params.threadId)) {
         const said = rolloutPrompt(params.threadId)
         if (said === null) return refuse(`no rollout found for thread id ${params.threadId}`)
-        threads.set(params.threadId, { memory: said.startsWith('remember ') ? said.slice('remember '.length) : null })
+        threads.set(params.threadId, { memory: said.startsWith('remember ') ? said.slice('remember '.length) : null, mode: 'default', planned: null })
       }
-      return reply({ thread: { id: params.threadId } })
+      return reply({ thread: { id: params.threadId }, model: 'fixture-model', reasoningEffort: null })
     }
     case 'turn/start': {
       if (active) return refuse('a turn is already running')
       const turnId = randomUUID()
+      if (params.collaborationMode) {
+        threads.get(params.threadId).mode = params.collaborationMode.mode
+        notify('thread/settings/updated', { threadId: params.threadId, threadSettings: { collaborationMode: params.collaborationMode } })
+      }
       active = { threadId: params.threadId, turnId, steers: [], stop: () => {} }
       reply({ turn: { id: turnId, items: [], status: 'inProgress', error: null } })
       notify('turn/started', { threadId: params.threadId, turn: { id: turnId, items: [], status: 'inProgress', error: null } })
@@ -178,7 +209,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       item(params.threadId, turnId, prompt)
       item(params.threadId, turnId, prompt, false)
       const turn = active
-      void runTurn(params.threadId, turnId, String(params.input?.[0]?.text ?? '')).then(() => {
+      void runTurn(params.threadId, turnId, String(params.input?.[0]?.text ?? ''), params.input ?? []).then(() => {
         notify('turn/completed', { threadId: params.threadId, turn: { id: turnId, items: [], status: turn.interrupted ? 'interrupted' : 'completed', error: null } })
         if (active === turn) active = null
       })
