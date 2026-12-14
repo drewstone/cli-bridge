@@ -614,6 +614,7 @@ export class RetainedTurnRunner {
       session_id: record.id,
       interaction_policy: interactionPolicy,
       interactions,
+      ...(record.metadata.host_configuration === 'user' ? { hostConfiguration: 'user' as const } : {}),
       ...(record.cwd ? { cwd: record.cwd } : {}),
       ...(typeof mode === 'string' ? { mode: mode as ChatRequest['mode'] } : {}),
       ...(config.execution ? { execution: config.execution as ChatRequest['execution'] } : {}),

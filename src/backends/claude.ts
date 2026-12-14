@@ -211,6 +211,14 @@ export function sanitizeUpstreamErrorDetail(detail: string | undefined): string 
 export const CLAUDE_SETTING_SOURCE_FLAGS = ['--setting-sources', 'project,local'] as const
 
 /**
+ * The layers of a session with `hostConfiguration: 'user'`: the ones the user's own terminal loads. The `user`
+ * layer brings back exactly what the list above names, for one person's loopback Bridge (config.ts
+ * `HostConfiguration`). Such a launch also drops `--strict-mcp-config`, so user-scope, local-scope and workspace
+ * `.mcp.json` servers join the caller's set, and leaves auto-memory on.
+ */
+export const CLAUDE_USER_SETTING_SOURCE_FLAGS = ['--setting-sources', 'user,project,local'] as const
+
+/**
  * The calling Claude Code session's identity. A bridge launched from inside a
  * Claude Code session (`tangle graph run` in a terminal agent) inherits these,
  * and a nested claude that sees them attaches to the parent's messaging socket.
@@ -722,8 +730,12 @@ export class ClaudeBackend implements Backend {
     // emulation field. With MCP the caller's tools appear in
     // claude-code's native tool registry alongside Bash/Read/etc. and
     // get first-class calling semantics.
+    //
+    // A `hostConfiguration: 'user'` session is the stated exception: the user's own
+    // MCP servers load beside the caller's set (CLAUDE_USER_SETTING_SOURCE_FLAGS).
+    const userSetup = req.hostConfiguration === 'user'
     if (mcp) args.push('--mcp-config', mcp.configPath)
-    args.push('--strict-mcp-config')
+    if (!userSetup) args.push('--strict-mcp-config')
     if (mcp && mode !== 'hosted-safe') {
       args.push('--allowedTools', buildMcpAllowList(mcp.serverNames))
     }
@@ -732,7 +744,7 @@ export class ClaudeBackend implements Backend {
     // caller provides every context source it wants (profile, system
     // prompt, MCP servers, prompt content). See CLAUDE_SETTING_SOURCE_FLAGS
     // for why this is not `--bare`; chat() also turns off auto-memory.
-    args.push(...CLAUDE_SETTING_SOURCE_FLAGS)
+    args.push(...(userSetup ? CLAUDE_USER_SETTING_SOURCE_FLAGS : CLAUDE_SETTING_SOURCE_FLAGS))
 
     // Per-mode permission posture. Native tools (Bash/Read/Edit/etc.)
     // STAY ENABLED by design — the LLM should have full agentic

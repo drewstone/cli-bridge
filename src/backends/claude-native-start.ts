@@ -25,6 +25,7 @@ const ACK_TIMEOUT_CAP_MS = 30_000
  */
 export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionBackend {
   readonly nativeModes = ['byob'] as const
+  readonly userHostConfiguration = true
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -46,6 +47,10 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const schemaArg = schema === undefined ? undefined : JSON.stringify(schema)
     if (schemaArg !== undefined && Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
       throw new BackendError('Claude outputSchema exceeds the native argument limit', 'not_configured')
+    const userSetup = req.hostConfiguration === 'user'
+    // A jail gives the runner a jail home; the user's settings, hooks and memory are not in it.
+    if (userSetup && req.jailSpec)
+      throw new BackendError('a Claude session with the host user\'s configuration cannot run in a jail', 'capability_denied')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     const launch = this.prepareLaunch(req, session, cwd)
     let spawned: Awaited<ReturnType<Spawner>> | null = null
@@ -59,7 +64,9 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       args.push(...provisioned.flags)
       const providerSessionId = session?.internalId || randomUUID()
       if (!session?.internalId) args.push('--session-id', providerSessionId)
-      const env: NodeJS.ProcessEnv = { ...process.env, ...provisioned.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }
+      // Auto-memory is host state (claude.ts runRunner): off for an isolated session, the user's own for theirs.
+      const env: NodeJS.ProcessEnv = { ...process.env, ...provisioned.env,
+        ...(userSetup ? {} : { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }) }
       const invocation = { env, args, flags: args, cwd: cwd ?? process.cwd(), model: req.model,
         executor: this.spawner.executionEnvironment }
       await admitNativeSubscription(req, invocation)

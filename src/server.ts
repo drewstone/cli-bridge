@@ -17,6 +17,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import { JAIL_BACKEND_ENV, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV, anyBackendSpawnsOnHost, assertListenerConfig, loadConfig, localBackends, type Config } from './config.js'
+import { assertHostConfiguration } from './config.js'
 import { SessionStore } from './sessions/store.js'
 import { nativeRedactionHistorySchema } from './sessions/legacy-metadata.js'
 import { BackendRegistry } from './backends/registry.js'
@@ -231,7 +232,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   // Rows of the turns this Bridge runs, for harnesses that have no hook of their own. Off when config omits it.
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
-  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes,
+  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration,
     prepareNativeCoordination: (request, backend) => {
       request.jailSpec = hostRequestJail(request, backend, jailEnv)
       return hostServices.prepareCoordination(request, backend, true)
@@ -452,6 +453,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Bri
   const selectedJail = selectJailBackend(process.platform, jailBackend)
   const cwd = resolve(options.cwd ?? process.cwd())
   assertListenerConfig(config, true)
+  assertHostConfiguration(config)
   const executors = config.executors ?? executorLimitsFromEnv(process.env)
   assertExecutorLimits(executors)
   const jailFloor = config.jailMode
