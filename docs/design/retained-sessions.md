@@ -294,6 +294,10 @@ prime asks no permission, so it declares no interactions and a turn that request
 
 One `claude --print --input-format stream-json --replay-user-messages --permission-prompt-tool stdio` process serves every turn of a session with stdin held open; like Pi, every tool asks the caller, and a turn that does not admit `permission` has each prompt denied.
 
+`AskUserQuestion` is published as a `question` interaction and `ExitPlanMode` as a `plan` interaction after a `plan.submitted` event; the caller's answers go back in the tool input Claude reads (`updatedInput.answers`), and a rejected plan's feedback is the denial message. `provider_options.permissionMode: "plan"` sends `set_permission_mode` before the turn's message and restores the replaced mode before the next ordinary turn. An image part inside the workspace is added to the user message as a base64 image block.
+
+Claude's `system` task lines (`task_started`, `task_progress`, `task_updated`, `task_notification`) become `child-task` events keyed by `task_id`; the task state belongs to the session, because a background subagent can end in a later turn. `assistant` and `user` lines under a task's `parent_tool_use_id` stay raw. `GET /v1/sessions/:id/commands` answers from the `initialize` control request of a short-lived process started with the session's flags and no profile or MCP set.
+
 A steer is `accepted` once Claude reports `command_lifecycle` `queued`; when Claude applies it the run's events carry a raw `{ type: 'steer', operationId, state: 'applied' }`. A turn settles at the first `result` before which all its messages had started.
 
 ## Kimi Code native implementation

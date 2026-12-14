@@ -87,6 +87,8 @@ export interface RetainedSessionView {
 export interface RetainedSessionServiceOptions {
   admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
   prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string) => Promise<() => void>
+  /** The host jail a request runs under, for a runner read that takes no turn (the command list). */
+  resolveNativeJail?: (request: import('../../backends/types.js').ChatRequest, backend: string) => import('../../backends/types.js').ChatRequest['jailSpec']
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry

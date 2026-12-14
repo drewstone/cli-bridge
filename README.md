@@ -689,23 +689,6 @@ Retention cleanup does not run in these turns: Claude Code skips it when the use
 CLAUDE.md files in directories above the workspace are still read as project memory, so keep run workspaces outside directories that hold one.
 `CLI_BRIDGE_REAL_CLAUDE_TESTS=1 pnpm exec vitest run tests/claude-host-isolation.real.test.ts` checks this against the installed `claude` without a login or any spend.
 
-### Your own runner setup on a single-user Bridge
-
-`BRIDGE_HOST_CONFIGURATION=user` starts a Bridge whose retained sessions (`POST /v1/sessions`) run Claude Code and Codex
-the way your own terminal does, with your settings, skills, subagents, commands, hooks, MCP servers and memory files.
-It is for one person's local Bridge: the start is refused on a bind that is not loopback and under a jail floor.
-
-| Runner | Isolated (the default) | `user` |
-|---|---|---|
-| Claude Code | `--setting-sources project,local`, `--strict-mcp-config`, auto-memory off | `--setting-sources user,project,local`, your MCP servers beside the request's, auto-memory on |
-| Codex | a private `CODEX_HOME` per session, your `mcp_servers` and `projects` removed | your own Codex home, read in place and never written; the request's MCP servers go in as `thread/start` config overrides |
-
-A session takes the Bridge's mode unless it asks for the other one with `host_configuration: "isolated"` or `"user"`.
-An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed session is always isolated.
-The session view names the mode in `host_configuration`.
-Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
-One-shot chat requests stay isolated.
-
 OpenCode profiles can also share a task directory, and the bridge closes that directory as a channel into the process.
 OpenCode reads the project layer of its working directory on every model request, so a file written there changed the next profile's turn.
 The bridge no longer writes a profile's generated `opencode.json` into the directory; it passes that config to the one process through `OPENCODE_CONFIG_CONTENT`.
@@ -750,6 +733,59 @@ The refusal body carries both bindings, so a caller can tell a drifted profile f
 
 `stored_binding: null` means the session predates exact binding; use a new session id.
 `provider_dispatch: "not_started"` is the bridge's proof that the refusal happened before any model call, so the turn cost nothing.
+
+### Your own runner setup on a single-user Bridge
+
+`BRIDGE_HOST_CONFIGURATION=user` starts a Bridge whose retained sessions (`POST /v1/sessions`) run Claude Code and Codex
+the way your own terminal does, with your settings, skills, subagents, commands, hooks, MCP servers and memory files.
+It is for one person's local Bridge: the start is refused on a bind that is not loopback and under a jail floor.
+
+| Runner | Isolated (the default) | `user` |
+|---|---|---|
+| Claude Code | `--setting-sources project,local`, `--strict-mcp-config`, auto-memory off | `--setting-sources user,project,local`, your MCP servers beside the request's, auto-memory on |
+| Codex | a private `CODEX_HOME` per session, your `mcp_servers` and `projects` removed | your own Codex home, read in place and never written; the request's MCP servers go in as `thread/start` config overrides |
+
+A session takes the Bridge's mode unless it asks for the other one with `host_configuration: "isolated"` or `"user"`.
+An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed session is always isolated.
+The session view names the mode in `host_configuration`.
+Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
+One-shot chat requests stay isolated.
+
+### What a retained Claude Code session asks and reports
+
+A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id/turns`) carries the runner's own prompts, commands and subagents to the caller.
+
+| The runner does | The caller sees | The caller answers or sends |
+|---|---|---|
+| asks to use a tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
+| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
+| submits a plan (`ExitPlanMode`) | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
+| starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
+| compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
+
+A turn runs in the runner's plan mode with `provider_options: { "permissionMode": "plan" }`; the next ordinary turn returns to the mode it replaced.
+A turn receives a kind only when its `interactions` map admits it, and a turn that omits the map admits every kind `GET /v1/capabilities` lists.
+On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question.
+
+An `image` part with an absolute `path` reaches the runner as an image block as well as a line naming the file.
+The file must lie inside the session's `cwd`; a `host_configuration: "user"` session may name any file that user can read.
+A path outside that is refused with 400 before the turn starts.
+
+`GET /v1/sessions/:id/commands` lists the commands the session's runner offers, before or after a turn:
+
+```json
+{ "object": "list", "data": [
+  { "name": "review-pr", "description": "Review a pull request", "argumentHint": "<number>", "source": "user" },
+  { "name": "compact", "description": "Free up context by summarizing the conversation so far", "source": "builtin" }
+] }
+```
+
+The Bridge asks the runner itself, with a short-lived process that takes no turn and calls no model, and keeps the answer for 30 seconds.
+`source` is `builtin`, `user`, `project` or `plugin` when the runner says where a command came from.
+A turn whose text starts with `/name` runs that command, with the rest of the line as its arguments: `/compact` compacts the session, `/review-pr 42` runs the user's own command.
+The list is read without the session's agent profile and MCP servers, so a command only a profile adds is not in it.
+
+A subagent's own messages stay `raw` events under its `parent_tool_use_id`; they are not parts of the run's message.
 
 ### `POST /profiles/:id/v1/chat/completions`
 

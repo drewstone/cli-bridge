@@ -13,7 +13,7 @@ import {
   type AgentEnvironmentCapabilities,
   type ContextTransferResult,
 } from '@tangle-network/agent-interface'
-import type { Backend, NativeSessionBackend } from '../backends/types.js'
+import type { Backend, NativeRunnerCommand, NativeSessionBackend } from '../backends/types.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import { boundedProbe, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import {
@@ -46,6 +46,7 @@ import { RetainedEvents } from './retained/events.js'
 import { RetainedInteractions } from './retained/interactions.js'
 import { TurnLanes } from './retained/turn-lane.js'
 import { RetainedTurnRunner } from './retained/turns.js'
+import { RunnerCommands } from './retained/runner-commands.js'
 import { RetainedContextTransfers } from './retained/context-transfer.js'
 import {
   parseNativeContinuation,
@@ -74,6 +75,7 @@ export class RetainedSessionService {
   private readonly hostConfiguration: 'isolated' | 'user'
   private readonly state: RetainedSessionState
   private readonly turns: RetainedTurnRunner
+  private readonly runnerCommands: RunnerCommands
   private readonly control: RetainedControl
   private readonly events: RetainedEvents
   private readonly interactions: RetainedInteractions
@@ -119,6 +121,7 @@ export class RetainedSessionService {
       admitSubscription: options.admitSubscription,
       prepareNativeCoordination: options.prepareNativeCoordination,
     })
+    this.runnerCommands = new RunnerCommands(this.registry, options.resolveNativeJail)
     this.control = new RetainedControl(this.store, this.runs, this.state)
     this.events = new RetainedEvents(this.store, this.runs, this.state)
     this.nativeContinuation = new RetainedNativeContinuation({
@@ -349,6 +352,11 @@ export class RetainedSessionService {
 
   get(id: string): RetainedSessionView {
     return this.state.view(this.state.require(id))
+  }
+
+  /** The commands the session's runner offers. A turn whose text starts with `/name` runs one. */
+  async commands(id: string, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    return await this.runnerCommands.list(this.state.require(id), signal)
   }
 
   beginTurn(

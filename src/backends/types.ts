@@ -799,6 +799,16 @@ export interface NativeSession {
 }
 
 /** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
+/** One command the runner itself offers. A turn whose text starts with `/name` runs it. */
+export interface NativeRunnerCommand {
+  name: string
+  description?: string
+  argumentHint?: string
+  aliases?: string[]
+  /** Where the runner found it; absent when the runner does not say. */
+  source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
+}
+
 export interface NativeTurnOptions {
   /** Image files, handed to the runner as its own image input instead of a path the model must open. */
   images?: readonly { path: string; mediaType: string }[]
@@ -815,6 +825,11 @@ export interface NativeSessionBackend extends Backend {
   readonly nativeImageInput?: boolean
   /** True when a retained turn can run in the runner's plan mode ({@link NativeTurnOptions.permissionMode}). */
   readonly nativePlanMode?: boolean
+  /**
+   * The runner's own commands for a session that would start from `req`, asked of the runner without a turn or a
+   * model call. The request carries no agent profile and no MCP servers, so nothing is written into the workspace.
+   */
+  nativeCommands?(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   nativeCapabilities?(): AgentEnvironmentCapabilities
   startNativeSession(
     req: ChatRequest,
