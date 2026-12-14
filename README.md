@@ -41,7 +41,13 @@ with the caller. Use a private data directory and a generated bearer in `env`.
 login facts for Claude Code, Codex, OpenCode, Kimi Code, Gemini, Cursor, and Pi. No model
 turn is sent; no credential or account identity appears in the result. Each fact
 has `harness`, `provider` (or null), `status`, `authMode`, `source`, an optional `credential`, and an optional `fix` command.
-OpenCode reports one fact per provider credential in its own store, the same fact `/v1/models` gives that provider's routes.
+OpenCode reports one fact per usable provider, the same fact `/v1/models` gives that provider's routes: each credential in
+its own store; each provider its resolved configuration declares (`opencode debug config`, so a Tangle Sandbox's Router
+endpoint reads `configured`, `authMode: api_key`, with OpenCode's configured model as `defaultModel`, and that route is
+`default: true` in `/v1/models`); and, with no `opencode` credential, provider `opencode` reads `authenticated`,
+`authMode: free` when OpenCode's own catalog lists a zero-priced model on its public endpoint, so a keyless OpenCode is a
+usable runner and `/v1/models` lists its free models as `opencode/opencode/<model>`. A declared provider never reads
+`free`: its catalog rows carry no price. A runner that is not installed reads `missing` with its install command as `fix`.
 Model selection, ranking, and seat syntax belong to the consuming seat resolver.
 
 `authenticated` means the native status command recognizes a login, not that an
