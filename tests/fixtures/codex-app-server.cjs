@@ -8,11 +8,13 @@
 // repository and pushes it to `branch` of origin, `remember <word>` and `recall` span turns, and `view <file>` views
 // an image with the items measured on Codex 0.172.0: a commentary message, an `imageView` item for its code-mode
 // call, then the answer. `thread/resume` also accepts a thread whose rollout file lies under `sessions/` of the
-// Codex home, with the memory of a first prompt `remember <word>`.
+// Codex home, with the memory of a first typed prompt `remember <word>`.
 // Measured on Codex 0.177.4: `turn/start` may name a `collaborationMode`, which the thread keeps for later turns.
 // In plan mode `ask <id>` asks `item/tool/requestUserInput` (outside it Codex refuses the tool) and `plan <file>`
 // ends the turn with a `plan` item; `Implement the plan.` outside plan mode writes that file. `describe` reports
 // the turn's `localImage` input item.
+// A prompt whose last word is `burst` has its whole turn, from the answer to `turn/start` through `turn/completed`,
+// written in one write, which is how a loaded reader receives a short turn. Use it only with a verb that asks nothing.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
@@ -29,7 +31,12 @@ const config = home && fs.existsSync(path.join(home, 'config.toml')) ? fs.readFi
 log({ launched: true, pid: process.pid, argv: process.argv.slice(2), codexHome: home, mcpServers: [...config.matchAll(/^\[mcp_servers\.([\w-]+)\]/gmu)].map((m) => m[1]),
   authFile: Boolean(home) && fs.existsSync(path.join(home, 'auth.json')), routerKey: Boolean(process.env.TANGLE_API_KEY) })
 
-const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
+let held = null // the lines of a `burst` turn, until it completes
+const send = (message) => {
+  const line = `${JSON.stringify(message)}\n`
+  if (held) held.push(line)
+  else process.stdout.write(line)
+}
 const notify = (method, params) => send({ method, params })
 const threads = new Map() // id -> { memory }
 const answers = new Map() // server request id -> resolve
@@ -49,7 +56,9 @@ const rolloutPrompt = (threadId) => {
   if (!file) return null
   for (const line of fs.readFileSync(path.join(root, file), 'utf8').split('\n')) {
     const payload = line ? JSON.parse(line).payload : null
-    if (payload?.type === 'message' && payload.role === 'user') return String(payload.content?.[0]?.text ?? '')
+    // Codex writes user-role records of its own (the AGENTS.md instructions, the environment) before the typed prompt.
+    const said = payload?.type === 'message' && payload.role === 'user' ? String(payload.content?.[0]?.text ?? '') : null
+    if (said !== null && !/^(?:# AGENTS\.md instructions for |<environment_context>)/u.test(said)) return said
   }
   return ''
 }
@@ -198,6 +207,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'turn/start': {
       if (active) return refuse('a turn is already running')
       const turnId = randomUUID()
+      if (/\sburst$/u.test(String(params.input?.[0]?.text ?? ''))) held = []
       if (params.collaborationMode) {
         threads.get(params.threadId).mode = params.collaborationMode.mode
         notify('thread/settings/updated', { threadId: params.threadId, threadSettings: { collaborationMode: params.collaborationMode } })
@@ -211,6 +221,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       const turn = active
       void runTurn(params.threadId, turnId, String(params.input?.[0]?.text ?? ''), params.input ?? []).then(() => {
         notify('turn/completed', { threadId: params.threadId, turn: { id: turnId, items: [], status: turn.interrupted ? 'interrupted' : 'completed', error: null } })
+        if (held) {
+          const lines = held
+          held = null
+          process.stdout.write(lines.join(''))
+        }
         if (active === turn) active = null
       })
       return undefined
