@@ -62,6 +62,7 @@ import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continua
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
+import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
   OpencodeContextTransfer,
@@ -367,6 +368,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
+      await prepareOpencodePluginPackage(this.opts.bin, codingPlan?.env ?? childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         nativeStore: 'opencode',
