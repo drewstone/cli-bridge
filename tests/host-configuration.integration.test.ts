@@ -12,6 +12,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { canonicalCandidateDigest } from '@tangle-network/agent-interface'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const BEARER = 'host-configuration'
@@ -170,6 +171,23 @@ describe('retained sessions: the host user\'s configuration', () => {
     expect(launch.argv).toContain('--strict-mcp-config')
     expect(launch.autoMemoryDisabled).toBe('1')
   }, 60_000)
+
+  it('digests a create as the caller sent it: the mode a user Bridge applies is in the view, not in the digest', async () => {
+    // What a provider sends: no `host_configuration`. It then checks the view's digest against the digest of its own request.
+    const request = { id: `host-configuration-${++counter}`, model: CLAUDE, cwd: await mkdtemp(join(root, 'work', 'session-')) }
+    const created = await call(user, '/v1/sessions', request)
+    expect(created.status, await created.clone().text()).toBe(201)
+    open.push([user, request.id])
+    const sent = canonicalCandidateDigest({ ...request, interaction_policy: 'interactive' })
+    expect(await created.json()).toMatchObject({ host_configuration: 'user', create_request_digest: sent })
+    expect(await (await call(user, `/v1/sessions/${request.id}`)).json()).toMatchObject({ host_configuration: 'user', create_request_digest: sent })
+    // A caller that names the mode has it in the digest of its own request.
+    const named = { ...request, id: `host-configuration-${++counter}`, host_configuration: 'user' }
+    const second = await call(user, '/v1/sessions', named)
+    expect(second.status, await second.clone().text()).toBe(201)
+    open.push([user, named.id])
+    expect((await second.json() as Json).create_request_digest).toBe(canonicalCandidateDigest({ ...named, interaction_policy: 'interactive' }))
+  })
 
   it('launches Codex on a private home without the user\'s MCP servers by default', async () => {
     const session = await create(isolated, CODEX, { agent_profile: callerMcp })
