@@ -89,6 +89,8 @@ export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown>
 export class CodexBackend implements NativeSessionBackend {
   readonly userHostConfiguration = true
   readonly nativeResume = true
+  readonly nativeImageInput = true
+  readonly nativePlanMode = true
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
@@ -214,7 +216,7 @@ export class CodexBackend implements NativeSessionBackend {
       ...generic,
       sessions: { continue: true, list: true, messages: true },
       nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-      interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+      interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
         secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
       workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
     }

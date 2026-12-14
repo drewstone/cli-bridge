@@ -11,6 +11,13 @@
  *   once and applies it at its next model call, after the running tool call, as a `userMessage` item of the same
  *   turn whose `clientId` is the steer's `clientUserMessageId`.
  * - `turn/interrupt` stops the running turn.
+ *
+ * Measured on Codex 0.177.4, which needs `experimentalApi` at `initialize` for both:
+ *
+ * - `turn/start` takes `collaborationMode`, and the thread keeps that mode for later turns until one names another.
+ *   In plan mode the model asks with `item/tool/requestUserInput` and ends its turn with a `plan` item; Codex asks
+ *   nothing about the plan, so the Bridge holds the run open for the caller's decision (codex-interactions.ts).
+ * - An input item `{ type: 'localImage', path }` reaches the model as an image.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -21,18 +28,20 @@ import {
   type AgentEnvironmentCapabilities,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { NativeSession } from './types.js'
+import type { NativeSession, NativeTurnOptions } from './types.js'
+import { CODEX_IMPLEMENT_PLAN, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexPlanDecision, codexQuestionAnswer } from './codex-interactions.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made frame ending a turn; Codex never sends this type. */
 export const CODEX_TURN_SETTLED = 'cli-bridge.codex.turn_settled'
-/** Server requests Codex makes for an approval, answered through {@link CodexNativeSession.respondToNativeInteraction}. */
+/** Server requests Codex makes for an approval or an answer, answered through {@link CodexNativeSession.respondToNativeInteraction}. */
 export const CODEX_APPROVAL_REQUESTS = new Set([
   'item/commandExecution/requestApproval',
   'item/fileChange/requestApproval',
   'mcpServer/elicitation/request',
+  CODEX_QUESTION_REQUEST,
 ])
 const INTERRUPT_GRACE_MS = 1_000
 const CLOSE_GRACE_MS = 5_000
@@ -64,6 +73,10 @@ interface TurnState {
   steers: Map<string, string>
   /** `turn/completed` has been seen; nothing more may be written into this turn. */
   settling: boolean
+  /** The running Codex turn is in plan mode. */
+  planning: boolean
+  /** The plan that turn produced, kept until the turn completes. */
+  plan: { id: string; text: string } | null
 }
 
 /** An approval Codex is waiting on: its JSON-RPC id and what it asked. */
@@ -82,6 +95,10 @@ export class CodexNativeSession implements NativeSession {
   private threadId: string | null = null
   private turnState: TurnState | null = null
   private lastTurnId: string | null = null
+  /** The thread's model and effort as Codex reported them; a change of collaboration mode must name them. */
+  private model: string | null = null
+  private effort: string | null = null
+  private mode: 'plan' | 'default' = 'default'
   private readonly approvals = new Map<string, PendingApproval>()
   private readonly queue: Record<string, unknown>[] = []
   private readonly readers: Waiter<Record<string, unknown>>[] = []
@@ -138,7 +155,8 @@ export class CodexNativeSession implements NativeSession {
 
   /** Initialize the server, then start a thread or resume the recorded one; an unknown id is refused, never replaced. */
   async start(signal?: AbortSignal): Promise<void> {
-    await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' } }, 'initialization', signal)
+    await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' },
+      capabilities: { experimentalApi: true } }, 'initialization', signal)
     this.write({ method: 'initialized', params: {} })
     const { cwd, resumeThreadId } = this.options
     const thread = { cwd, approvalPolicy: 'untrusted', sandbox: this.options.readOnly ? 'read-only' : 'danger-full-access',
@@ -150,17 +168,25 @@ export class CodexNativeSession implements NativeSession {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/u.test(id) || (resumeThreadId && id !== resumeThreadId))
       throw new BackendError(resumeThreadId ? 'Codex resumed a different thread' : 'Codex started a thread without an id', 'upstream')
     this.threadId = id
+    this.model = stringField(opened.model)
+    this.effort = stringField(opened.reasoningEffort)
+    // A thread its user left planning stays in plan mode until a turn says otherwise.
+    if (record(opened.collaborationMode)?.mode === 'plan') this.mode = 'plan'
   }
 
-  async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
     if (this.life.closed || !this.threadId) throw new BackendError('codex native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('codex native session already has an active turn', 'upstream')
-    const state: TurnState = { turnId: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer() }
+    const mode = options?.permissionMode === 'plan' ? 'plan' : 'default'
+    const state: TurnState = { turnId: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer(),
+      planning: mode === 'plan', plan: null }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      const started = await this.call('turn/start', { threadId: this.threadId, input: textInput(prompt) }, 'turn start', signal)
+      const input = [...textInput(prompt), ...(options?.images ?? []).map((image) => ({ type: 'localImage', path: image.path }))]
+      const started = await this.call('turn/start', { threadId: this.threadId, input, ...this.collaboration(mode) }, 'turn start', signal)
+      this.mode = mode
       state.turnId ??= stringField(record(started.turn)?.id)
       while (true) {
         const event = await this.next(signal)
@@ -214,14 +240,56 @@ export class CodexNativeSession implements NativeSession {
     return this.abortInFlight
   }
 
-  /** Answer one pending approval: `allow_once` accepts it; anything else declines it. */
+  /** Answer one pending request: an approval (`allow_once` accepts it, anything else declines it), a question, or a plan decision. */
   async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
     const approval = this.approvals.get(id)
     if (this.life.closed || !approval) throw new BackendError('Codex has no pending approval with this id', 'capability_denied')
+    this.approvals.delete(id)
+    if (approval.method === CODEX_PLAN_REQUEST) return this.decidePlan(codexPlanDecision(response))
+    this.write({ id: approval.rpcId, result: approval.method === CODEX_QUESTION_REQUEST
+      ? codexQuestionAnswer(approval.params, response) : approvalAnswer(approval, response.value === 'allow_once') })
+  }
+
+  /**
+   * The mode parameter of a turn. Codex keeps a thread's mode until a turn names another, so a turn names it only
+   * when it differs from the thread's: a thread never asked to plan never sends the parameter.
+   */
+  private collaboration(mode: 'plan' | 'default'): Record<string, unknown> {
+    if (mode === this.mode) return {}
+    if (!this.model) throw new BackendError('Codex did not name the thread model, which a change of collaboration mode needs', 'upstream')
+    return { collaborationMode: { mode, settings: { model: this.model, reasoning_effort: this.effort, developer_instructions: null } } }
+  }
+
+  /** The planning turn is over and Codex waits for nothing: the Bridge's own request keeps the run open for the decision. */
+  private holdForPlan(state: TurnState, plan: { id: string; text: string }): void {
+    const id = `plan:${plan.id}`
+    const params = { threadId: this.threadId, itemId: plan.id, plan: plan.text }
+    state.turnId = null
+    this.approvals.set(id, { rpcId: id, method: CODEX_PLAN_REQUEST, params })
+    this.enqueue({ id, method: CODEX_PLAN_REQUEST, params })
+  }
+
+  /**
+   * Act on a plan decision as Codex's own terminal does: an approved plan is implemented by a turn outside plan
+   * mode, feedback is the next planning turn, and a refusal without feedback ends the run with the thread still planning.
+   */
+  private async decidePlan(decision: { approved: boolean; feedback: string }): Promise<void> {
+    const state = this.turnState
+    if (!state || state.settling || !this.threadId) throw new BackendError('Codex has no plan waiting for a decision', 'capability_denied')
+    const settle = (): void => { state.settling = true; this.enqueue({ type: CODEX_TURN_SETTLED }) }
+    if (!decision.approved && !decision.feedback) return settle()
+    const mode = decision.approved ? 'default' : 'plan'
+    state.planning = !decision.approved
     try {
-      this.write({ id: approval.rpcId, result: approvalAnswer(approval, response.value === 'allow_once') })
-    } finally {
-      this.approvals.delete(id)
+      const started = await this.call('turn/start', { threadId: this.threadId,
+        input: textInput(decision.approved ? CODEX_IMPLEMENT_PLAN : decision.feedback), ...this.collaboration(mode) }, 'turn start')
+      this.mode = mode
+      state.turnId ??= stringField(record(started.turn)?.id)
+    } catch (error) {
+      // No turn is left to wait for, so the run ends with the refusal.
+      this.enqueue({ method: 'error', params: { willRetry: false, error: { message: error instanceof Error ? error.message : String(error) } } })
+      settle()
+      throw error
     }
   }
 
@@ -353,7 +421,12 @@ export class CodexNativeSession implements NativeSession {
       state.steers.delete(item.clientId)
       if (operationId) this.enqueue({ type: 'steer', operationId, clientUserMessageId: item.clientId, state: 'applied' })
     }
+    if (method === 'item/completed' && item?.type === 'plan' && state.planning && typeof item.id === 'string')
+      state.plan = { id: item.id, text: typeof item.text === 'string' ? item.text : '' }
     if (method === 'turn/completed' && (!state.turnId || state.turnId === turnId)) {
+      const plan = record(params.turn)?.status === 'completed' ? state.plan : null
+      state.plan = null
+      if (plan) return this.holdForPlan(state, plan)
       state.settling = true
       this.enqueue({ type: CODEX_TURN_SETTLED })
     }

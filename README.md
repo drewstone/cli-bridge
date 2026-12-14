@@ -818,6 +818,27 @@ The list is read without the session's agent profile and MCP servers, so a comma
 
 A subagent's own messages stay `raw` events under its `parent_tool_use_id`; they are not parts of the run's message.
 
+### What a retained Codex session asks and reports
+
+A retained Codex session answers on the same wire as the Claude Code session above, with Codex's own behavior behind it (measured on Codex 0.177.4).
+
+| Codex does | The caller sees | The caller answers or sends |
+|---|---|---|
+| asks to run a command, change a file or call an MCP tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
+| asks the user a question while planning | an `interaction` of kind `question`: one field per question, `q1`, `q2`, ..., a `select` with Codex's options, or free `text` when it offers none | `data: { "q1": ["Blue"] }`, or `declined` |
+| finishes a plan | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
+
+A turn plans with `provider_options: { "permissionMode": "plan" }`, which the Bridge sends as Codex's plan collaboration mode; the next ordinary turn returns the thread to its default mode.
+Codex asks a question in plan mode only. Outside it a question is part of the reply, and the answer is the next turn.
+
+Codex ends a planning turn with the plan and asks nothing about it, so the Bridge keeps the run open for the decision and acts on it as Codex's own terminal does:
+
+- an approved plan is implemented by a second Codex turn in the same run, started with the text `Implement the plan.` outside plan mode;
+- feedback starts another planning turn with that text, which ends in a new plan and a new decision;
+- a refusal without feedback ends the run, and nothing is implemented.
+
+An `image` part with an absolute `path` reaches Codex as its own image input, under the path rule above.
+
 ### `POST /profiles/:id/v1/chat/completions`
 
 The chat completion above with the cataloged AgentProfile `:id` (a `<id>.json` in `SANDBOX_PROFILES_DIR`) applied, on the harness the request `model` names.

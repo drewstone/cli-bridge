@@ -130,7 +130,7 @@ for (const variant of [
   it('advertises native Codex sessions with permission interactions', async () => {
     const document = await (await call(`/v1/capabilities?model=${encodeURIComponent(MODEL)}`)).json() as Event
     expect(document.sessions).toMatchObject({ continue: true, list: true, messages: true })
-    expect(document.interactions?.kinds).toEqual(['permission'])
+    expect(document.interactions?.kinds).toEqual(['permission', 'question', 'plan'])
   })
 
   it('keeps the analyst writing restrictions when the app-server starts the thread', async () => {

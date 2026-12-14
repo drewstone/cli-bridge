@@ -41,6 +41,9 @@ import {
 } from '../../backends/claude-interactions.js'
 import { ACP_PERMISSION, ACP_TURN_SETTLED, AcpNativeSession } from '../../backends/acp-native-session.js'
 import { CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
+import {
+  CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
+} from '../../backends/codex-interactions.js'
 import { KIMI_TURN_SETTLED, KimiNativeSession } from '../../backends/kimi-native-session.js'
 import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
 import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
@@ -792,7 +795,8 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
  * change, web search or image view item is one tool part, named as the one-shot path names it (`codex exec --json`
  * reports no image view, so `view_image` is Codex's own tool name). Each `thread/tokenUsage/updated`
  * that moved the thread's total is one model call's usage. A `userMessage` item (the prompt or a steer) stays raw: it
- * is the consumption receipt. The first failure sticks, as in one-shot.
+ * is the consumption receipt. The first failure sticks, as in one-shot. A question Codex asks in plan mode and the
+ * decision on a finished plan are interactions; the plan itself is also a `plan.submitted` event.
  */
 function codexStep(
   input: NativeTurnInput,
@@ -840,6 +844,13 @@ function codexStep(
       : undefined
     return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, named.name, named.args, status, outcome) }]
   }
+  // Codex waits on every request it makes; one the bridge cannot publish is declined.
+  const dialog = (nativeId: string, form: InteractionForm | null, what: string): StreamEvent => {
+    const interaction = form && boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
+    if (interaction) return admitInteraction(input, interaction, deferredDenials)
+    deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+    return { type: 'warning', code: 'unsupported_interaction', message: `Codex asked ${what} cli-bridge cannot publish; it was declined` }
+  }
   const approval = (method: string, nativeId: string, params: Record<string, unknown>): StreamEvent => {
     const title = method === 'item/commandExecution/requestApproval' ? 'Permission: command'
       : method === 'item/fileChange/requestApproval' ? 'Permission: file change'
@@ -849,11 +860,7 @@ function codexStep(
     const body = [stringValue(params.command), stringValue(params.cwd), stringValue(params.reason), stringValue(params.message),
       meta?.tool_params === undefined ? null : JSON.stringify(meta.tool_params)]
       .filter((part): part is string => Boolean(part)).join('\n').slice(0, 4_000)
-    const interaction = permissionInteraction(run, nativeId, title, body || null, sessionId, input.providerName, input.environmentId)
-    if (interaction) return admitInteraction(input, interaction, deferredDenials)
-    // Codex waits on every approval; one the bridge cannot publish is declined.
-    deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-    return { type: 'warning', code: 'unsupported_interaction', message: 'Codex asked an approval cli-bridge cannot publish; it was declined' }
+    return dialog(nativeId, { kind: 'permission', title, ...(body ? { body } : {}), answerSpec: permissionAnswerSpec({ allowFeedback: false }) }, 'an approval')
   }
   return (event) => {
     if (event.type === CODEX_TURN_SETTLED) {
@@ -868,6 +875,15 @@ function codexStep(
     if (!method) return null
     if (event.id !== undefined) {
       const nativeId = String(event.id)
+      if (method === CODEX_QUESTION_REQUEST) {
+        const questions = codexQuestions(params)
+        return [dialog(nativeId, questions && { kind: 'question', title: (questions[0]?.header ?? 'Question').slice(0, 120),
+          body: questions.map((item) => item.question).join('\n').slice(0, 4_000), answerSpec: codexQuestionAnswerSpec(questions) }, 'a question')]
+      }
+      if (method === CODEX_PLAN_REQUEST) {
+        const body = (stringValue(params.plan) ?? '').trim().slice(0, 16_000) || 'Codex finished planning and asks to proceed.'
+        return [dialog(nativeId, { kind: 'plan', title: 'Plan', body, answerSpec: CODEX_PLAN_ANSWER_SPEC }, 'a plan decision')]
+      }
       if (method === 'mcpServer/elicitation/request' && !isCodexToolApproval(params)) {
         // An MCP server's own form has no Bridge interaction; it is declined.
         deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
@@ -907,6 +923,13 @@ function codexStep(
         const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === 'string').join('\n') : ''
         return summary ? content(`${id}:summary`, 'reasoning', null, summary) : []
       }
+      if (item.type === 'plan' && id) {
+        const body = (stringValue(item.text) ?? '').trim().slice(0, 16_000)
+        const plan = method === 'item/completed' && body ? durablePlanFromNative({
+          id: boundedRuntimeId(`${run.id}:plan:${id}`), revision: 1, body, submittedAt: new Date().toISOString(),
+        }) : null
+        return plan ? [{ type: 'plan.submitted', plan }] : []
+      }
       return tool(item, method === 'item/completed')
     }
     if (method === 'thread/tokenUsage/updated') {
@@ -935,7 +958,7 @@ function codexStep(
     // Thread, account, MCP startup and output-stream bookkeeping carry nothing a turn's consumer reads.
     if (['thread/started', 'thread/status/changed', 'account/rateLimits/updated', 'mcpServer/startupStatus/updated',
       'serverRequest/resolved', 'item/commandExecution/outputDelta', 'item/fileChange/outputDelta', 'item/mcpToolCall/progress',
-      'turn/diff/updated', 'remoteControl/status/changed'].includes(method)) return []
+      'turn/diff/updated', 'remoteControl/status/changed', 'thread/settings/updated', 'thread/readState/changed', 'item/plan/delta'].includes(method)) return []
     return null
   }
 }
