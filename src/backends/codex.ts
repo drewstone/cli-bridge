@@ -604,7 +604,10 @@ export class CodexBackend implements NativeSessionBackend {
       // Only an unconfined file-backed ChatGPT turn can rotate the shared host
       // credential during inference. Use the effective launch env after profile
       // materialization; Codex exec prefers env API keys and access tokens.
-      if (!req.jailSpec && !hasCodexEnvAuth(launchEnv) && isCodexSubscriptionAuth(authSourcePath)) {
+      // A session on the user's own Codex home takes no lease: it is one more of that user's terminals, which the
+      // Bridge never serialized. A retained runner would hold the lease until it closes, so a second session's
+      // turn would wait for the first session to end.
+      if (!userSetup && !req.jailSpec && !hasCodexEnvAuth(launchEnv) && isCodexSubscriptionAuth(authSourcePath)) {
         releaseHostAuth = await this.acquireAuthPreparation(signal)
       }
       codexHome = userSetup ? null : materializeMcpServersForCodex(
