@@ -286,6 +286,8 @@ export class RetainedTurnRunner {
     }
     const replayed = this.replayedRunAdmission(retained, runId, executionId, providerName, environmentId, requestDigest)
     if (replayed) return replayed
+    const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: config.providerOptions,
+      cwd: retained.cwd, userHost: retained.metadata.host_configuration === 'user' })
     const existingControl = this.runs.nativeSession(id)
     if (existingControl && !existingControl.run.snapshot().terminal) {
       throw new RetainedSessionError(
@@ -407,8 +409,6 @@ export class RetainedTurnRunner {
       releaseNativeAttachment = run.reserveNativeControlAttachment()
       const request = this.requestFor(retained, input, prompt, interactions, interactionPolicy, config, contextMessages,
         options.childLineage)
-      const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: request.providerOptions,
-        cwd: retained.cwd, userHost: request.hostConfiguration === 'user', jailed: request.jailSpec !== undefined })
       await this.admitSubscription?.(request, backend.name, run.signal)
       // Read the working repository before the harness runs, so commits made by this turn are told from earlier ones.
       await this.changes?.begin({

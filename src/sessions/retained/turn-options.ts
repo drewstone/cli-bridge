@@ -15,24 +15,25 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024
  *
  * An image part with a `path` reaches the runner as image input when the backend takes one. The file must lie in
  * the session's working directory; only a session with the host user's own setup, which a single-user loopback
- * Bridge alone can make, may name any file that user can read. A jailed session keeps the reference line the
- * prompt already carries, because its runner cannot open host paths.
+ * Bridge alone can make, may name any file that user can read. The prompt keeps its reference line either way.
+ *
+ * The caller runs this before the turn's run exists, so a refused path or mode leaves the session and its
+ * runner process as they were.
  */
 export async function nativeTurnOptions(input: {
-  backend: NativeSessionBackend
+  backend: (Pick<NativeSessionBackend, 'name'> & Partial<Pick<NativeSessionBackend, 'nativePlanMode' | 'nativeImageInput'>>) | undefined
   parts: RetainedTurnInput['parts']
-  providerOptions: Record<string, unknown> | undefined
+  providerOptions: Record<string, unknown> | null | undefined
   cwd: string | null
   userHost: boolean
-  jailed: boolean
 }): Promise<NativeTurnOptions | undefined> {
   const mode = input.providerOptions?.permissionMode
   if (mode !== undefined && mode !== 'plan' && mode !== 'default')
     throw new RetainedSessionError('provider_options.permissionMode must be "plan" or "default"', 400, 'invalid_request_error')
-  if (mode === 'plan' && input.backend.nativePlanMode !== true)
-    throw new RetainedSessionError(`backend ${input.backend.name} has no plan mode for a retained turn`, 501, 'capability_denied')
+  if (mode === 'plan' && input.backend?.nativePlanMode !== true)
+    throw new RetainedSessionError(`backend ${input.backend?.name ?? 'unknown'} has no plan mode for a retained turn`, 501, 'capability_denied')
   const images: { path: string; mediaType: string }[] = []
-  if (input.backend.nativeImageInput === true && !input.jailed) {
+  if (input.backend?.nativeImageInput === true) {
     const cwd = input.cwd
     const root = cwd === null ? null : await realpath(cwd).catch(() => resolve(cwd))
     for (const part of input.parts ?? []) {
