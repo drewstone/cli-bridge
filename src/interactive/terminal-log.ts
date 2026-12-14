@@ -10,11 +10,15 @@
  *   - the terminal of a client that attaches within QUERY_GRACE_MS (the gap between start and attach),
  *   - the Bridge, for the queries a runner blocks on, so a detached runner never hangs.
  * A replay therefore drops every query that already had its chance, or a reattaching terminal would
- * answer an old question into the prompt.
+ * answer an old question into the prompt. It also drops control strings (a tmux passthrough, an inline
+ * image), which were written for the terminal attached at the time.
+ *
+ * Frames are cut between whole tokens (terminal-tokens.ts), so a replay never holds part of a sequence.
  */
 
 import { StringDecoder } from 'node:string_decoder'
 import type { TerminalOutputEvent } from '@tangle-network/agent-interface'
+import { TerminalTokens, type TerminalToken } from './terminal-tokens.js'
 
 /** I1: a frame never exceeds this many characters (the contract bound is 16,384). */
 const FRAME_CHARS = 8_192
@@ -24,36 +28,36 @@ const HEAD_BYTES = 64 * 1024
 const READER_BACKLOG_BYTES = 16 * 1024 * 1024
 export const QUERY_GRACE_MS = 1_000
 
-const ESC = '\\x1b'
-/** Requests a terminal answers by writing to its input. */
-const QUERY = new RegExp([
-  `${ESC}\\[\\??6n`,                                   // cursor position
-  `${ESC}\\[[>=]?0?c`,                                 // device attributes
-  `${ESC}\\[\\?u`,                                     // keyboard protocol flags
-  `${ESC}\\[>0?q`,                                     // terminal name and version
-  `${ESC}\\[\\??\\d+\\$p`,                             // mode report
-  `${ESC}\\[\\?996n`,                                  // colour scheme
-  `${ESC}\\[1[468]t`,                                  // window size reports
-  `${ESC}\\](?:4;\\d+|1[0-9]);\\?(?:\\x07|${ESC}\\\\)`, // colours
-  `${ESC}P[+$]q[^\\x1b]*${ESC}\\\\`,                   // capabilities and settings
-].join('|'), 'g')
-
-/** What the Bridge answers when no terminal can: enough that a runner stops waiting. */
+/**
+ * What the Bridge answers when no terminal can: enough that a runner stops waiting. The patterns also
+ * find a question inside a passthrough string, where the runner doubled its escape.
+ */
 const BRIDGE_ANSWERS: ReadonlyArray<readonly [RegExp, string]> = [
-  [new RegExp(`${ESC}\\[6n`, 'g'), '\x1b[1;1R'],
-  [new RegExp(`${ESC}\\[0?c`, 'g'), '\x1b[?62;22c'],
-  [new RegExp(`${ESC}\\[>0?c`, 'g'), '\x1b[>0;276;0c'],
+  [/\x1b\[6n/g, '\x1b[1;1R'],
+  [/\x1b\[0?c/g, '\x1b[?62;22c'],
+  [/\x1b\[>0?c/g, '\x1b[>0;276;0c'],
 ]
 
 interface Frame {
   seq: number
+  /** What a reader attached at the time received. */
   data: string
+  /** What a later reader replays: no queries, no control strings. */
+  clean: string
+  /** `clean` with the frame's queries in place, for a reader that may still answer them. */
+  ask: string
   bytes: number
   /** A query in this frame may still be passed to a terminal. */
   open: boolean
+  /** The frame starts inside a sequence too long to hold back. */
+  continues: boolean
 }
 
-type Listener = (event: TerminalOutputEvent) => void
+interface Draft { data: string; clean: string; ask: string; plain: boolean; asks: boolean; continues: boolean }
+
+type Listener = (event: TerminalOutputEvent, frame?: Frame) => void
+
+const newDraft = (): Draft => ({ data: '', clean: '', ask: '', plain: true, asks: false, continues: false })
 
 export class TerminalCursorEvicted extends Error {
   constructor(readonly earliest: number, readonly latest: number) {
@@ -63,6 +67,7 @@ export class TerminalCursorEvicted extends Error {
 
 export class TerminalLog {
   private readonly decoder = new StringDecoder('utf8')
+  private readonly tokens = new TerminalTokens()
   private readonly head: Frame[] = []
   private readonly tail: Frame[] = []
   private headBytes = 0
@@ -92,13 +97,7 @@ export class TerminalLog {
     const text = this.decoder.write(chunk)
     if (text.length === 0) return
     this.lastOutputAt = Date.now()
-    for (let start = 0; start < text.length;) {
-      let end = Math.min(text.length, start + FRAME_CHARS)
-      // Never cut a surrogate pair in two.
-      if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end -= 1
-      this.push(text.slice(start, end))
-      start = end
-    }
+    this.store(this.tokens.push(text))
   }
 
   resize(cols: number, rows: number): void {
@@ -108,8 +107,7 @@ export class TerminalLog {
 
   end(exit: { exitCode?: number; exitSignal?: string }): void {
     if (this.exit) return
-    const rest = this.decoder.end()
-    if (rest.length > 0) this.push(rest)
+    this.store([...this.tokens.push(this.decoder.end()), ...this.tokens.flush()])
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
     this.exit = { type: 'exit', ...(exit.exitCode === undefined ? {} : { exitCode: exit.exitCode }),
@@ -133,7 +131,14 @@ export class TerminalLog {
     const queue: TerminalOutputEvent[] = []
     let queued = 0
     let wake: (() => void) | undefined
-    const listener: Listener = (event) => {
+    // A reader that joins inside a sequence too long to hold back skips the rest of it.
+    let joined = false
+    const listener: Listener = (live, frame) => {
+      let event = live
+      if (frame && !joined) {
+        if (frame.continues && live.type === 'output') event = { ...live, data: frame.clean }
+        else joined = true
+      }
       queue.push(event)
       if (event.type === 'output') queued += event.data.length
       wake?.()
@@ -175,11 +180,60 @@ export class TerminalLog {
     }
   }
 
-  private push(data: string): void {
+  /** Cut whole tokens into frames. Only plain text and an outgrown sequence are ever split. */
+  private store(tokens: TerminalToken[]): void {
+    let draft = newDraft()
+    const cut = (): void => {
+      if (draft.data.length > 0) this.push(draft)
+      draft = newDraft()
+    }
+    const add = (token: TerminalToken, data: string): void => {
+      if (draft.data.length === 0) draft.continues = token.kind === 'fragment'
+      draft.data += data
+      if (token.kind === 'text' || (token.kind === 'sequence' && !token.query)) {
+        draft.clean += data
+        draft.ask += data
+      } else {
+        draft.plain = false
+        if (token.kind !== 'fragment') {
+          draft.ask += data
+          draft.asks = true
+        }
+      }
+    }
+    for (const token of tokens) {
+      if (token.kind === 'sequence' || token.kind === 'string') {
+        if (draft.data.length + token.data.length > FRAME_CHARS) cut()
+        add(token, token.data)
+        continue
+      }
+      for (let start = 0; start < token.data.length;) {
+        let end = Math.min(token.data.length, start + FRAME_CHARS - draft.data.length)
+        // Never cut a surrogate pair in two.
+        if (end < token.data.length && end > start && token.data.charCodeAt(end - 1) >= 0xd800 && token.data.charCodeAt(end - 1) <= 0xdbff) end -= 1
+        if (end === start) {
+          cut()
+          continue
+        }
+        add(token, token.data.slice(start, end))
+        start = end
+      }
+    }
+    cut()
+  }
+
+  private push(draft: Draft): void {
     const attached = this.listeners.size > 0
-    const asks = QUERY.test(data)
-    QUERY.lastIndex = 0
-    const frame: Frame = { seq: ++this.latest, data, bytes: Buffer.byteLength(data), open: asks && !attached }
+    const { data } = draft
+    const frame: Frame = {
+      seq: ++this.latest,
+      data,
+      clean: draft.plain ? data : draft.clean,
+      ask: draft.plain ? data : draft.ask,
+      bytes: Buffer.byteLength(data),
+      open: draft.asks && !attached,
+      continues: draft.continues,
+    }
     if (this.tail.length === 0 && this.headBytes < HEAD_BYTES) {
       this.head.push(frame)
       this.headBytes += frame.bytes
@@ -200,16 +254,16 @@ export class TerminalLog {
       timer.unref()
       this.timers.add(timer)
     }
-    this.emit({ type: 'output', seq: frame.seq, data })
+    this.emit({ type: 'output', seq: frame.seq, data }, frame)
   }
 
   /** A frame as a late reader sees it: its queries pass only while nobody has had the chance to answer. */
   private replayed(frame: Frame): string {
     if (frame.open) {
       frame.open = false
-      return frame.data
+      return frame.ask
     }
-    return frame.data.replace(QUERY, '')
+    return frame.clean
   }
 
   /** The frames an exact cursor can address: the head only while nothing after it was dropped. */
@@ -221,7 +275,7 @@ export class TerminalLog {
     return this.tail
   }
 
-  private emit(event: TerminalOutputEvent): void {
-    for (const listener of [...this.listeners]) listener(event)
+  private emit(event: TerminalOutputEvent, frame?: Frame): void {
+    for (const listener of [...this.listeners]) listener(event, frame)
   }
 }

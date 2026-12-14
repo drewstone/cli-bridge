@@ -45,6 +45,8 @@ const submit = (text) => {
   if (text === 'quit') process.exit(0)
   if (held) { const { id, tool, text: asked } = held; held = null; return finish(id, tool, asked + '=' + text) }
   if (text === 'query') return process.stdout.write('\x1b[6n')
+  // What a runner under tmux writes: a question inside a passthrough string, its escape doubled.
+  if (text === 'wrapped') return process.stdout.write('\x1bPtmux;\x1b\x1b[c\x1b\\after-wrapped\r\n')
   const id = 'msg_' + (turn += 1), tool = 'toolu_' + turn
   record('user', { role: 'user', content: text })
   assistant(id + '-a', [{ type: 'text', text: 'working on ' + text }, { type: 'tool_use', id: tool, name: 'Bash', input: { command: 'echo ' + text } }], 'tool_use')
@@ -226,6 +228,11 @@ describe('a retained terminal session through the Bridge', () => {
     expect(new Set(observer.items.map((envelope) => envelope.runId))).toEqual(new Set([ref.run.runId]))
     expect(new Set(observer.items.map((envelope) => envelope.eventId)).size).toBe(observer.items.length)
 
+    // A passthrough string reaches the attached terminal whole.
+    await type(attached.ref.connectionId, 'wrapped\r')
+    await terminal.waitFor((seen) => screen(seen).includes('after-wrapped'), 'the passthrough string')
+    expect(screen(terminal.items)).toContain('\x1bPtmux;\x1b\x1b[c\x1b\\after-wrapped')
+
     const resized = await call('POST', `/${sessionId}/terminal/resize`, { connectionId: attached.ref.connectionId, control, cols: 90, rows: 20 })
     expect(resized.body.data).toEqual({ cols: 90, rows: 20 })
     await terminal.waitFor((seen) => screen(seen).includes('size 90x20') && seen.some((frame) => frame.type === 'resize' && frame.cols === 90), 'the resize')
@@ -261,6 +268,9 @@ describe('a retained terminal session through the Bridge', () => {
     expect(screen(replay.items)).toContain('fixture ready 120x36')
     expect(screen(replay.items)).toContain('echo: while away')
     expect(screen(replay.items)).not.toContain('\x1b[6n')
+    // A replay keeps a control string whole or leaves it out. Half of one swallows the screen after it.
+    expect(screen(replay.items)).toContain('after-wrapped')
+    expect(screen(replay.items)).not.toMatch(/\x1b[P_^X]/)
     expect((await attach()).attachCount).toBe(3)
     resumed.close()
     replay.close()

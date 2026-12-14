@@ -201,6 +201,8 @@ export class SessionObserver {
       const settled = call.stopReason !== null || index < session.modelCalls.length - 1 || session.ending.status !== 'open' || final
       if (!settled || this.sent.has(`usage:${call.id}`)) return
       const usage = call.usage
+      // A call the provider refused spent nothing; a zero would read as a measured turn.
+      if (!usage.input && !usage.output && !usage.reasoning && !usage.cacheRead && !usage.cacheWrite) return
       const raw = {
         model_requests: 1,
         ...(usage.input === null ? {} : { prompt_tokens: usage.input }),
