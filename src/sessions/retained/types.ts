@@ -77,6 +77,8 @@ export interface RetainedSessionView {
   created_at: string
   updated_at: string
   capabilities: AgentEnvironmentCapabilities
+  /** Whose runner setup this session loads: the caller's only (`isolated`) or the host user's too (`user`). */
+  host_configuration: 'isolated' | 'user'
   profile_materialization_receipt: Record<string, unknown> | null
   context_boundary: Record<string, unknown> | null
   run?: DurableRetainedRunSnapshot
@@ -85,11 +87,17 @@ export interface RetainedSessionView {
 export interface RetainedSessionServiceOptions {
   admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
   prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string) => Promise<() => void>
+  /** The host jail a request runs under, for a runner read that takes no turn (the command list). */
+  resolveNativeJail?: (request: import('../../backends/types.js').ChatRequest, backend: string) => import('../../backends/types.js').ChatRequest['jailSpec']
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
   /** Writes the change ledger rows of each turn; absent means none are written. */
   changes?: import('../../change-ledger/recorder.js').ChangeRecorder
+  /** The Bridge's `BRIDGE_HOST_CONFIGURATION`; absent means `isolated`. */
+  hostConfiguration?: 'isolated' | 'user'
+  /** The Bridge's `BRIDGE_INTERACTION_POLICY`: it answers every turn's prompts; absent, the session and the turn choose. */
+  interactionPolicy?: 'unattended-allow' | 'unattended-deny'
   inputQueueMaxDepth?: number
   inputQueueTimeoutMs?: number
   healthProbeTimeoutMs?: number

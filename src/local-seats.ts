@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cursorEnvironment, cursorPlanHasRoom } from './lib/cursor-auth.js'
 import { join, resolve } from 'node:path'
 import { findGitDir } from './jail/types.js'
@@ -21,6 +22,16 @@ const seatHarnesses = [
   ...localHarnesses,
   ['grok', 'grok', 'grok login, or enroll a Cursor key in CURSOR_API_KEY_FILE', ['whoami', '--format', 'json'], 'cursor'],
 ] as const
+
+/** A missing runner's fix is its own install command; a consumer names no runner package itself. */
+const installCommands: Partial<Record<LocalSeat['harness'], string>> = {
+  'claude-code': 'npm install --global @anthropic-ai/claude-code',
+  codex: 'npm install --global @openai/codex',
+  opencode: 'npm install --global opencode-ai',
+  'kimi-code': 'npm install --global @moonshot-ai/kimi-code',
+  gemini: 'npm install --global @google/gemini-cli',
+  pi: 'npm install --global @earendil-works/pi-coding-agent',
+}
 
 export interface LocalSeat {
   harness: typeof localHarnesses[number][1] | 'grok'
@@ -84,12 +95,14 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         fix: credential ? fixFor(credential) : override ? fixFor(override) : 'claude auth status --json',
       }
     }
-    // OpenCode opens SQLite even for auth and model inventory. Admission runs before the
-    // jail prepares the persistent session database, and these queries need only config
-    // and credentials. Keep their transient SQLite state out of the actual session.
-    const statusEnv = key === 'opencode' ? { ...native.env, OPENCODE_DB: ':memory:' } : native.env
-    const result = await probe(bin, [...native.flags, ...nativeArgs], statusEnv)
-    if (result.code === 'ENOENT') { delete fact.fix; return { ...fact, status: 'missing' } }
+    // OpenCode opens SQLite even for auth and model inventory. Admission runs before the jail prepares the persistent
+    // session database, and these queries need only config and credentials; openCodeReader keeps that state in memory.
+    const opencode = openCodeReader(bin, { cwd: options.cwd, env: native.env, timeoutMs: timeout, signal: options.signal })
+    const result = key === 'opencode' ? await opencode([...native.flags, ...nativeArgs]) : await probe(bin, [...native.flags, ...nativeArgs], native.env)
+    if (result.code === 'ENOENT') {
+      delete fact.fix
+      return { ...fact, status: 'missing', ...(installCommands[harness] ? { fix: installCommands[harness] } : {}) }
+    }
     // Inventory omits fixes for configured rows; a provider-scoped read keeps the next command.
     const settle = (seat: LocalSeat): LocalSeat => {
       if (seat.status === 'authenticated' || seat.status === 'configured' && !options.provider) delete seat.fix
@@ -126,10 +139,12 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         } else if (result.code === 1 && /Not logged in\b/u.test(output)) fact.status = 'signed_out'
       } else if (key === 'opencode' && result.code === 0) {
         const store = await readOpenCodeNativeAuth(env)
-        // Inventory reports each stored provider credential on its own row, as model admission reads it.
-        const providers = options.provider ? [options.provider] : Object.keys(store).filter((id) => nativeIdentifier(id) === id).sort()
-        if (providers.length) return await Promise.all(providers.map(async (id) => settle(
-          { ...fact, ...await opencodeProviderSeat(id, object(store[id]), options.model, (args) => probe(bin, args, statusEnv)) })))
+        if (options.provider)
+          return [settle({ ...fact, ...await opencodeProviderSeat(options.provider, object(store[options.provider]), options.model, opencode) })]
+        // Inventory reports each usable provider on its own row, as model admission reads it: every stored credential,
+        // every provider OpenCode's own configuration declares, and OpenCode's keyless free tier.
+        const rows = await opencodeInventory(store, opencode)
+        if (rows.length) return rows.map((row) => settle({ ...fact, ...row }))
         const output = (result.stdout + result.stderr).replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
         fact.authMode = /\boauth\b/iu.test(output) ? 'subscription' : /\bapi\b/iu.test(output) ? 'api_key' : 'unknown'
         fact.status = fact.authMode !== 'unknown' ? 'authenticated' : /\b0 credentials?\b/iu.test(output) ? 'signed_out' : 'unknown'
@@ -160,7 +175,7 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
  * catalog lists the requested model (any model when none is named) for that provider. No model turn is sent.
  */
 async function opencodeProviderSeat(provider: string, auth: Record<string, unknown>, model: string | undefined,
-  probe: (args: readonly string[]) => Promise<NativeStatus>): Promise<Omit<LocalSeat, 'harness'>> {
+  probe: (args: readonly string[]) => Promise<NativeStatus>, config?: Promise<OpenCodeConfig>): Promise<Omit<LocalSeat, 'harness'>> {
   const mode = auth.type === 'oauth' && typeof auth.refresh === 'string' && !!auth.refresh.trim() ? 'subscription'
     : auth.type === 'api' && typeof auth.key === 'string' && !!auth.key.trim() ? 'api_key' : 'unknown'
   const seat: Omit<LocalSeat, 'harness'> = { provider: mode === 'unknown' ? null : provider, status: mode === 'unknown' ? 'unknown' : 'configured',
@@ -177,16 +192,148 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
     if (listed.code === 0 && admitted)
       Object.assign(seat, { status: 'authenticated', source: 'native_catalog', fix: `opencode models ${provider} --pure` })
   }
+  // A provider declared in OpenCode's own configuration (a custom endpoint and its key) bills that endpoint. Its catalog
+  // rows carry no price, which reads as zero, so it is configured and never free.
+  if (mode === 'unknown' && provider !== 'opencode') {
+    const declared = await (config ?? readOpenCodeConfig(probe))
+    const entry = declared.providers.get(provider)
+    if (entry) return declaredSeat(provider, entry, declared.model)
+  }
   // With no stored credential, OpenCode can still serve a model its own catalog prices at zero
   // (`opencode/*-free` needs no login). Z.ai Coding Plan still requires an enrolled plan key.
   if (mode === 'unknown' && model && provider !== OPENCODE_ZAI_PLAN_PROVIDER) {
     const listed = await probe(['models', provider, '--verbose', '--pure'])
     const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
-    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row))
+    if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row)) {
+      const start = provider === 'opencode' ? await openCodeFreeStartModel(probe, config ?? readOpenCodeConfig(probe)) : undefined
       Object.assign(seat, { provider, status: 'authenticated', authMode: 'free', source: 'native_catalog',
-        fix: `opencode models ${provider} --verbose --pure` })
+        fix: `opencode models ${provider} --verbose --pure`, ...(start ? { defaultModel: start } : {}) })
+    }
   }
   return seat
+}
+
+/**
+ * OpenCode names no default model when nothing is configured. With only its own free tier usable, OpenCode 1.19.6
+ * starts a turn on big-pickle (`opencode run` from an empty HOME logs `build · big-pickle`; Tangle Sandbox,
+ * 2026-12-14). Any configured model, stored credential, declared provider or provider key OpenCode finds in the
+ * environment lists other models, and then this names none.
+ */
+const OPENCODE_FREE_START_MODEL = 'opencode/big-pickle'
+async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<OpenCodeConfig>): Promise<string | undefined> {
+  if ((await config).model) return undefined
+  const listed = await probe(['models', '--pure'])
+  const ids = listed.code === 0 ? openCodeCatalogIds(listed.stdout) : []
+  return ids.includes(OPENCODE_FREE_START_MODEL) && ids.every((id) => id.startsWith('opencode/')) ? OPENCODE_FREE_START_MODEL : undefined
+}
+
+/**
+ * OpenCode's read-only answers (credential list, catalog, resolved configuration), shared for ten seconds between reads
+ * with the same binary, arguments, directory and environment, and joined while one runs. `/v1/models` describes each
+ * OpenCode route with the same reads, one route at a time: unshared, a Sandbox's 13 routes took 33.7 s, past a first-run
+ * client's 10 s discovery bound. A read that timed out, was aborted or did not start is not kept.
+ */
+const openCodeReads = new Map<string, { at: number; result: Promise<NativeStatus> }>()
+const OPENCODE_READ_SHARE_MS = 10_000
+
+/** A bounded OpenCode read with the sharing above; seat inventory and the model route use the same identity. */
+export function openCodeReader(bin: string, options: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }): OpenCodeProbe {
+  // OpenCode opens SQLite even for auth and model inventory; keep that transient state out of any real session.
+  const env = { ...options.env, OPENCODE_DB: ':memory:' }
+  const cwd = options.cwd ?? process.cwd()
+  return (args) => {
+    const key = createHash('sha256').update(JSON.stringify([bin, args, cwd, Object.entries(env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)])).digest('hex')
+    const now = Date.now()
+    for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
+    const shared = openCodeReads.get(key)
+    if (shared) return shared.result
+    const result = probeNativeStatus(bin, args, { timeoutMs: options.timeoutMs, signal: options.signal, cwd: options.cwd, env })
+    const entry = { at: now, result }
+    openCodeReads.set(key, entry)
+    void result.then((read) => {
+      if (typeof read.code !== 'number' && openCodeReads.get(key) === entry) openCodeReads.delete(key)
+      else entry.at = Date.now()
+    }, () => { if (openCodeReads.get(key) === entry) openCodeReads.delete(key) })
+    return result
+  }
+}
+
+type OpenCodeProbe = (args: readonly string[]) => Promise<NativeStatus>
+type SeatRow = Omit<LocalSeat, 'harness'>
+
+/** The providers OpenCode's own resolved configuration declares, and its configured default model. */
+export interface OpenCodeConfig {
+  model?: string
+  /** `key`: the provider's resolved options carry a non-empty `apiKey`. The key itself never leaves `readOpenCodeConfig`. */
+  providers: Map<string, { key: boolean }>
+}
+
+const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
+
+/**
+ * OpenCode's own answer for its effective configuration (`opencode debug config`): every config layer and `{env:...}`
+ * reference resolved the way a turn resolves them. A Tangle Sandbox writes its provider there (an OpenAI-compatible
+ * Router endpoint whose key is an environment reference), so no credential store entry exists for it.
+ */
+export async function readOpenCodeConfig(probe: OpenCodeProbe): Promise<OpenCodeConfig> {
+  const providers = new Map<string, { key: boolean }>()
+  const read = await probe(['debug', 'config', '--pure'])
+  if (read.code !== 0) return { providers }
+  let config: Record<string, unknown>
+  try {
+    const text = stripAnsi(read.stdout)
+    config = decode(text.slice(text.indexOf('{')))
+  } catch { return { providers } }
+  for (const [id, entry] of Object.entries(object(config.provider))) {
+    if (nativeIdentifier(id) !== id || id.includes('/')) continue
+    const key = object(object(entry).options).apiKey
+    providers.set(id, { key: typeof key === 'string' && !!key.trim() })
+  }
+  return { model: nativeIdentifier(config.model), providers }
+}
+
+function declaredSeat(provider: string, entry: { key: boolean }, model: string | undefined): SeatRow {
+  return { provider, status: 'configured', authMode: entry.key ? 'api_key' : 'unknown', source: 'native_store',
+    fix: 'opencode debug config', ...(model?.startsWith(`${provider}/`) ? { defaultModel: model } : {}) }
+}
+
+/** The `<provider>/<model>` ids in `opencode models [<provider>] [--verbose]` output. */
+function openCodeCatalogIds(output: string, provider?: string): string[] {
+  const lines = stripAnsi(output).split('\n').map((line) => line.trim())
+  return lines.filter((line) => /^[A-Za-z0-9][A-Za-z0-9._-]*\/\S+$/u.test(line) && (!provider || line.startsWith(`${provider}/`)))
+}
+
+/**
+ * Every OpenCode provider a turn can use without a login step: each stored credential, each provider the resolved
+ * configuration declares that OpenCode's own catalog lists, and the keyless `opencode` tier when that catalog lists a
+ * zero-priced model on OpenCode's public endpoint. Rows are ordered by provider id. No model turn is sent.
+ */
+async function opencodeInventory(store: Record<string, unknown>, probe: OpenCodeProbe): Promise<SeatRow[]> {
+  const stored = Object.keys(store).filter((id) => nativeIdentifier(id) === id)
+  const config = readOpenCodeConfig(probe)
+  // A stored credential lists that provider's models, so OpenCode then starts elsewhere than its free tier.
+  const start = stored.length ? Promise.resolve(undefined) : openCodeFreeStartModel(probe, config).catch(() => undefined)
+  const [declared, free] = await Promise.all([
+    config.then(({ providers, model }) => Promise.all([...providers].filter(([id]) => id !== 'opencode' && !stored.includes(id))
+      .map(async ([id, entry]): Promise<[string, SeatRow] | undefined> => {
+        const listed = await probe(['models', id, '--pure'])
+        return listed.code === 0 && openCodeCatalogIds(listed.stdout, id).length ? [id, declaredSeat(id, entry, model)] : undefined
+      }))),
+    stored.includes('opencode') ? undefined : probe(['models', 'opencode', '--verbose', '--pure']).then((listed): SeatRow | undefined =>
+      listed.code === 0 && openCodeCatalogIds(listed.stdout, 'opencode').some((id) =>
+        isNativeOpenCodeFreeModel(readOpenCodeCatalogModel(listed.stdout, 'opencode', id.slice('opencode/'.length)), id.slice('opencode/'.length)))
+        ? { provider: 'opencode', status: 'authenticated', authMode: 'free', source: 'native_catalog', fix: 'opencode models opencode --verbose --pure' }
+        : undefined),
+  ])
+  const rows: Array<[string, SeatRow]> = [
+    ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> =>
+      [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
+    ...declared.filter((row): row is [string, SeatRow] => row !== undefined),
+    ...(free ? [['opencode', { ...free, ...await start.then((model) => model ? { defaultModel: model } : {}) }] as [string, SeatRow]] : []),
+  ]
+  const { model } = await config
+  return rows.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, row]) =>
+    row.provider && !row.defaultModel && model?.startsWith(`${row.provider}/`) ? { ...row, defaultModel: model } : row)
 }
 
 /** Kimi Code's membership endpoint. A key here draws the plan's own quota; Moonshot platform endpoints bill per token. */

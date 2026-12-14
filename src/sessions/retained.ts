@@ -13,7 +13,7 @@ import {
   type AgentEnvironmentCapabilities,
   type ContextTransferResult,
 } from '@tangle-network/agent-interface'
-import type { Backend, NativeSessionBackend } from '../backends/types.js'
+import type { Backend, NativeRunnerCommand, NativeSessionBackend } from '../backends/types.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import { boundedProbe, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import {
@@ -46,6 +46,8 @@ import { RetainedEvents } from './retained/events.js'
 import { RetainedInteractions } from './retained/interactions.js'
 import { TurnLanes } from './retained/turn-lane.js'
 import { RetainedTurnRunner } from './retained/turns.js'
+import { RunnerCommands } from './retained/runner-commands.js'
+import { admitNativeResume, nativeSessionsFor, type NativeSessionRow } from './retained/native-sessions.js'
 import { RetainedContextTransfers } from './retained/context-transfer.js'
 import {
   parseNativeContinuation,
@@ -71,8 +73,10 @@ export class RetainedSessionService {
   private readonly registry: BackendRegistry
   private readonly runs: RetainedSessionServiceOptions['runs']
   private readonly healthProbeTimeoutMs: number
+  private readonly hostConfiguration: 'isolated' | 'user'
   private readonly state: RetainedSessionState
   private readonly turns: RetainedTurnRunner
+  private readonly runnerCommands: RunnerCommands
   private readonly control: RetainedControl
   private readonly events: RetainedEvents
   private readonly interactions: RetainedInteractions
@@ -85,6 +89,7 @@ export class RetainedSessionService {
     this.registry = options.registry
     this.runs = options.runs
     this.healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? resolveRetainedHealthProbeTimeoutMs()
+    this.hostConfiguration = options.hostConfiguration ?? 'isolated'
     const maxDepth =
       options.inputQueueMaxDepth ??
       parseNonNegativeEnv('BRIDGE_RETAINED_INPUT_MAX_QUEUE', DEFAULT_INPUT_QUEUE_MAX_DEPTH)
@@ -113,10 +118,12 @@ export class RetainedSessionService {
       isClosing: (id) => this.closures.has(id),
       answerInteraction: (input, decision) => this.interactions.answerInteraction(input, decision),
       contextTransfers: this.contextTransfers,
+      interactionPolicy: options.interactionPolicy,
       changes: options.changes,
       admitSubscription: options.admitSubscription,
       prepareNativeCoordination: options.prepareNativeCoordination,
     })
+    this.runnerCommands = new RunnerCommands(this.registry, options.resolveNativeJail)
     this.control = new RetainedControl(this.store, this.runs, this.state)
     this.events = new RetainedEvents(this.store, this.runs, this.state)
     this.nativeContinuation = new RetainedNativeContinuation({
@@ -171,6 +178,16 @@ export class RetainedSessionService {
       ...(backend.toolCallSpans ? { toolCallSpans: true } : {}),
       ...(include.modelReroutes && backend.modelReroutes ? { modelReroutes: true } : {}),
     }
+  }
+
+  /**
+   * What a create's `host_configuration` may ask of this backend on this Bridge, and what it gets when it asks
+   * nothing. `user` is offered only by a Bridge started in that mode, for a backend that can start with the host
+   * user's setup. The session view names the result; the capability document has no key for it.
+   */
+  private hostConfigurationFor(backend: Backend): { modes: Array<'isolated' | 'user'>; default: 'isolated' | 'user' } {
+    const user = this.hostConfiguration === 'user' && (backend as Partial<NativeSessionBackend>).userHostConfiguration === true
+    return { modes: user ? ['isolated', 'user'] : ['isolated'], default: user ? 'user' : 'isolated' }
   }
 
   async create(input: RetainedCreateInput, signal?: AbortSignal): Promise<RetainedSessionView> {
@@ -243,6 +260,26 @@ export class RetainedSessionService {
         'capability_denied',
       )
     }
+    // An explicit `user` is refused where it cannot be honored; an absent field takes what this Bridge and backend offer.
+    const offered = this.hostConfigurationFor(backend)
+    if (input.host_configuration === 'user' && !offered.modes.includes('user')) {
+      throw new RetainedSessionError(
+        this.hostConfiguration === 'user'
+          ? `backend ${JSON.stringify(backend.name)} cannot start a retained session with the host user's configuration`
+          : 'this Bridge runs retained sessions isolated from the host user\'s configuration; start it on loopback with BRIDGE_HOST_CONFIGURATION=user',
+        this.hostConfiguration === 'user' ? 501 : 403,
+        'capability_denied',
+      )
+    }
+    const hostConfiguration = input.host_configuration ?? offered.default
+    if (hostConfiguration === 'user' && input.execution?.kind === 'host' && (input.execution.jail?.mode ?? 'off') !== 'off') {
+      throw new RetainedSessionError(
+        'host_configuration user cannot run in a jail: the jail hides the user\'s own settings, hooks and memory',
+        400,
+        'invalid_request_error',
+      )
+    }
+    const resumed = await admitNativeResume({ backend, providerOptions, hostConfiguration, cwd: input.cwd })
 
     const id = input.id ?? input.session_id!
     let callerMetadata: Record<string, unknown>
@@ -269,6 +306,8 @@ export class RetainedSessionService {
       ...(input.interaction_policy && input.interaction_policy !== 'interactive'
         ? { interaction_policy: input.interaction_policy }
         : {}),
+      // Recorded only for `user`, so a session made before this field existed stays isolated.
+      ...(hostConfiguration === 'user' ? { host_configuration: 'user' } : {}),
     }
     // Attachment endpoints are process-ephemeral; a re-create from a
     // restarted dispatcher must match the original create identity.
@@ -284,6 +323,9 @@ export class RetainedSessionService {
           ...(env ? { env } : {}),
           ...(mcp ? { mcp } : {}),
           interaction_policy: input.interaction_policy ?? 'interactive',
+          // The digest covers what the caller sent. The mode this Bridge applies to a create that names none is
+          // the server's decision: it is recorded in the metadata and shown in the view, never digested, or a
+          // caller checking the view against its own request would find another session.
         }),
         backend: backend.name,
         model: selectedModel,
@@ -305,6 +347,8 @@ export class RetainedSessionService {
       }
       throw error
     }
+    // The first turn resumes the runner's own session instead of starting a new one.
+    if (resumed) created = this.store.updateRetained(id, { internalId: resumed }) ?? created
     return this.state.view(created)
   }
 
@@ -314,6 +358,16 @@ export class RetainedSessionService {
 
   get(id: string): RetainedSessionView {
     return this.state.view(this.state.require(id))
+  }
+
+  /** The sessions the model's runner started itself under `cwd`; one is continued with `provider_options.nativeSessionId`. */
+  async nativeSessions(model: string | undefined, cwd: string | undefined, limit: number): Promise<NativeSessionRow[]> {
+    return await nativeSessionsFor({ registry: this.registry, hostConfiguration: this.hostConfiguration, model, cwd, limit })
+  }
+
+  /** The commands the session's runner offers. A turn whose text starts with `/name` runs one. */
+  async commands(id: string, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    return await this.runnerCommands.list(this.state.require(id), signal, this.state.nativeControl(id)?.session)
   }
 
   beginTurn(
@@ -326,6 +380,14 @@ export class RetainedSessionService {
       childLineage?: Readonly<Record<string, string>> | null
     } = {},
   ): Promise<RetainedTurnResult> {
+    // A session made in `user` mode never runs on a Bridge that has since left it (a restart on another bind or mode).
+    if (this.store.getRetained(id)?.metadata.host_configuration === 'user' && this.hostConfiguration !== 'user') {
+      return Promise.reject(new RetainedSessionError(
+        'this session was created with the host user\'s configuration, and this Bridge no longer runs in that mode',
+        409,
+        'capability_denied',
+      ))
+    }
     return this.turns.beginTurn(id, input, options)
   }
 

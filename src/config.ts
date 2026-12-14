@@ -105,6 +105,16 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
   /** Opt-in worker isolation for durable streamed writes; FULL WAL semantics stay unchanged. */
   asyncDurableWrites: boolean
   backends: Set<string>
+  /**
+   * `BRIDGE_HOST_CONFIGURATION`. Absent or `isolated`, a retained session loads nothing of the host user's own
+   * runner setup. `user` is the single-user Bridge: see {@link HostConfiguration}. Loopback binds only.
+   */
+  hostConfiguration?: HostConfiguration
+  /**
+   * `BRIDGE_INTERACTION_POLICY`. Set, the Bridge answers every retained session's prompts itself, whatever a session
+   * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
+   */
+  interactionPolicy?: OperatorInteractionPolicy
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
   /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
@@ -236,6 +246,72 @@ export function assertListenerConfig(
   }
 }
 
+/**
+ * Whose runner setup a retained session loads.
+ *
+ * - `isolated` (the default): the caller provides every context source. The host user's settings, skills,
+ *   subagents, hooks, MCP servers and memory files never reach the runner, so a shared or remote Bridge runs
+ *   a profile the same way on every host.
+ * - `user`: the runner starts as it does in the user's own terminal, with their settings, skills, subagents,
+ *   hooks, MCP servers, global memory file and auto-memory. It exists for one person's local Bridge, so it is
+ *   refused on any bind that is not loopback: a remote caller would otherwise run with this user's hooks, MCP
+ *   credentials and memory.
+ */
+export type HostConfiguration = 'isolated' | 'user'
+
+/** `user` hands a session the host user's own runner setup, so only a loopback listener may offer it. */
+export function assertHostConfiguration(
+  { host, hostConfiguration, jailMode }: Pick<Config, 'host' | 'hostConfiguration'> & Partial<Pick<Config, 'jailMode'>>,
+): void {
+  if (hostConfiguration !== 'user') return
+  if (!LOOPBACK.has(host)) {
+    throw new Error(
+      `BRIDGE_HOST_CONFIGURATION=user needs a loopback BRIDGE_HOST, and BRIDGE_HOST is ${host}. ` +
+        'This mode runs every retained session with the host user\'s own settings, hooks, MCP servers and memory; ' +
+        'a Bridge other machines can reach keeps the isolated default.',
+    )
+  }
+  if (jailMode !== undefined && jailMode !== 'off') {
+    throw new Error(
+      `BRIDGE_HOST_CONFIGURATION=user cannot run under BRIDGE_JAIL_MODE=${jailMode}: ` +
+        'a jailed runner gets a jail home, which hides the user\'s own settings, hooks and memory.',
+    )
+  }
+}
+
+function parseHostConfiguration(value: string | undefined): HostConfiguration {
+  const mode = value?.trim().toLowerCase() || 'isolated'
+  if (mode !== 'isolated' && mode !== 'user') {
+    throw new Error(`invalid BRIDGE_HOST_CONFIGURATION: ${JSON.stringify(value)} (expected isolated or user)`)
+  }
+  return mode
+}
+
+/**
+ * Who answers a retained session's prompts when the operator decides it for the whole Bridge.
+ *
+ * A caller names `interaction_policy` per session and per turn, and a caller that names none gets `interactive`:
+ * each prompt waits for someone to answer it. A Bridge nobody watches (a fleet lane's, a batch host's) has no
+ * such person, and its callers change with every client release. The operator's policy is the server's own
+ * decision, as `BRIDGE_HOST_CONFIGURATION` is: it overrides the session's and the turn's, and it is not part of a
+ * session's create digest, which covers what the caller sent.
+ *
+ * - `unattended-allow`: a permission and a plan are granted; a question is declined.
+ * - `unattended-deny`: every prompt is declined.
+ */
+export type OperatorInteractionPolicy = 'unattended-allow' | 'unattended-deny'
+
+function parseInteractionPolicy(value: string | undefined): OperatorInteractionPolicy | undefined {
+  const policy = value?.trim().toLowerCase() || 'interactive'
+  if (policy === 'interactive') return undefined
+  if (policy !== 'unattended-allow' && policy !== 'unattended-deny') {
+    throw new Error(
+      `invalid BRIDGE_INTERACTION_POLICY: ${JSON.stringify(value)} (expected interactive, unattended-allow or unattended-deny)`,
+    )
+  }
+  return policy
+}
+
 export function anyBackendSpawnsOnHost(backends: Iterable<string>): boolean {
   return [...backends].some((name) => name !== 'sandbox')
 }
@@ -249,7 +325,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const bearer = env.BRIDGE_BEARER?.trim() || null
   const dataDir = resolve(env.BRIDGE_DATA_DIR ?? './data')
   const backends = new Set(
-    (env.BRIDGE_BACKENDS ?? 'claude,kimi,gemini,sandbox')
+    // Unset: `sandbox` joins only with its API settings, so the default cannot fail on a backend nobody configured.
+    (env.BRIDGE_BACKENDS ?? `claude,kimi,gemini${env.SANDBOX_API_URL?.trim() && env.SANDBOX_API_KEY?.trim() ? ',sandbox' : ''}`)
       .split(',')
       .map(s => s.trim())
       .filter(Boolean)
@@ -257,6 +334,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   )
 
   assertListenerConfig({ host, port, bearer })
+  const hostConfiguration = parseHostConfiguration(env.BRIDGE_HOST_CONFIGURATION)
+  assertHostConfiguration({ host, hostConfiguration })
+  const interactionPolicy = parseInteractionPolicy(env.BRIDGE_INTERACTION_POLICY)
   // A caller may own the process deadline through `execution.timeoutMs`.
   // Codex defaults to its bounded native subscription policy; explicit operator/request values win.
   const defaultTimeout = parseExecutionTimeoutMs('CLI_TIMEOUT_MS', env.CLI_TIMEOUT_MS, 0)
@@ -278,6 +358,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rawCaptureDir: env.BRIDGE_RAW_CAPTURE_DIR?.trim() || null,
     asyncDurableWrites: parseOnOff('BRIDGE_ASYNC_DURABLE_WRITES', env.BRIDGE_ASYNC_DURABLE_WRITES, false),
     backends,
+    hostConfiguration,
+    ...(interactionPolicy ? { interactionPolicy } : {}),
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],

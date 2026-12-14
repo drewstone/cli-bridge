@@ -67,6 +67,8 @@ const createSchema = z.strictObject({
   cwd: z.string().max(RETAINED_MAX_CWD_LENGTH).optional(),
   mode: z.enum(['byob', 'hosted-safe', 'hosted-sandboxed']).optional(),
   interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
+  /** Whose runner setup the session loads; absent means the Bridge's own mode. `user` needs a Bridge in that mode. */
+  host_configuration: z.enum(['isolated', 'user']).optional(),
   agent_profile: boundedJsonSchema.optional(),
   mcp: boundedJsonRecordSchema.optional(),
   runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),

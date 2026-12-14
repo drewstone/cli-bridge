@@ -24,6 +24,12 @@ The unscoped npm package `cli-bridge` belongs to another project. The package
 includes the existing TypeScript server and its runtime loader, so it needs no
 repository build or development dependencies. The `cli-bridge` command starts the normal server.
 
+With `BRIDGE_BACKENDS` unset, `cli-bridge` serves the runners you are signed in to: it reads each installed runner's
+own login state (the facts `cli-bridge --seats` prints, no model turn), names the ones it chose on its first line and
+adds `sandbox` only when `SANDBOX_API_URL` and `SANDBOX_API_KEY` are set. With no runner signed in it exits 1 and
+points at `cli-bridge --seats`, which gives each runner's login command. Set `BRIDGE_BACKENDS` to choose the list
+yourself. `cli-bridge --version` prints the package version.
+
 Applications may import `{ loadConfig, startServer }` from `@tangle-network/cli-bridge` and call
 `await startServer({ config: { ...loadConfig(env), port: 0 }, cwd: workspace, handleSignals: false, quiet: true })`.
 `cwd` pins baseline model discovery to that workspace and the backend's default settings policy. Fresh admission uses each final invocation's cwd, environment and flags.
@@ -35,7 +41,13 @@ with the caller. Use a private data directory and a generated bearer in `env`.
 login facts for Claude Code, Codex, OpenCode, Kimi Code, Gemini, Cursor, and Pi. No model
 turn is sent; no credential or account identity appears in the result. Each fact
 has `harness`, `provider` (or null), `status`, `authMode`, `source`, an optional `credential`, and an optional `fix` command.
-OpenCode reports one fact per provider credential in its own store, the same fact `/v1/models` gives that provider's routes.
+OpenCode reports one fact per usable provider, the same fact `/v1/models` gives that provider's routes: each credential in
+its own store; each provider its resolved configuration declares (`opencode debug config`, so a Tangle Sandbox's Router
+endpoint reads `configured`, `authMode: api_key`, with OpenCode's configured model as `defaultModel`, and that route is
+`default: true` in `/v1/models`); and, with no `opencode` credential, provider `opencode` reads `authenticated`,
+`authMode: free` when OpenCode's own catalog lists a zero-priced model on its public endpoint, so a keyless OpenCode is a
+usable runner and `/v1/models` lists its free models as `opencode/opencode/<model>`. A declared provider never reads
+`free`: its catalog rows carry no price. A runner that is not installed reads `missing` with its install command as `fix`.
 Model selection, ranking, and seat syntax belong to the consuming seat resolver.
 
 `authenticated` means the native status command recognizes a login, not that an
@@ -62,9 +74,9 @@ A key for any other provider stays `api_key`, whatever its name; nothing is infe
 Subscription-only admission (`BRIDGE_SUBSCRIPTIONS_ONLY=1`, the `tangle graph run` default) still requires an
 `authenticated` subscription fact, so a plan key passes it and a per-token key does not.
 
-The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs. A Beelink gate has
-neither, so its command fetches the pinned packages into a temporary prefix:
-`beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'n=$(mktemp -d) && trap "rm -rf $n" EXIT && npm install --prefix "$n" --no-save --ignore-scripts --no-audit --no-fund opencode-linux-x64@1.19.6 @moonshot-ai/kimi-code@2.7.2 >/dev/null && pnpm typecheck && OPENCODE_BIN="$n/node_modules/opencode-linux-x64/bin/opencode" KIMI_BIN="$n/node_modules/.bin/kimi" node --test tests/local-seats.integration.mjs'`.
+The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs
+(`opencode-linux-x64@1.19.6` and `@moonshot-ai/kimi-code@2.7.2` are the versions it was written against). Point
+`OPENCODE_BIN` and `KIMI_BIN` at them and run `pnpm typecheck && node --test tests/local-seats.integration.mjs`.
 Without them the test is skipped with that reason.
 
 ---
@@ -126,7 +138,10 @@ without verified subscription admission.
 
 ## Local checks
 
-Local Beelink gate (set `TOUCHED_INTEGRATION_TEST` to the affected integration test file; the gate installs from the frozen pnpm lockfile): `beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'pnpm typecheck && pnpm exec vitest run "$1"' _ "${TOUCHED_INTEGRATION_TEST:?set touched integration test path}"`. Live inference still runs locally through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
+After `pnpm install --frozen-lockfile`, run `pnpm typecheck` and the integration test the change touches:
+`pnpm exec vitest run <test file>` for a `*.test.ts` file, `node --test <test file>` for a `*.integration.mjs` file.
+`GATE_BASE=<base commit> pnpm run test:affected` typechecks and runs every test file the commits since that base reach.
+Live inference runs through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
 
 ## Releasing
 
@@ -213,7 +228,7 @@ retained sessions answer permission requests by their interaction policy. A stee
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
 Usage comes from `_meta.usage` on each prompt result.
 
-Run the real HTTP proof on a Beelink: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
+Run the real HTTP proof on a host with the Grok CLI signed in: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
 installed agent-host version, capabilities and seat inventory, then runs a profiled turn,
 native resume after a Bridge restart through `cursor/`, a steer of a running retained turn and
 cancellation that leaves no agent process.
@@ -361,7 +376,7 @@ curl http://127.0.0.1:3344/v1/chat/completions \
   -d '{
     "model": "codex/gpt-5.4-mini",
     "session_id": "agent-builder-local",
-    "cwd": "/Users/drew/webb/agent-builder",
+    "cwd": "/path/to/your/project",
     "agent_profile": {
       "name": "local-coder",
       "prompt": { "systemPrompt": "Be surgical. No placeholder logic." },
@@ -571,6 +586,12 @@ keep `provider: null`; configured credentials remain distinct from authenticated
 These fields describe native configuration; served model identity comes from a completed turn.
 `codex/default` remains a no-override route; use a concrete native default row when one is reported.
 
+The server answers from its last complete listing while the runners' credential, configuration and project files,
+the environment, and the home, XDG and `PATH` directories are unchanged. A login, a config edit or an install
+reaches the next request. After 30 seconds a request still gets that listing and starts a fresh read in the
+background; after 10 minutes it waits for one. Reads are shared, so a client that timed out joins the read on retry.
+Admission still checks native authentication at every invocation.
+
 Set `BRIDGE_SUBSCRIPTIONS_ONLY=1` (or captured `Config.subscriptionsOnly`) to require authenticated
 subscription evidence at every new native invocation and retained continuation. Replay, reads and
 cancellation remain available. Admission refusals use HTTP403 and the same SSE/durable error:
@@ -631,7 +652,7 @@ The report also carries an `executor` object: the executor semaphore's own count
 
 | Field | Meaning |
 | --- | --- |
-| `in_flight` | Slots held by a live spawned process. |
+| `in_flight` | Slots held by live spawned processes. The idle runner of a `user`-mode session holds none. |
 | `max` | `BRIDGE_HOST_MAX_CONCURRENCY`. |
 | `queued` | Callers waiting for a slot right now. |
 | `acquire_deadline_ms` | Default wait a request with no `execution.acquireTimeoutMs` gets. |
@@ -663,7 +684,7 @@ Existing Claude sessions retain their recorded plan when resumed after an upgrad
 Shared skills and task files still require identical bytes; conflicting content is refused before the CLI starts.
 If a caller derives session ids from a digest, the digest must include an attempt-scoped or run-scoped term.
 
-Every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
+By default every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
 The bridge passes `--setting-sources project,local` and `--strict-mcp-config` and sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
 The turn therefore loads no user CLAUDE.md or file it imports, no user skills, commands, subagents, rules, output style, plugins, hooks or auto-memory, and no MCP server outside the request.
 The run workspace's own CLAUDE.md and `.claude/` files still load, and so does the profile's generated `--settings` file.
@@ -720,6 +741,119 @@ The refusal body carries both bindings, so a caller can tell a drifted profile f
 
 `stored_binding: null` means the session predates exact binding; use a new session id.
 `provider_dispatch: "not_started"` is the bridge's proof that the refusal happened before any model call, so the turn cost nothing.
+
+### Your own runner setup on a single-user Bridge
+
+`BRIDGE_HOST_CONFIGURATION=user` starts a Bridge whose retained sessions (`POST /v1/sessions`) run Claude Code and Codex
+the way your own terminal does, with your settings, skills, subagents, commands, hooks, MCP servers and memory files.
+It is for one person's local Bridge: the start is refused on a bind that is not loopback and under a jail floor.
+
+| Runner | Isolated (the default) | `user` |
+|---|---|---|
+| Claude Code | `--setting-sources project,local`, `--strict-mcp-config`, auto-memory off | `--setting-sources user,project,local`, your MCP servers beside the request's, auto-memory on |
+| Codex | a private `CODEX_HOME` per session, your `mcp_servers` and `projects` removed | your own Codex home, read in place and never written; the request's MCP servers go in as `thread/start` config overrides |
+
+A session takes the Bridge's mode unless it asks for the other one with `host_configuration: "isolated"` or `"user"`.
+An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed session is always isolated.
+The session view names the mode in `host_configuration`.
+Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
+One-shot chat requests stay isolated.
+An open session in `user` mode holds an executor slot only while a turn runs, so more conversations can stay open than `BRIDGE_HOST_MAX_CONCURRENCY` (see [Waiting for a slot, and being refused](#waiting-for-a-slot-and-being-refused)).
+Codex runs one of your hooks only after you have trusted it in Codex itself; the Bridge never writes your Codex home, so it cannot trust a hook for you (measured on Codex 0.177.4: an untrusted hook is listed and skipped).
+
+### Continuing a session you started in your terminal
+
+A single-user Bridge (`BRIDGE_HOST_CONFIGURATION=user`) can continue a Claude Code or Codex session that the runner started itself, outside the Bridge.
+
+`GET /v1/native-sessions?model=<route>&cwd=<absolute path>&limit=<n>` lists the runner's own sessions of that working directory, newest first:
+
+```json
+{ "object": "list", "data": [
+  { "id": "6b4e8561-1363-4dab-981d-f41d30bb0e38", "cwd": "/home/me/project", "updated_at": "2026-12-14T06:38:27.615Z", "title": "fix the flaky upload test" }
+] }
+```
+
+`POST /v1/sessions` with `provider_options: { "nativeSessionId": "<id>" }` and the same `cwd` makes a retained session whose first turn resumes that session (`claude --resume <id>`, Codex `thread/resume`), so the runner answers with what it already knows.
+The session view names it in `internal_session_id` from the start.
+
+| Asked | Answer |
+|---|---|
+| a list or a create on a Bridge that isolates sessions from the host user, or a create with `host_configuration: "isolated"` | 403 `capability_denied`: these are the host user's own conversations |
+| an id the runner has no session for in that `cwd`, including a session of another directory | 404 `not_found_error`, before any runner starts |
+| an id that is not a session id | 400 `invalid_request_error` |
+| a runner that cannot continue its own sessions through the Bridge | 501 `capability_denied` |
+
+The list reads the runner's own store through `@tangle-network/harness-sessions`; `title` is the first line of the session's first prompt, read from the head of the transcript.
+For Codex the list covers the Codex home the session's runner uses (`CODEX_HOME` or `~/.codex`), not other accounts' homes.
+
+### What a retained Claude Code session asks and reports
+
+A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id/turns`) carries the runner's own prompts, commands and subagents to the caller.
+
+| The runner does | The caller sees | The caller answers or sends |
+|---|---|---|
+| asks to use a tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
+| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
+| submits a plan (`ExitPlanMode`) | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
+| starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
+| compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
+
+A turn runs in the runner's plan mode with `provider_options: { "permissionMode": "plan" }`; the next ordinary turn returns to the mode it replaced.
+A turn receives a kind only when its `interactions` map admits it, and a turn that omits the map admits every kind `GET /v1/capabilities` lists.
+On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question.
+`BRIDGE_INTERACTION_POLICY=unattended-allow` or `unattended-deny` makes that the operator's decision for every retained session on the Bridge, whatever a session or a turn asks, for a Bridge nobody watches.
+A prompt it answers appears in the run's events as an `interaction_answered_by_policy` warning; the session's `create_request_digest` still covers only what the caller sent.
+
+An `image` part with an absolute `path` reaches the runner as an image block as well as a line naming the file.
+The file must lie inside the session's `cwd`; a `host_configuration: "user"` session may name any file that user can read.
+A path outside that is refused with 400 before the turn starts.
+
+`GET /v1/sessions/:id/commands` lists the commands the session's runner offers, before or after a turn:
+
+```json
+{ "object": "list", "data": [
+  { "name": "review-pr", "description": "Review a pull request", "argumentHint": "<number>", "source": "user" },
+  { "name": "compact", "description": "Free up context by summarizing the conversation so far", "source": "builtin" }
+] }
+```
+
+The Bridge asks the runner itself, with a short-lived process that takes no turn and calls no model, and keeps the answer for 30 seconds.
+`source` is `builtin`, `user`, `project` or `plugin` when the runner says where a command came from.
+A turn whose text starts with `/name` runs that command, with the rest of the line as its arguments: `/compact` compacts the session, `/review-pr 42` runs the user's own command.
+The list is read without the session's agent profile and MCP servers, so a command only a profile adds is not in it.
+
+A subagent's own messages stay `raw` events under its `parent_tool_use_id`; they are not parts of the run's message.
+
+### What a retained Codex session asks and reports
+
+A retained Codex session answers on the same wire as the Claude Code session above, with Codex's own behavior behind it (measured on Codex 0.177.4).
+
+| Codex does | The caller sees | The caller answers or sends |
+|---|---|---|
+| asks to run a command, change a file or call an MCP tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
+| asks the user a question while planning | an `interaction` of kind `question`: one field per question, `q1`, `q2`, ..., a `select` with Codex's options, or free `text` when it offers none | `data: { "q1": ["Blue"] }`, or `declined` |
+| finishes a plan | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
+| starts a sub-agent | `child-task` events with one `childId` per sub-agent: `started`, `running`, then `completed`, `failed` or `cancelled` | nothing; an approval the sub-agent asks for is a `permission` interaction of the run |
+
+A turn plans with `provider_options: { "permissionMode": "plan" }`, which the Bridge sends as Codex's plan collaboration mode; the next ordinary turn returns the thread to its default mode.
+Codex asks a question in plan mode only. Outside it a question is part of the reply, and the answer is the next turn.
+
+Codex ends a planning turn with the plan and asks nothing about it, so the Bridge keeps the run open for the decision and acts on it as Codex's own terminal does:
+
+- an approved plan is implemented by a second Codex turn in the same run, started with the text `Implement the plan.` outside plan mode;
+- feedback starts another planning turn with that text, which ends in a new plan and a new decision;
+- a refusal without feedback ends the run, and nothing is implemented.
+
+An `image` part with an absolute `path` reaches Codex as its own image input, under the path rule above.
+
+`GET /v1/sessions/:id/commands` lists `compact` and the skills Codex has enabled for the session's working directory, each with the `source` Codex gives it (`user`, `project`, `builtin`, `managed` or `plugin`).
+A session whose runner is alive asks that runner; before the first turn the Bridge asks a short-lived one that opens no thread.
+A turn whose whole text is `/compact` runs Codex's own compaction of the thread and has no reply text.
+A turn that starts with `/skill-name` runs that skill with the rest of the text as its request.
+Any other text that starts with `/` is a prompt as written: the other slash commands of Codex's terminal belong to the terminal, and the app-server has no call for them.
+
+A sub-agent runs on a Codex thread of its own. Its messages and tool calls are not parts of the run's message, and are not sent as events.
+A sub-agent that finished and is then given a follow-up stays `completed`: the Bridge reports its first task only.
 
 ### `POST /profiles/:id/v1/chat/completions`
 
@@ -978,6 +1112,8 @@ New host Codex sessions retain native rollouts and indexes under `BRIDGE_DATA_DI
 The existing session execution lease serializes turns using that home.
 The Codex backend serializes selected account preparation and refresh on one bridge process; access-only jailed turns can run concurrently.
 Unconfined ChatGPT turns hold that account lease until their native turn ends because the CLI may refresh during inference.
+A retained session's runner stays alive between turns, so an unconfined retained session holds the lease until it closes and a second one waits for it.
+A `host_configuration: "user"` session takes no lease: it runs on your own Codex home like one more of your terminals, so several run side by side, the way several terminals on one sign-in do.
 Host turns link `auth.json` to that home, so Codex writes a refreshed token to the persistent account file.
 ChatGPT subscription turns in an enforced `fs-jail` receive only their selected account's access credential.
 This subscription isolation requires Linux read confinement using bubblewrap or explicitly selected Landlock with its host prerequisites; the bridge rejects macOS jailed subscription turns.
@@ -1080,6 +1216,10 @@ For `pi`, the RPC child holds its slot from spawn to session termination, includ
 Size `BRIDGE_HOST_MAX_CONCURRENCY` against peak concurrent live sessions — leads plus workers — not against peak concurrent turns. An account-admitted fleet can set both `BRIDGE_HOST_MAX_CONCURRENCY=0` and `BRIDGE_HOST_CHAT_MAX_ACTIVE=0` to admit every turn; uncapped admission uses `BRIDGE_HOST_CHAT_RESERVED_ACTIVE=0` (also its default in that mode). Actual process lifetimes and cancellation still own release.
 A fleet of one lead and three workers holds four slots for the whole run, so the default cap of 4 is already full and a fifth session waits.
 One-shot backends (`claude`, `codex`, `opencode`, `kimi-code`, `gemini`) hold a slot only for the turn.
+On a single-user Bridge (`BRIDGE_HOST_CONFIGURATION=user`) an open Claude Code or Codex session holds a slot only while one of its turns runs.
+Between turns its runner stays alive and holds none, so `BRIDGE_HOST_MAX_CONCURRENCY` bounds running turns there, not open conversations.
+A turn that finds every slot busy waits its deadline and is refused like a new session, before anything reaches the runner; the session stays open and a later turn runs.
+Each open session is still one runner process until it is closed.
 
 ### Waiting for a slot, and being refused
 

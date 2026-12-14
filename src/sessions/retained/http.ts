@@ -90,9 +90,26 @@ export function mountRetainedSessions(
     })
   }
 
+  app.get('/v1/native-sessions', async (c) => {
+    try {
+      const limit = Math.min(parseLimit(c.req.query('limit') ?? '20'), 100)
+      return c.json({ object: 'list', data: await service.nativeSessions(c.req.query('model'), c.req.query('cwd'), limit) })
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
   app.get('/v1/sessions/:id', (c) => {
     try {
       return c.json(service.get(c.req.param('id')))
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
+  app.get('/v1/sessions/:id/commands', async (c) => {
+    try {
+      return c.json({ object: 'list', data: await service.commands(c.req.param('id'), c.req.raw.signal) })
     } catch (error) {
       return retainedError(c, error)
     }

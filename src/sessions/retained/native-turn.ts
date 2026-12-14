@@ -23,7 +23,7 @@ import {
   type StreamEvent,
   type ToolState,
 } from '@tangle-network/agent-interface'
-import type { NativeSession } from '../../backends/types.js'
+import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
 import {
   mergePiResponseIdentity,
   piResponseIdentityDelta,
@@ -36,8 +36,14 @@ import type { Run } from '../../runs/registry.js'
 import { piPermissionPublicTitle, piPermissionTokenFromTitle } from '../../backends/pi-interaction.js'
 import { normalizeClaudeUsage, sanitizeUpstreamErrorDetail, type ClaudeNativeUsage } from '../../backends/claude.js'
 import { CLAUDE_TURN_SETTLED, ClaudeNativeSession } from '../../backends/claude-native-session.js'
+import {
+  CLAUDE_PLAN_ANSWER_SPEC, CLAUDE_PLAN_TOOL, CLAUDE_QUESTION_TOOL, PLAN_FEEDBACK_FIELD, claudeQuestionAnswerSpec, claudeQuestions,
+} from '../../backends/claude-interactions.js'
 import { ACP_PERMISSION, ACP_TURN_SETTLED, AcpNativeSession } from '../../backends/acp-native-session.js'
-import { CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
+import { CODEX_CHILD_TURN, CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
+import {
+  CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
+} from '../../backends/codex-interactions.js'
 import { KIMI_TURN_SETTLED, KimiNativeSession } from '../../backends/kimi-native-session.js'
 import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
 import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
@@ -45,6 +51,8 @@ import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '..
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
+import { ClaudeChildTasks } from './claude-child-tasks.js'
+import { CodexChildTasks } from './codex-child-tasks.js'
 
 export interface NativeTurnInput {
   native: NativeSession
@@ -52,6 +60,8 @@ export interface NativeTurnInput {
   sessionId: string
   prompt: string
   toolChoice?: 'none'
+  /** Image input and plan mode for this turn, already checked against the backend. */
+  turnOptions?: NativeTurnOptions
   backendName: string
   providerName: string
   environmentId: string
@@ -95,7 +105,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
   try {
-    for await (const raw of native.turn(prompt, run.signal, input.toolChoice)) {
+    for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
       const event = recordValue(raw)
       if (!event) {
         yield { event: { type: 'raw', backend: backendName, event: raw } }
@@ -281,10 +291,13 @@ function admitInteraction(
   interaction: { request: InteractionRequest; nativeId: string },
   deferredDenials: Promise<void>[],
 ): StreamEvent {
-  const byPolicy = interaction.request.kind === 'permission' && input.interactionPolicy !== 'interactive'
-  const requested = (input.interactions as Readonly<Record<string, boolean | undefined>>)[interaction.request.kind] === true
+  // Nobody answers an unattended run: the Bridge grants or refuses a permission and a plan by policy, and a
+  // question, which has no safe default answer, is declined so the runner goes on with its own judgment.
+  const kind = interaction.request.kind
+  const byPolicy = input.interactionPolicy !== 'interactive'
+  const requested = (input.interactions as Readonly<Record<string, boolean | undefined>>)[kind] === true
   if (byPolicy || !requested) {
-    const decision = byPolicy && input.interactionPolicy === 'unattended-allow' ? 'allow' : 'deny'
+    const decision = byPolicy && input.interactionPolicy === 'unattended-allow' && kind !== 'question' ? 'allow' : 'deny'
     deferredDenials.push(new Promise<void>((resolve, reject) => {
       setImmediate(() => {
         void input.answerInteraction({
@@ -302,7 +315,7 @@ function admitInteraction(
       ? {
           type: 'warning',
           code: 'interaction_answered_by_policy',
-          message: `permission interaction was answered ${decision} by interaction_policy ${input.interactionPolicy}`,
+          message: `${kind} interaction was answered ${decision} by interaction_policy ${input.interactionPolicy}`,
         }
       : {
           type: 'warning',
@@ -320,6 +333,8 @@ function settledStatus(failure: string | null): StreamEvent {
 
 /** Per process: Claude's `total_cost_usd` is cumulative per process, so each `result` sends only its increase. */
 const claudeCostTotals = new WeakMap<ClaudeNativeSession, number>()
+const claudeChildTasks = new WeakMap<ClaudeNativeSession, ClaudeChildTasks>()
+const codexChildTasks = new WeakMap<CodexNativeSession, CodexChildTasks>()
 
 /**
  * Claude's step: one stream-json line to canonical events, or null to keep it
@@ -337,9 +352,17 @@ function claudeStep(
   let nextContentIndex = 0
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
+  const children = claudeChildTasks.get(native) ?? new ClaudeChildTasks()
+  claudeChildTasks.set(native, children)
   return (event) => {
     const type = String(event.type ?? '')
     const out: StreamEvent[] = []
+    if (type === 'system' && event.subtype !== 'init') {
+      const child = children.update(event, backendName, boundedRuntimeId)
+      return child ? [child] : null
+    }
+    // A subagent's own messages stay raw: its tool calls and text are not the run's.
+    if ((type === 'assistant' || type === 'user') && children.ownsMessage(event)) return null
     if (type === 'system' && event.subtype === 'init') {
       const id = stringValue(event.session_id)
       if (id) {
@@ -402,7 +425,10 @@ function claudeStep(
       const nativeId = stringValue(event.request_id)
       if (request?.subtype !== 'can_use_tool' || !nativeId) return null
       const interaction = interactionFromClaude(run, request, nativeId, sessionId, input.providerName, input.environmentId)
-      if (interaction) return [admitInteraction(input, interaction, deferredDenials)]
+      if (interaction) {
+        const admitted = admitInteraction(input, interaction, deferredDenials)
+        return interaction.plan ? [{ type: 'plan.submitted', plan: interaction.plan }, admitted] : [admitted]
+      }
       // Claude waits on every permission request; one the bridge cannot publish is refused.
       deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: 'Claude emitted a permission request cli-bridge cannot publish' }]
@@ -771,7 +797,9 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
  * change, web search or image view item is one tool part, named as the one-shot path names it (`codex exec --json`
  * reports no image view, so `view_image` is Codex's own tool name). Each `thread/tokenUsage/updated`
  * that moved the thread's total is one model call's usage. A `userMessage` item (the prompt or a steer) stays raw: it
- * is the consumption receipt. The first failure sticks, as in one-shot.
+ * is the consumption receipt. The first failure sticks, as in one-shot. A question Codex asks in plan mode and the
+ * decision on a finished plan are interactions; the plan itself is also a `plan.submitted` event. A sub-agent is a
+ * `child-task` (codex-child-tasks.ts); its own items are not the run's and never arrive here.
  */
 function codexStep(
   input: NativeTurnInput,
@@ -787,6 +815,8 @@ function codexStep(
   let processing = false
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
+  const children = codexChildTasks.get(native) ?? new CodexChildTasks()
+  codexChildTasks.set(native, children)
   // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (key: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
     let entry = parts.get(key)
@@ -819,6 +849,13 @@ function codexStep(
       : undefined
     return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, named.name, named.args, status, outcome) }]
   }
+  // Codex waits on every request it makes; one the bridge cannot publish is declined.
+  const dialog = (nativeId: string, form: InteractionForm | null, what: string): StreamEvent => {
+    const interaction = form && boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
+    if (interaction) return admitInteraction(input, interaction, deferredDenials)
+    deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+    return { type: 'warning', code: 'unsupported_interaction', message: `Codex asked ${what} cli-bridge cannot publish; it was declined` }
+  }
   const approval = (method: string, nativeId: string, params: Record<string, unknown>): StreamEvent => {
     const title = method === 'item/commandExecution/requestApproval' ? 'Permission: command'
       : method === 'item/fileChange/requestApproval' ? 'Permission: file change'
@@ -828,11 +865,7 @@ function codexStep(
     const body = [stringValue(params.command), stringValue(params.cwd), stringValue(params.reason), stringValue(params.message),
       meta?.tool_params === undefined ? null : JSON.stringify(meta.tool_params)]
       .filter((part): part is string => Boolean(part)).join('\n').slice(0, 4_000)
-    const interaction = permissionInteraction(run, nativeId, title, body || null, sessionId, input.providerName, input.environmentId)
-    if (interaction) return admitInteraction(input, interaction, deferredDenials)
-    // Codex waits on every approval; one the bridge cannot publish is declined.
-    deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-    return { type: 'warning', code: 'unsupported_interaction', message: 'Codex asked an approval cli-bridge cannot publish; it was declined' }
+    return dialog(nativeId, { kind: 'permission', title, ...(body ? { body } : {}), answerSpec: permissionAnswerSpec({ allowFeedback: false }) }, 'an approval')
   }
   return (event) => {
     if (event.type === CODEX_TURN_SETTLED) {
@@ -845,8 +878,18 @@ function codexStep(
     const method = stringValue(event.method)
     const params = recordValue(event.params) ?? {}
     if (!method) return null
+    if (event.type === CODEX_CHILD_TURN) return children.turn(method, params, backendName, boundedRuntimeId)
     if (event.id !== undefined) {
       const nativeId = String(event.id)
+      if (method === CODEX_QUESTION_REQUEST) {
+        const questions = codexQuestions(params)
+        return [dialog(nativeId, questions && { kind: 'question', title: (questions[0]?.header ?? 'Question').slice(0, 120),
+          body: questions.map((item) => item.question).join('\n').slice(0, 4_000), answerSpec: codexQuestionAnswerSpec(questions) }, 'a question')]
+      }
+      if (method === CODEX_PLAN_REQUEST) {
+        const body = (stringValue(params.plan) ?? '').trim().slice(0, 16_000) || 'Codex finished planning and asks to proceed.'
+        return [dialog(nativeId, { kind: 'plan', title: 'Plan', body, answerSpec: CODEX_PLAN_ANSWER_SPEC }, 'a plan decision')]
+      }
       if (method === 'mcpServer/elicitation/request' && !isCodexToolApproval(params)) {
         // An MCP server's own form has no Bridge interaction; it is declined.
         deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
@@ -886,6 +929,17 @@ function codexStep(
         const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === 'string').join('\n') : ''
         return summary ? content(`${id}:summary`, 'reasoning', null, summary) : []
       }
+      if (item.type === 'plan' && id) {
+        const body = (stringValue(item.text) ?? '').trim().slice(0, 16_000)
+        const plan = method === 'item/completed' && body ? durablePlanFromNative({
+          id: boundedRuntimeId(`${run.id}:plan:${id}`), revision: 1, body, submittedAt: new Date().toISOString(),
+        }) : null
+        return plan ? [{ type: 'plan.submitted', plan }] : []
+      }
+      if (item.type === 'subAgentActivity' || item.type === 'collabAgentToolCall') {
+        const updates = children.item(item, backendName, boundedRuntimeId)
+        return updates.length > 0 ? updates : null
+      }
       return tool(item, method === 'item/completed')
     }
     if (method === 'thread/tokenUsage/updated') {
@@ -914,7 +968,7 @@ function codexStep(
     // Thread, account, MCP startup and output-stream bookkeeping carry nothing a turn's consumer reads.
     if (['thread/started', 'thread/status/changed', 'account/rateLimits/updated', 'mcpServer/startupStatus/updated',
       'serverRequest/resolved', 'item/commandExecution/outputDelta', 'item/fileChange/outputDelta', 'item/mcpToolCall/progress',
-      'turn/diff/updated', 'remoteControl/status/changed'].includes(method)) return []
+      'turn/diff/updated', 'remoteControl/status/changed', 'thread/settings/updated', 'thread/readState/changed', 'item/plan/delta'].includes(method)) return []
     return null
   }
 }
@@ -1063,10 +1117,28 @@ function interactionFromClaude(
   sessionId: string,
   providerName: string,
   environmentId: string,
-): { request: InteractionRequest; nativeId: string } | null {
+): { request: InteractionRequest; nativeId: string; plan?: DurablePlan } | null {
   const tool = (stringValue(request.display_name) ?? stringValue(request.tool_name) ?? 'tool')
     .replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 120) || 'tool'
   const input = recordValue(request.input)
+  const bind = (form: InteractionForm) => boundInteraction(run, nativeId, form, sessionId, providerName, environmentId)
+  if (request.tool_name === CLAUDE_QUESTION_TOOL) {
+    const questions = claudeQuestions(input ?? undefined)
+    return questions && bind({
+      kind: 'question',
+      title: (questions[0]?.header ?? 'Question').slice(0, 120),
+      body: questions.map((item) => item.question).join('\n').slice(0, 4_000),
+      answerSpec: claudeQuestionAnswerSpec(questions),
+    })
+  }
+  if (request.tool_name === CLAUDE_PLAN_TOOL) {
+    const text = (stringValue(input?.plan) ?? '').trim().slice(0, 16_000)
+    const bound = bind({ kind: 'plan', title: 'Plan', body: text || 'Claude finished planning and asks to proceed.', answerSpec: CLAUDE_PLAN_ANSWER_SPEC })
+    const plan = text ? durablePlanFromNative({
+      id: boundedRuntimeId(`${run.id}:plan:${stringValue(request.tool_use_id) ?? nativeId}`), revision: 1, body: text, submittedAt: new Date().toISOString(),
+    }) : null
+    return bound && plan ? { ...bound, plan } : bound
+  }
   const body = [stringValue(request.description), input ? JSON.stringify(input) : null]
     .filter((part): part is string => part !== null)
     .join('\n')
@@ -1103,7 +1175,11 @@ function claudeUsageEvent(result: Record<string, unknown>, cost: number | undefi
 
 /** The inverse of {@link interactionFromPi} — a canonical answer as Pi expects it. */
 export function nativeResponseFor(request: InteractionRequest, response: InteractionResponse): Record<string, unknown> {
-  if (response.outcome !== 'accepted') return { cancelled: true }
+  // A question or a plan carries its whole answer; a refusal may still carry the reason for the runner.
+  const structured = request.kind === 'question' || request.kind === 'plan'
+  const feedback = structured ? response.data?.[PLAN_FEEDBACK_FIELD] : undefined
+  if (response.outcome !== 'accepted') return { cancelled: true, ...(typeof feedback === 'string' ? { feedback } : {}) }
+  if (structured) return { answers: response.data ?? {} }
   const field = request.answerSpec.fields[0]
   const value = response.data?.[field?.name ?? 'value']
   if (field?.type === 'boolean') return { confirmed: value === true }
@@ -1244,6 +1320,21 @@ function permissionInteraction(
   providerName: string,
   environmentId: string,
 ): { request: InteractionRequest; nativeId: string } | null {
+  return boundInteraction(run, nativeId, { kind: 'permission', title, ...(body ? { body } : {}),
+    answerSpec: permissionAnswerSpec({ allowFeedback: false }) }, sessionId, providerName, environmentId)
+}
+
+type InteractionForm = Pick<InteractionRequestMaterial, 'kind' | 'title' | 'body' | 'answerSpec'>
+
+/** One runner prompt of any kind as a canonical interaction bound to this exact run. */
+function boundInteraction(
+  run: Run,
+  nativeId: string,
+  form: InteractionForm,
+  sessionId: string,
+  providerName: string,
+  environmentId: string,
+): { request: InteractionRequest; nativeId: string } | null {
   const interactionId = boundedRuntimeId(`${run.id}:interaction:${nativeId}`)
   const binding = {
     runId: run.id,
@@ -1253,15 +1344,7 @@ function permissionInteraction(
     executionId: run.executionId ?? run.id,
     interactionId,
   }
-  const material: InteractionRequestMaterial = {
-    id: interactionId,
-    kind: 'permission',
-    title,
-    ...(body ? { body } : {}),
-    answerSpec: permissionAnswerSpec({ allowFeedback: false }),
-    responseScopes: ['interaction'],
-    binding,
-  }
+  const material: InteractionRequestMaterial = { id: interactionId, ...form, responseScopes: ['interaction'], binding }
   const request: InteractionRequest = { ...material, requestDigest: interactionRequestDigest(material) }
   const parsed = InteractionRequestSchema.safeParse(request)
   return parsed.success ? { request: parsed.data, nativeId } : null

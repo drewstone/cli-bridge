@@ -18,6 +18,7 @@ import type { SessionRecord } from '../sessions/store.js'
 import type { BridgeMode } from '../modes.js'
 import type { JailSpec } from '../jail/index.js'
 import type { EffectiveNativeStore } from '../jail/types.js'
+import type { ExecutorSlot } from '../executors/types.js'
 import type { NativeResumeBackend } from './runner-continuation.js'
 import type { CallerTrace } from '../trace/ids.js'
 import type {
@@ -239,6 +240,11 @@ export interface ChatRequest {
   mode?: BridgeMode
   /** Approval policy for native interaction-capable retained or one-shot turns. */
   interaction_policy?: 'interactive' | 'unattended-deny' | 'unattended-allow'
+  /**
+   * `user` starts the retained runner with the host user's own setup (config.ts `HostConfiguration`). Set only by
+   * the retained-session service, from a session a loopback Bridge in that mode created; never read from caller JSON.
+   */
+  hostConfiguration?: 'user'
   /** Exact interaction kinds admitted for this turn. */
   interactions?: RequestedInteractions
   /**
@@ -768,12 +774,17 @@ export interface PreparedContextTransfer {
  */
 export interface NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
+  /**
+   * The runner process's place in its executor's concurrency bound, when the executor can give it back while
+   * the runner idles between turns. The retained session service parks it for a session on a single-user Bridge.
+   */
+  readonly executorSlot?: ExecutorSlot
   isClosed(): boolean
   onClose(listener: (reason: Error) => void): () => void
   whenClosed(): Promise<void>
   providerSessionId(): string | null
   admitSubscription?(admission: NativeSubscriptionAdmission): Promise<void>
-  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown>
+  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown>
   /**
    * Deliver input to the running turn. `operationId` is the caller's control
    * operation; a provider that observes when the input is applied reports it
@@ -782,6 +793,8 @@ export interface NativeSession {
   steer?(prompt: string, operationId?: string): Promise<void>
   abort(): Promise<void>
   respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void>
+  /** The runner's commands, asked of this live runner. A session without it is listed by {@link NativeSessionBackend.nativeCommands}. */
+  commands?(signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   contextBoundary(input: {
     runId: string
     provider: string
@@ -793,9 +806,40 @@ export interface NativeSession {
   close(): Promise<void>
 }
 
+/** One command the runner itself offers. A turn whose text starts with `/name` runs it. */
+export interface NativeRunnerCommand {
+  name: string
+  description?: string
+  argumentHint?: string
+  aliases?: string[]
+  /** Where the runner found it; absent when the runner does not say. */
+  source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
+}
+
+/** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
+export interface NativeTurnOptions {
+  /** Image files, handed to the runner as its own image input instead of a path the model must open. */
+  images?: readonly { path: string; mediaType: string }[]
+  /** `plan`: the runner plans and asks before it changes anything. Absent or `default`: an ordinary turn. */
+  permissionMode?: 'plan' | 'default'
+}
+
 /** Backend extension for exact, retained provider-native sessions. */
 export interface NativeSessionBackend extends Backend {
   readonly nativeModes: readonly NonNullable<ChatRequest['mode']>[]
+  /** True when a retained session of this backend can start with the host user's own setup (`hostConfiguration: 'user'`). */
+  readonly userHostConfiguration?: boolean
+  /** True when a retained turn's image parts reach the runner as image input ({@link NativeTurnOptions.images}). */
+  readonly nativeImageInput?: boolean
+  /** True when a retained turn can run in the runner's plan mode ({@link NativeTurnOptions.permissionMode}). */
+  readonly nativePlanMode?: boolean
+  /** True when a retained session can continue a session the runner started itself (`provider_options.nativeSessionId`). */
+  readonly nativeResume?: boolean
+  /**
+   * The runner's own commands for a session that would start from `req`, asked of the runner without a turn or a
+   * model call. The request carries no agent profile and no MCP servers, so nothing is written into the workspace.
+   */
+  nativeCommands?(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   nativeCapabilities?(): AgentEnvironmentCapabilities
   startNativeSession(
     req: ChatRequest,

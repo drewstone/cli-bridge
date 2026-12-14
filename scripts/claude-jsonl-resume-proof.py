@@ -29,6 +29,8 @@ SECRET = "Selected user part 74f2."
 ACK = "Selected assistant acknowledgement c184."
 QUESTION = "First destination user turn e083."
 MARKER = "MARKER"
+# The one version this run proves. A run against any other binary stops before it writes anything.
+WANT_VERSION = os.environ.get("CLAUDE_WANT_VERSION", "2.1.334")
 
 
 def project_dir(config_dir: Path, cwd: Path) -> Path:
@@ -46,9 +48,9 @@ def version_token(binary: str) -> str:
     text = f"{out.stdout}\n{out.stderr}"
     for line in text.splitlines():
         token = line.split()[0] if line.split() else ""
-        if token == "2.1.334":
+        if token == WANT_VERSION:
             return token
-    raise SystemExit("WANT_VERSION 2.1.334 GOT " + text.strip().splitlines()[-1][:80])
+    raise SystemExit(f"WANT_VERSION {WANT_VERSION} GOT " + text.strip().splitlines()[-1][:80])
 
 
 def write_transcript(path: Path, cwd: Path, version: str) -> str:

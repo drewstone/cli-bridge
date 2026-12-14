@@ -14,6 +14,18 @@ const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const nativeHarnesses = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', kimi: 'kimi-code', gemini: 'gemini', grok: 'grok', pi: 'pi' }
 const command = (program, args, cwd) => execute(program, args, { cwd, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 })
 
+/** Resolves with the binary's stdout once it prints its listening line; rejects when it exits first. */
+const listening = (child, port, diagnostics) => new Promise((accept, reject) => {
+  const timer = setTimeout(() => reject(new Error(`packed binary did not become ready: ${diagnostics()}`)), 30_000)
+  let output = ''
+  child.stdout.on('data', (chunk) => {
+    output += chunk
+    if (output.includes(`[cli-bridge] listening on http://127.0.0.1:${port}`)) { clearTimeout(timer); accept(output) }
+  })
+  child.once('error', (error) => { clearTimeout(timer); reject(error) })
+  child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`packed binary exited ${code}: ${diagnostics()}`)) })
+})
+
 test('packed production install embeds isolated HTTP services and runs the existing binary', { timeout: 300_000 }, async (context) => {
   const root = await mkdtemp(join(tmpdir(), 'cli-bridge-package-'))
   let binary
@@ -222,19 +234,44 @@ test('packed production install embeds isolated HTTP services and runs the exist
   const exited = once(child, 'exit')
   binary = child
   binaryExit = exited
-  await new Promise((accept, reject) => {
-    const timer = setTimeout(() => reject(new Error(`packed binary did not become ready: ${diagnostics}`)), 20_000)
-    let output = ''
-    child.stdout.on('data', (chunk) => {
-      output += chunk
-      if (output.includes(`[cli-bridge] listening on http://127.0.0.1:${port}`)) { clearTimeout(timer); accept() }
-    })
-    child.once('error', (error) => { clearTimeout(timer); reject(error) })
-    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`packed binary exited ${code}: ${diagnostics}`)) })
-  })
+  await listening(child, port, () => diagnostics)
   const health = await fetch(`http://127.0.0.1:${port}/health`)
   assert.equal(health.status, 503)
   assert.deepEqual((await health.json()).backends, [])
   child.kill('SIGTERM')
   assert.deepEqual(await exited, [0, null], diagnostics)
+
+  const packedBinary = join(root, 'node_modules/@tangle-network/cli-bridge', manifest.bin['cli-bridge'])
+  const version = await execute(process.execPath, [packedBinary, '--version'], { cwd: root, timeout: 30_000 })
+  assert.equal(version.stdout.trim(), manifest.version)
+
+  // With BRIDGE_BACKENDS unset, the binary serves the runners whose own login reads signed in. Nothing here is
+  // installed except a Claude Code stand-in that answers its login query, so the default must be that one runner.
+  const bareEnv = { ...process.env, HOME: join(root, 'bare-home'), BRIDGE_DATA_DIR: join(root, 'bare'),
+    BRIDGE_PORT: String(port), BRIDGE_HOST: '127.0.0.1', BRIDGE_TRACE: 'off', BRIDGE_ASYNC_DURABLE_WRITES: 'true',
+    ...Object.fromEntries(Object.keys(nativeHarnesses).map((name) => [name.toUpperCase() + '_BIN', join(root, 'missing-' + name)])) }
+  for (const name of Object.keys(bareEnv)) if (/^(BRIDGE_BACKENDS|SANDBOX_API_|ANTHROPIC_|CLAUDE_)/u.test(name)) delete bareEnv[name]
+  await mkdir(bareEnv.HOME)
+  const refused = await execute(process.execPath, [packedBinary], { cwd: root, timeout: 60_000, env: bareEnv }).then(
+    () => assert.fail('a bare start with no signed-in runner must not serve'), (error) => error)
+  assert.equal(refused.code, 1)
+  assert.match(refused.stderr, /no signed-in runner/u)
+  assert.match(refused.stderr, /run: cli-bridge --seats/u)
+  assert.doesNotMatch(refused.stderr, /sandbox/u)
+
+  const signedIn = join(root, 'signed-in-claude')
+  await writeFile(signedIn, `#!/bin/sh\nprintf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'\n`, { mode: 0o755 })
+  const bare = spawn(process.execPath, [packedBinary], { cwd: root, env: { ...bareEnv, CLAUDE_BIN: signedIn }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let bareDiagnostics = ''
+  bare.stderr.on('data', (chunk) => { bareDiagnostics += chunk })
+  const bareExited = once(bare, 'exit')
+  binary = bare
+  binaryExit = bareExited
+  const announced = await listening(bare, port, () => bareDiagnostics)
+  assert.match(announced, /signed-in runners: claude\n/u)
+  const served = await (await fetch(`http://127.0.0.1:${port}/health`)).json()
+  // /health names the registered harness; BRIDGE_BACKENDS and the announced line use the backend name.
+  assert.deepEqual(served.backends.map((backend) => backend.name), ['claude-code'])
+  bare.kill('SIGTERM')
+  assert.deepEqual(await bareExited, [0, null], bareDiagnostics)
 })

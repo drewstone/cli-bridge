@@ -91,6 +91,7 @@ export class RetainedSessionState {
       created_at: new Date(record.createdAt).toISOString(),
       updated_at: new Date(record.lastUsedAt).toISOString(),
       capabilities: record.capabilities,
+      host_configuration: record.metadata.host_configuration === 'user' ? 'user' : 'isolated',
       profile_materialization_receipt: record.profileMaterializationReceipt,
       context_boundary: record.contextBoundary,
       ...(run ? { run } : {}),

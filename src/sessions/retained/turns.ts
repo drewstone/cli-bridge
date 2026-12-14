@@ -23,6 +23,7 @@ import { RunAdmissionClosedError, RunIdentityConflictError, type RunRegistry } f
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { admittedTurnInteractions, isNativeBackend } from './capabilities.js'
+import { nativeTurnOptions } from './turn-options.js'
 import { assertRetainedBoundaryMatches, verifyRetainedBoundary } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
 import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
@@ -44,7 +45,7 @@ import type { TurnLaneOptions, TurnLanes } from './turn-lane.js'
 import { ENVIRONMENT_ID, RetainedSessionError, type RetainedSessionServiceOptions, type RetainedTurnResult } from './types.js'
 import type { RetainedContextTransfers } from './context-transfer.js'
 
-export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination'> {
+export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy'> {
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
@@ -87,6 +88,7 @@ export class RetainedTurnRunner {
   private readonly changes: RetainedTurnRunnerOptions['changes']
   private readonly admitSubscription: RetainedTurnRunnerOptions['admitSubscription']
   private readonly prepareNativeCoordination: RetainedTurnRunnerOptions['prepareNativeCoordination']
+  private readonly operatorInteractionPolicy: RetainedTurnRunnerOptions['interactionPolicy']
   private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
   private readonly finalizations = new Map<string, Promise<void>>()
@@ -103,6 +105,7 @@ export class RetainedTurnRunner {
     this.changes = options.changes
     this.admitSubscription = options.admitSubscription
     this.prepareNativeCoordination = options.prepareNativeCoordination
+    this.operatorInteractionPolicy = options.interactionPolicy
   }
 
   async beginTurn(id: string, input: RetainedTurnInput, options: RetainedBeginTurnOptions = {}): Promise<RetainedTurnResult> {
@@ -224,7 +227,10 @@ export class RetainedTurnRunner {
     const runId = input.run_id!
     const executionId = input.execution_id ?? input.turn_id ?? runId
     const interactions = admittedTurnInteractions(retained.capabilities, input.interactions)
-    const interactionPolicy = input.interaction_policy ?? sessionInteractionPolicy(retained.metadata.interaction_policy)
+    // The operator's policy is the Bridge's own decision and wins over the turn's and the session's. It stays out of
+    // the turn's request digest below, which covers what the caller sent.
+    const interactionPolicy = this.operatorInteractionPolicy
+      ?? input.interaction_policy ?? sessionInteractionPolicy(retained.metadata.interaction_policy)
     const providerName = input.provider ?? ENVIRONMENT_ID
     const environmentId = input.environment_id ?? ENVIRONMENT_ID
     const contextMessages = input.context_transfer === undefined
@@ -285,6 +291,8 @@ export class RetainedTurnRunner {
     }
     const replayed = this.replayedRunAdmission(retained, runId, executionId, providerName, environmentId, requestDigest)
     if (replayed) return replayed
+    const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: config.providerOptions,
+      cwd: retained.cwd, userHost: retained.metadata.host_configuration === 'user' })
     const existingControl = this.runs.nativeSession(id)
     if (existingControl && !existingControl.run.snapshot().terminal) {
       throw new RetainedSessionError(
@@ -444,7 +452,7 @@ export class RetainedTurnRunner {
           if (this.nativeCoordination.get(native) !== coordination) {
             throw new RetainedSessionError('the live native session has a different Runtime coordination binding', 409, 'capability_denied')
           }
-          await admitNativeContinuation(request, native, existingControl)
+          await admitNativeContinuation(request, native, existingControl, run.signal)
           run.setNativeControl(native)
           nativeOwnedByRun = true
         }
@@ -465,10 +473,7 @@ export class RetainedTurnRunner {
         ...(native.providerSessionId() ? { internalId: native.providerSessionId() } : {}),
         ...(request.profile_materialization_receipt
           ? {
-              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<
-                string,
-                unknown
-              >,
+              profileMaterializationReceipt: request.profile_materialization_receipt as unknown as Record<string, unknown>,
             }
           : {}),
       })
@@ -477,6 +482,7 @@ export class RetainedTurnRunner {
         canonicalTurn({
           native: settledNative,
           toolChoice: input.tool_choice,
+          turnOptions,
           run,
           sessionId: id,
           prompt,
@@ -531,6 +537,7 @@ export class RetainedTurnRunner {
         error,
         nativeOwnedByRun,
         priorTurns: retained.turns,
+        priorRunId: retained.runId,
       })
     }
     const updated = this.state.require(id)
@@ -614,6 +621,7 @@ export class RetainedTurnRunner {
       session_id: record.id,
       interaction_policy: interactionPolicy,
       interactions,
+      ...(record.metadata.host_configuration === 'user' ? { hostConfiguration: 'user' as const } : {}),
       ...(record.cwd ? { cwd: record.cwd } : {}),
       ...(typeof mode === 'string' ? { mode: mode as ChatRequest['mode'] } : {}),
       ...(config.execution ? { execution: config.execution as ChatRequest['execution'] } : {}),
@@ -822,13 +830,24 @@ function sessionRecordFor(record: RetainedSessionRecord): {
 }
 
 /** Recheck the exact retained invocation before transferring its live process into a new run. */
-async function admitNativeContinuation(request: ChatRequest, native: NativeSession, control: ReturnType<RunRegistry['nativeSession']>): Promise<void> {
+async function admitNativeContinuation(
+  request: ChatRequest,
+  native: NativeSession,
+  control: ReturnType<RunRegistry['nativeSession']>,
+  signal: AbortSignal,
+): Promise<void> {
   if (request.subscriptionAdmission) {
     await native.admitSubscription?.(request.subscriptionAdmission)
     request.subscriptionAdmission.require()
   }
   if (!control) throw new RetainedSessionError('native session ownership disappeared before continuation', 409, 'invalid_state')
-  if (!(await control.run.takeNativeControl(native))) throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
+  // An idle runner on a single-user Bridge gave its executor slot back (turn-commit.ts). It takes one again before
+  // it works; when every slot is busy the turn waits its deadline and is refused before anything reaches the runner.
+  const resumed = await native.executorSlot?.resume(request.acquireDeadlineMs, signal)
+  if (!(await control.run.takeNativeControl(native))) {
+    if (resumed) native.executorSlot?.park()
+    throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
+  }
 }
 
 type InteractionPolicy = NonNullable<RetainedTurnInput['interaction_policy']>

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import test from 'node:test'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
 import { tsImport } from 'tsx/esm/api'
 
 const { detectLocalSeats, geminiLoginState } = await tsImport('../src/local-seats.ts', import.meta.url)
@@ -206,6 +208,8 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
     { provider: 'deepseek', status: 'configured', authMode: 'api_key', credential: undefined, source: 'native_store' },
     // A plan-like name outside the plan-keyed table stays a per-token API key: nothing is inferred from a name.
     { provider: 'minimax-coding-plan', status: 'configured', authMode: 'api_key', credential: undefined, source: 'native_store' },
+    // No `opencode` credential is stored, so OpenCode's keyless free tier is a usable seat beside the keys.
+    { provider: 'opencode', status: 'authenticated', authMode: 'free', credential: undefined, source: 'native_catalog' },
     { provider: 'zai-coding-plan', status: 'authenticated', authMode: 'subscription', credential: 'plan_key', source: 'native_catalog' },
   ])
   assert.deepEqual(seats.filter((seat) => seat.harness === 'kimi-code').map(facts),
@@ -259,4 +263,143 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
   // The same key on a Moonshot platform endpoint is per-token spend, not the membership.
   await kimiConfig(['base_url = "https://api.moonshot.ai/v1"', 'api_key = "fixture-kimi-plan-key"'])
   assert.deepEqual(await kimiSeat(), signedOut)
+})
+
+// The two first-run machines a stranger brings: OpenCode with no login at all (its free tier needs none), and a Tangle
+// Sandbox whose OpenCode configuration declares a Router endpoint and reads its key from the environment.
+test('keyless OpenCode and a provider OpenCode\'s own config declares are usable seats, listed models and a bare start', {
+  skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 240_000,
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-first-run-seats-'))
+  let bridge
+  context.after(async () => {
+    if (bridge && bridge.exitCode === null && bridge.signalCode === null) { bridge.kill('SIGKILL'); await once(bridge, 'exit') }
+    await rm(root, { recursive: true, force: true })
+  })
+  const home = join(root, 'home'), workspace = join(root, 'workspace')
+  await Promise.all([mkdir(home), mkdir(workspace)])
+  const missing = Object.fromEntries(['CLAUDE', 'CODEX', 'KIMI', 'GEMINI', 'GROK', 'PI'].map((name) => [`${name}_BIN`, join(root, `missing-${name.toLowerCase()}`)]))
+  const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'),
+    XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.local/state'), BRIDGE_DATA_DIR: join(root, 'bridge'),
+    BRIDGE_TRACE: 'off', OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_BIN: realOpencode, ...missing }
+  const facts = ({ provider, status, authMode, credential, source, defaultModel }) => ({ provider, status, authMode, credential, source, defaultModel })
+  const inventory = async () => {
+    const { stdout } = await execute(process.execPath, [resolve('bin/cli-bridge.mjs'), '--seats', '--json'], { cwd: workspace, env, timeout: 60_000 })
+    assert.ok(!stdout.includes('fixture-key'), 'seat inventory carries no credential')
+    return JSON.parse(stdout)
+  }
+  const entry = pathToFileURL(resolve('index.mjs')).href
+  const catalog = async () => {
+    const { stdout } = await execute(process.execPath, ['--input-type=module', '-e', `
+      const { listLocalModels, loadConfig } = await import(${JSON.stringify(entry)})
+      console.log(JSON.stringify(await listLocalModels({ cwd: process.cwd(), config: loadConfig({ ...process.env, BRIDGE_BACKENDS: 'opencode' }) })))`],
+    { cwd: workspace, env, timeout: 180_000, maxBuffer: 8 * 1024 * 1024 })
+    assert.ok(!stdout.includes('fixture-key'), 'model catalog carries no credential')
+    return JSON.parse(stdout)
+  }
+  const free = { provider: 'opencode', status: 'authenticated', authMode: 'free', credential: undefined, source: 'native_catalog', defaultModel: undefined }
+
+  // No login, no configuration: OpenCode's free tier is a usable seat, defaulting to the model OpenCode starts a turn on,
+  // and a missing runner names its install command.
+  let seats = await inventory()
+  assert.deepEqual(seats.filter((seat) => seat.harness === 'opencode').map(facts), [{ ...free, defaultModel: 'opencode/big-pickle' }])
+  assert.equal(seats.find((seat) => seat.harness === 'codex').fix, 'npm install --global @openai/codex')
+  let models = await catalog()
+  const freeRows = models.filter((row) => row.id.startsWith('opencode/opencode/'))
+  assert.ok(freeRows.length, `the catalog lists OpenCode's free models: ${models.map((row) => row.id).join(', ')}`)
+  for (const row of freeRows) assert.deepEqual([row.provider, row.authentication.status, row.authentication.authMode], ['opencode', 'authenticated', 'free'], row.id)
+  assert.deepEqual(freeRows.filter((row) => row.default).map((row) => row.id), ['opencode/opencode/big-pickle'], 'the start model is the one default')
+
+  // A bare start serves the runner that answers without a login step.
+  const port = await new Promise((accept) => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => accept(port)) }) })
+  bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let output = ''
+  bridge.stdout.on('data', (chunk) => { output += chunk })
+  bridge.stderr.on('data', (chunk) => { output += chunk })
+  const deadline = Date.now() + 60_000
+  while (!output.includes(`listening on http://127.0.0.1:${port}`)) {
+    assert.ok(bridge.exitCode === null && Date.now() < deadline, `the bare Bridge did not start: ${output}`)
+    await pause(100)
+  }
+  assert.match(output, /signed-in runners: opencode\n/u)
+  assert.deepEqual((await (await fetch(`http://127.0.0.1:${port}/health`)).json()).backends.map((backend) => backend.name), ['opencode'])
+  bridge.kill('SIGTERM')
+  await once(bridge, 'exit')
+
+  // A Sandbox-style configuration: a declared OpenAI-compatible endpoint whose key comes from the environment. It bills
+  // that endpoint, so it is configured with an API key, never free, though its catalog rows carry no price.
+  await mkdir(join(home, '.config/opencode'), { recursive: true })
+  await writeFile(join(home, '.config/opencode/opencode.json'), JSON.stringify({
+    provider: { 'fixture-compat': { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:FIXTURE_MODEL_KEY}', baseURL: 'https://127.0.0.1:9/v1' },
+      models: { 'fixture/model': {} } } },
+    model: 'fixture-compat/fixture/model',
+  }))
+  env.FIXTURE_MODEL_KEY = 'fixture-key'
+  seats = await inventory()
+  assert.deepEqual(seats.filter((seat) => seat.harness === 'opencode').map(facts), [
+    { provider: 'fixture-compat', status: 'configured', authMode: 'api_key', credential: undefined, source: 'native_store', defaultModel: 'fixture-compat/fixture/model' },
+    free,
+  ])
+  models = await catalog()
+  const declared = models.find((row) => row.id === 'opencode/fixture-compat/fixture/model')
+  assert.ok(declared, `the catalog lists the declared provider's model: ${models.map((row) => row.id).join(', ')}`)
+  assert.deepEqual([declared.provider, declared.authentication.status, declared.authentication.authMode, declared.default],
+    ['fixture-compat', 'configured', 'api_key', true])
+  assert.deepEqual(models.filter((row) => row.default).map((row) => row.id), [declared.id], 'the configured route is the one default')
+})
+
+// A first-run client discovers routes with a bounded GET /v1/models (Braid: 10 s); a fresh listing took 5 to 11 s in a
+// Tangle Sandbox. The Bridge answers from its last listing until the native state it was read from changes.
+test('the model listing is reused until a runner is installed or signs in', { timeout: 60_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-listing-'))
+  const home = join(root, 'home'), bin = join(root, 'bin'), workspace = join(root, 'workspace'), calls = join(root, 'claude-calls')
+  await Promise.all([home, bin, workspace].map((path) => mkdir(path, { recursive: true })))
+  const port = await new Promise((accept) => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => accept(port)) }) })
+  const bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'], env: {
+    HOME: home, PATH: [bin, dirname(process.execPath)].join(delimiter), BRIDGE_BACKENDS: 'claude', BRIDGE_HOST: '127.0.0.1',
+    BRIDGE_PORT: String(port), BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_TRACE: 'off' } })
+  let output = ''
+  bridge.stdout.on('data', (chunk) => { output += chunk })
+  bridge.stderr.on('data', (chunk) => { output += chunk })
+  const listing = async () => (await (await fetch(`http://127.0.0.1:${port}/v1/models`)).json()).data
+  const reads = async () => (await readFile(calls, 'utf8').catch(() => '')).split('\n').filter(Boolean)
+  try {
+    const deadline = Date.now() + 30_000
+    while (!output.includes(`listening on http://127.0.0.1:${port}`)) {
+      assert.ok(bridge.exitCode === null && Date.now() < deadline, `the Bridge did not start: ${output}`)
+      await pause(100)
+    }
+    assert.deepEqual(await listing(), [], 'no Claude Code installed, no routes')
+
+    // Installing the runner adds an entry to a PATH directory: the next listing reads it.
+    await writeFile(join(bin, 'claude'), `#!/bin/sh
+printf '%s\\n' "$*" >> '${calls}'
+case " $* " in
+  *' --version '*) echo '2.1.0 (Claude Code)' ;;
+  *' auth status '*) if [ -f "$HOME/.claude/.credentials.json" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+        else echo '{"loggedIn":false}'; exit 1; fi ;;
+  *) exit 64 ;;
+esac
+`, { mode: 0o755 })
+    const installed = await listing()
+    assert.ok(installed.length, 'the installed runner is listed')
+    assert.ok(installed.every((row) => row.authentication.status === 'signed_out'), JSON.stringify(installed.map((row) => row.authentication)))
+    const afterInstall = await reads()
+    assert.ok(afterInstall.some((line) => line.includes('auth status')), afterInstall.join(' | '))
+
+    assert.deepEqual(await listing(), installed, 'an unchanged host gets the same listing')
+    assert.deepEqual(await reads(), afterInstall, 'an unchanged host starts no native read')
+
+    // Signing in writes the runner's credential file: the next listing reads it.
+    await mkdir(join(home, '.claude'), { recursive: true })
+    await writeFile(join(home, '.claude/.credentials.json'), '{}', { mode: 0o600 })
+    const signedIn = await listing()
+    assert.deepEqual(signedIn.map((row) => row.id), installed.map((row) => row.id))
+    assert.ok(signedIn.every((row) => row.authentication.status === 'authenticated' && row.authentication.authMode === 'subscription'),
+      JSON.stringify(signedIn.map((row) => row.authentication)))
+  } finally {
+    bridge.kill('SIGTERM')
+    if (bridge.exitCode === null) await once(bridge, 'exit')
+    await rm(root, { recursive: true, force: true })
+  }
 })

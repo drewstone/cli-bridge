@@ -16,7 +16,9 @@ import { join, resolve } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
+import { signedInBackends } from './default-backends.js'
 import { JAIL_BACKEND_ENV, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV, anyBackendSpawnsOnHost, assertListenerConfig, loadConfig, localBackends, type Config } from './config.js'
+import { assertHostConfiguration } from './config.js'
 import { SessionStore } from './sessions/store.js'
 import { nativeRedactionHistorySchema } from './sessions/legacy-metadata.js'
 import { BackendRegistry } from './backends/registry.js'
@@ -41,6 +43,7 @@ import { mountProfiles } from './routes/profiles.js'
 import { mountResponses } from './routes/responses.js'
 import { mountSessions } from './routes/sessions.js'
 import { mountRuns } from './routes/runs.js'
+import { mountInteractive } from './routes/interactive.js'
 import { continueInterruptedRuns } from './runs/continue-interrupted.js'
 import { RetainedSessionService, mountRetainedSessions } from './sessions/retained.js'
 import { mountCadRender } from './routes/cad-render.js'
@@ -231,7 +234,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   // Rows of the turns this Bridge runs, for harnesses that have no hook of their own. Off when config omits it.
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
-  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes,
+  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
     prepareNativeCoordination: (request, backend) => {
       request.jailSpec = hostRequestJail(request, backend, jailEnv)
       return hostServices.prepareCoordination(request, backend, true)
@@ -265,7 +268,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe })
   mountSessions(app, { sessions, retained })
   mountRetainedSessions(app, retained, { includeSessionList: false })
-  mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions })
+  mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
   mountProfiles(app, { catalog }); mountResponses(app)
   mountChatCompletions(app, {
     registry, callerTools,
@@ -397,12 +400,12 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       '/health',
       '/v1/models',
       '/v1/chat/completions',
-      '/v1/sessions',
+      '/v1/sessions', '/v1/native-sessions',
       '/v1/capabilities',
       '/v1/context-transfers',
       '/v1/context-transfers/:operationId',
       '/v1/context-transfer-environments/:environmentId',
-      '/v1/sessions/:id/turns',
+      '/v1/sessions/:id/turns', '/v1/sessions/:id/commands',
       '/v1/sessions/:id/input',
       '/v1/sessions/:id/events',
       '/v1/sessions/:id/status',
@@ -447,11 +450,16 @@ async function disposeApp(built: Pick<Awaited<ReturnType<typeof buildApp>>, 'ses
 
 export async function startServer(options: StartServerOptions = {}): Promise<BridgeServer> {
   const config = structuredClone(options.config ?? loadConfig())
+  // A start that names no backends serves the runners this user is signed in to, and says which.
+  const chosen = !options.config && process.env.BRIDGE_BACKENDS === undefined
+  if (chosen) config.backends = await signedInBackends(config, options.cwd)
+  if (chosen && !options.quiet) console.log(`[cli-bridge] BRIDGE_BACKENDS is unset; signed-in runners: ${[...config.backends].join(', ')}`)
   const jailBackend = config.jailBackend ?? 'bwrap'
   config.jailBackend = jailBackend
   const selectedJail = selectJailBackend(process.platform, jailBackend)
   const cwd = resolve(options.cwd ?? process.cwd())
   assertListenerConfig(config, true)
+  assertHostConfiguration(config)
   const executors = config.executors ?? executorLimitsFromEnv(process.env)
   assertExecutorLimits(executors)
   const jailFloor = config.jailMode

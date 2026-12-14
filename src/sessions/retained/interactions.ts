@@ -23,6 +23,7 @@ import { RunInteractionCancelledError, type Run, type RunRegistry } from '../../
 import type { RetainedSessionRecord } from '../store.js'
 import { recordValue, stringValue } from './json-values.js'
 import { nativeResponseFor } from './native-turn.js'
+import { PLAN_DECISION_FIELD } from '../../backends/claude-interactions.js'
 import {
   InteractionOperationCapacityError,
   interactionOperationMatches,
@@ -65,8 +66,10 @@ export class RetainedInteractions {
       ...input.request.binding,
       requestDigest: input.request.requestDigest,
     }
+    const granted: Record<string, string[]> = input.request.kind === 'plan'
+      ? { [PLAN_DECISION_FIELD]: ['approve'] } : { [PERMISSION_GRANT_FIELD]: ['allow_once'] }
     const response = decision === 'allow'
-      ? { id: input.request.id, outcome: 'accepted' as const, data: { [PERMISSION_GRANT_FIELD]: ['allow_once'] } }
+      ? { id: input.request.id, outcome: 'accepted' as const, data: granted }
       : { id: input.request.id, outcome: 'cancelled' as const }
     const command = {
       operationId: canonicalCandidateDigest({ kind: decision === 'allow' ? 'retained-auto-allow' : 'retained-auto-deny', binding }),
