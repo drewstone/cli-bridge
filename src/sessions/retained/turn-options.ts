@@ -21,7 +21,7 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024
  * runner process as they were.
  */
 export async function nativeTurnOptions(input: {
-  backend: (Pick<NativeSessionBackend, 'name'> & Partial<Pick<NativeSessionBackend, 'nativePlanMode' | 'nativeImageInput'>>) | undefined
+  backend: (Pick<NativeSessionBackend, 'name'> & Partial<Pick<NativeSessionBackend, 'nativePlanMode' | 'nativeImageInput'>>) | null | undefined
   parts: RetainedTurnInput['parts']
   providerOptions: Record<string, unknown> | null | undefined
   cwd: string | null
