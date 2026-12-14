@@ -47,6 +47,7 @@ import { RetainedInteractions } from './retained/interactions.js'
 import { TurnLanes } from './retained/turn-lane.js'
 import { RetainedTurnRunner } from './retained/turns.js'
 import { RunnerCommands } from './retained/runner-commands.js'
+import { admitNativeResume, nativeSessionsFor, type NativeSessionRow } from './retained/native-sessions.js'
 import { RetainedContextTransfers } from './retained/context-transfer.js'
 import {
   parseNativeContinuation,
@@ -277,6 +278,7 @@ export class RetainedSessionService {
         'invalid_request_error',
       )
     }
+    const resumed = await admitNativeResume({ backend, providerOptions, hostConfiguration, cwd: input.cwd })
 
     const id = input.id ?? input.session_id!
     let callerMetadata: Record<string, unknown>
@@ -343,6 +345,8 @@ export class RetainedSessionService {
       }
       throw error
     }
+    // The first turn resumes the runner's own session instead of starting a new one.
+    if (resumed) created = this.store.updateRetained(id, { internalId: resumed }) ?? created
     return this.state.view(created)
   }
 
@@ -352,6 +356,11 @@ export class RetainedSessionService {
 
   get(id: string): RetainedSessionView {
     return this.state.view(this.state.require(id))
+  }
+
+  /** The sessions the model's runner started itself under `cwd`; one is continued with `provider_options.nativeSessionId`. */
+  async nativeSessions(model: string | undefined, cwd: string | undefined, limit: number): Promise<NativeSessionRow[]> {
+    return await nativeSessionsFor({ registry: this.registry, hostConfiguration: this.hostConfiguration, model, cwd, limit })
   }
 
   /** The commands the session's runner offers. A turn whose text starts with `/name` runs one. */

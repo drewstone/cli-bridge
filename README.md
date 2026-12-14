@@ -751,6 +751,31 @@ The session view names the mode in `host_configuration`.
 Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
 One-shot chat requests stay isolated.
 
+### Continuing a session you started in your terminal
+
+A single-user Bridge (`BRIDGE_HOST_CONFIGURATION=user`) can continue a Claude Code or Codex session that the runner started itself, outside the Bridge.
+
+`GET /v1/native-sessions?model=<route>&cwd=<absolute path>&limit=<n>` lists the runner's own sessions of that working directory, newest first:
+
+```json
+{ "object": "list", "data": [
+  { "id": "6b4e8561-1363-4dab-981d-f41d30bb0e38", "cwd": "/home/me/project", "updated_at": "2026-12-14T06:38:27.615Z", "title": "fix the flaky upload test" }
+] }
+```
+
+`POST /v1/sessions` with `provider_options: { "nativeSessionId": "<id>" }` and the same `cwd` makes a retained session whose first turn resumes that session (`claude --resume <id>`, Codex `thread/resume`), so the runner answers with what it already knows.
+The session view names it in `internal_session_id` from the start.
+
+| Asked | Answer |
+|---|---|
+| a list or a create on a Bridge that isolates sessions from the host user, or a create with `host_configuration: "isolated"` | 403 `capability_denied`: these are the host user's own conversations |
+| an id the runner has no session for in that `cwd`, including a session of another directory | 404 `not_found_error`, before any runner starts |
+| an id that is not a session id | 400 `invalid_request_error` |
+| a runner that cannot continue its own sessions through the Bridge | 501 `capability_denied` |
+
+The list reads the runner's own store through `@tangle-network/harness-sessions`; `title` is the first line of the session's first prompt, read from the head of the transcript.
+For Codex the list covers the Codex home the session's runner uses (`CODEX_HOME` or `~/.codex`), not other accounts' homes.
+
 ### What a retained Claude Code session asks and reports
 
 A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id/turns`) carries the runner's own prompts, commands and subagents to the caller.

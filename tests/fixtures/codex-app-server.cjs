@@ -7,7 +7,8 @@
 // `mcp <nonce>` asks approval for an MCP tool call, `commit <file> [branch]` commits a new file in the working
 // repository and pushes it to `branch` of origin, `remember <word>` and `recall` span turns, and `view <file>` views
 // an image with the items measured on Codex 0.172.0: a commentary message, an `imageView` item for its code-mode
-// call, then the answer.
+// call, then the answer. `thread/resume` also accepts a thread whose rollout file lies under `sessions/` of the
+// Codex home, with the memory of a first prompt `remember <word>`.
 // Launch arguments, the effective config and every request are appended to codex-fixture.log in the working
 // directory, one JSON line each; the Router key is logged only as present or absent.
 const fs = require('node:fs')
@@ -36,6 +37,18 @@ const ask = (method, params) => new Promise((resolve) => {
   answers.set(id, resolve)
   send({ id, method, params })
 })
+/** The first user prompt of the thread's rollout under `sessions/` of the Codex home, or null when there is none. */
+const rolloutPrompt = (threadId) => {
+  const root = path.join(home, 'sessions')
+  if (!home || !fs.existsSync(root)) return null
+  const file = fs.readdirSync(root, { recursive: true }).map(String).find((name) => name.endsWith(`-${threadId}.jsonl`))
+  if (!file) return null
+  for (const line of fs.readFileSync(path.join(root, file), 'utf8').split('\n')) {
+    const payload = line ? JSON.parse(line).payload : null
+    if (payload?.type === 'message' && payload.role === 'user') return String(payload.content?.[0]?.text ?? '')
+  }
+  return ''
+}
 const item = (threadId, turnId, value, started = true) => notify(started ? 'item/started' : 'item/completed', { item: value, threadId, turnId })
 const sleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms)
@@ -147,7 +160,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return notify('thread/started', { thread: { id } })
     }
     case 'thread/resume': {
-      if (!threads.has(params.threadId)) return refuse(`no rollout found for thread id ${params.threadId}`)
+      // A thread this process did not start is resumed from its rollout in the Codex home, as Codex does.
+      if (!threads.has(params.threadId)) {
+        const said = rolloutPrompt(params.threadId)
+        if (said === null) return refuse(`no rollout found for thread id ${params.threadId}`)
+        threads.set(params.threadId, { memory: said.startsWith('remember ') ? said.slice('remember '.length) : null })
+      }
       return reply({ thread: { id: params.threadId } })
     }
     case 'turn/start': {
