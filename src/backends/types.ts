@@ -239,6 +239,11 @@ export interface ChatRequest {
   mode?: BridgeMode
   /** Approval policy for native interaction-capable retained or one-shot turns. */
   interaction_policy?: 'interactive' | 'unattended-deny' | 'unattended-allow'
+  /**
+   * `user` starts the retained runner with the host user's own setup (config.ts `HostConfiguration`). Set only by
+   * the retained-session service, from a session a loopback Bridge in that mode created; never read from caller JSON.
+   */
+  hostConfiguration?: 'user'
   /** Exact interaction kinds admitted for this turn. */
   interactions?: RequestedInteractions
   /**
@@ -773,7 +778,7 @@ export interface NativeSession {
   whenClosed(): Promise<void>
   providerSessionId(): string | null
   admitSubscription?(admission: NativeSubscriptionAdmission): Promise<void>
-  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown>
+  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown>
   /**
    * Deliver input to the running turn. `operationId` is the caller's control
    * operation; a provider that observes when the input is applied reports it
@@ -793,9 +798,23 @@ export interface NativeSession {
   close(): Promise<void>
 }
 
+/** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
+export interface NativeTurnOptions {
+  /** Image files, handed to the runner as its own image input instead of a path the model must open. */
+  images?: readonly { path: string; mediaType: string }[]
+  /** `plan`: the runner plans and asks before it changes anything. Absent or `default`: an ordinary turn. */
+  permissionMode?: 'plan' | 'default'
+}
+
 /** Backend extension for exact, retained provider-native sessions. */
 export interface NativeSessionBackend extends Backend {
   readonly nativeModes: readonly NonNullable<ChatRequest['mode']>[]
+  /** True when a retained session of this backend can start with the host user's own setup (`hostConfiguration: 'user'`). */
+  readonly userHostConfiguration?: boolean
+  /** True when a retained turn's image parts reach the runner as image input ({@link NativeTurnOptions.images}). */
+  readonly nativeImageInput?: boolean
+  /** True when a retained turn can run in the runner's plan mode ({@link NativeTurnOptions.permissionMode}). */
+  readonly nativePlanMode?: boolean
   nativeCapabilities?(): AgentEnvironmentCapabilities
   startNativeSession(
     req: ChatRequest,

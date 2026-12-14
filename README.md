@@ -24,6 +24,12 @@ The unscoped npm package `cli-bridge` belongs to another project. The package
 includes the existing TypeScript server and its runtime loader, so it needs no
 repository build or development dependencies. The `cli-bridge` command starts the normal server.
 
+With `BRIDGE_BACKENDS` unset, `cli-bridge` serves the runners you are signed in to: it reads each installed runner's
+own login state (the facts `cli-bridge --seats` prints, no model turn), names the ones it chose on its first line and
+adds `sandbox` only when `SANDBOX_API_URL` and `SANDBOX_API_KEY` are set. With no runner signed in it exits 1 and
+points at `cli-bridge --seats`, which gives each runner's login command. Set `BRIDGE_BACKENDS` to choose the list
+yourself. `cli-bridge --version` prints the package version.
+
 Applications may import `{ loadConfig, startServer }` from `@tangle-network/cli-bridge` and call
 `await startServer({ config: { ...loadConfig(env), port: 0 }, cwd: workspace, handleSignals: false, quiet: true })`.
 `cwd` pins baseline model discovery to that workspace and the backend's default settings policy. Fresh admission uses each final invocation's cwd, environment and flags.
@@ -35,7 +41,13 @@ with the caller. Use a private data directory and a generated bearer in `env`.
 login facts for Claude Code, Codex, OpenCode, Kimi Code, Gemini, Cursor, and Pi. No model
 turn is sent; no credential or account identity appears in the result. Each fact
 has `harness`, `provider` (or null), `status`, `authMode`, `source`, an optional `credential`, and an optional `fix` command.
-OpenCode reports one fact per provider credential in its own store, the same fact `/v1/models` gives that provider's routes.
+OpenCode reports one fact per usable provider, the same fact `/v1/models` gives that provider's routes: each credential in
+its own store; each provider its resolved configuration declares (`opencode debug config`, so a Tangle Sandbox's Router
+endpoint reads `configured`, `authMode: api_key`, with OpenCode's configured model as `defaultModel`, and that route is
+`default: true` in `/v1/models`); and, with no `opencode` credential, provider `opencode` reads `authenticated`,
+`authMode: free` when OpenCode's own catalog lists a zero-priced model on its public endpoint, so a keyless OpenCode is a
+usable runner and `/v1/models` lists its free models as `opencode/opencode/<model>`. A declared provider never reads
+`free`: its catalog rows carry no price. A runner that is not installed reads `missing` with its install command as `fix`.
 Model selection, ranking, and seat syntax belong to the consuming seat resolver.
 
 `authenticated` means the native status command recognizes a login, not that an
@@ -62,9 +74,9 @@ A key for any other provider stays `api_key`, whatever its name; nothing is infe
 Subscription-only admission (`BRIDGE_SUBSCRIPTIONS_ONLY=1`, the `tangle graph run` default) still requires an
 `authenticated` subscription fact, so a plan key passes it and a per-token key does not.
 
-The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs. A Beelink gate has
-neither, so its command fetches the pinned packages into a temporary prefix:
-`beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'n=$(mktemp -d) && trap "rm -rf $n" EXIT && npm install --prefix "$n" --no-save --ignore-scripts --no-audit --no-fund opencode-linux-x64@1.19.6 @moonshot-ai/kimi-code@2.7.2 >/dev/null && pnpm typecheck && OPENCODE_BIN="$n/node_modules/opencode-linux-x64/bin/opencode" KIMI_BIN="$n/node_modules/.bin/kimi" node --test tests/local-seats.integration.mjs'`.
+The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs
+(`opencode-linux-x64@1.19.6` and `@moonshot-ai/kimi-code@2.7.2` are the versions it was written against). Point
+`OPENCODE_BIN` and `KIMI_BIN` at them and run `pnpm typecheck && node --test tests/local-seats.integration.mjs`.
 Without them the test is skipped with that reason.
 
 ---
@@ -126,7 +138,10 @@ without verified subscription admission.
 
 ## Local checks
 
-Local Beelink gate (set `TOUCHED_INTEGRATION_TEST` to the affected integration test file; the gate installs from the frozen pnpm lockfile): `beelink-gate auto https://github.com/drewstone/cli-bridge.git "$(git rev-parse HEAD)" -- sh -c 'pnpm typecheck && pnpm exec vitest run "$1"' _ "${TOUCHED_INTEGRATION_TEST:?set touched integration test path}"`. Live inference still runs locally through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
+After `pnpm install --frozen-lockfile`, run `pnpm typecheck` and the integration test the change touches:
+`pnpm exec vitest run <test file>` for a `*.test.ts` file, `node --test <test file>` for a `*.integration.mjs` file.
+`GATE_BASE=<base commit> pnpm run test:affected` typechecks and runs every test file the commits since that base reach.
+Live inference runs through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
 
 ## Releasing
 
@@ -213,7 +228,7 @@ retained sessions answer permission requests by their interaction policy. A stee
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
 Usage comes from `_meta.usage` on each prompt result.
 
-Run the real HTTP proof on a Beelink: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
+Run the real HTTP proof on a host with the Grok CLI signed in: `pnpm exec tsx tests/grok-real.integration.ts`. It checks the
 installed agent-host version, capabilities and seat inventory, then runs a profiled turn,
 native resume after a Bridge restart through `cursor/`, a steer of a running retained turn and
 cancellation that leaves no agent process.
@@ -359,7 +374,7 @@ curl http://127.0.0.1:3344/v1/chat/completions \
   -d '{
     "model": "codex/gpt-5.4-mini",
     "session_id": "agent-builder-local",
-    "cwd": "/Users/drew/webb/agent-builder",
+    "cwd": "/path/to/your/project",
     "agent_profile": {
       "name": "local-coder",
       "prompt": { "systemPrompt": "Be surgical. No placeholder logic." },
@@ -661,7 +676,7 @@ Existing Claude sessions retain their recorded plan when resumed after an upgrad
 Shared skills and task files still require identical bytes; conflicting content is refused before the CLI starts.
 If a caller derives session ids from a digest, the digest must include an attempt-scoped or run-scoped term.
 
-Every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
+By default every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
 The bridge passes `--setting-sources project,local` and `--strict-mcp-config` and sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
 The turn therefore loads no user CLAUDE.md or file it imports, no user skills, commands, subagents, rules, output style, plugins, hooks or auto-memory, and no MCP server outside the request.
 The run workspace's own CLAUDE.md and `.claude/` files still load, and so does the profile's generated `--settings` file.
@@ -673,6 +688,23 @@ A turn without a model or effort therefore uses Claude Code's defaults, and comm
 Retention cleanup does not run in these turns: Claude Code skips it when the user settings layer is off, so the host's transcripts keep the host's retention.
 CLAUDE.md files in directories above the workspace are still read as project memory, so keep run workspaces outside directories that hold one.
 `CLI_BRIDGE_REAL_CLAUDE_TESTS=1 pnpm exec vitest run tests/claude-host-isolation.real.test.ts` checks this against the installed `claude` without a login or any spend.
+
+### Your own runner setup on a single-user Bridge
+
+`BRIDGE_HOST_CONFIGURATION=user` starts a Bridge whose retained sessions (`POST /v1/sessions`) run Claude Code and Codex
+the way your own terminal does, with your settings, skills, subagents, commands, hooks, MCP servers and memory files.
+It is for one person's local Bridge: the start is refused on a bind that is not loopback and under a jail floor.
+
+| Runner | Isolated (the default) | `user` |
+|---|---|---|
+| Claude Code | `--setting-sources project,local`, `--strict-mcp-config`, auto-memory off | `--setting-sources user,project,local`, your MCP servers beside the request's, auto-memory on |
+| Codex | a private `CODEX_HOME` per session, your `mcp_servers` and `projects` removed | your own Codex home, read in place and never written; the request's MCP servers go in as `thread/start` config overrides |
+
+A session takes the Bridge's mode unless it asks for the other one with `host_configuration: "isolated"` or `"user"`.
+An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed session is always isolated.
+The session view names the mode in `host_configuration`.
+Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
+One-shot chat requests stay isolated.
 
 OpenCode profiles can also share a task directory, and the bridge closes that directory as a channel into the process.
 OpenCode reads the project layer of its working directory on every model request, so a file written there changed the next profile's turn.
