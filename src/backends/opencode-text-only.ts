@@ -1,17 +1,11 @@
-import type { AgentProfile } from '@tangle-network/agent-interface'
 import { randomBytes } from 'node:crypto'
+import { constants, copyFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { BackendError } from './types.js'
 import { exceedsHostEnvValueLimit, MAX_ENV_VALUE_BYTES } from '../executors/host.js'
 
 /** The environment variable opencode merges as its final local config layer. */
 export const OPENCODE_PROCESS_CONFIG_ENV = 'OPENCODE_CONFIG_CONTENT'
-
-/** OpenCode selects a separate restricted agent; a primary agent's replacement prompt cannot follow it. */
-export function opencodeTextOnlyTurnRejection(profile?: AgentProfile | null): string | undefined {
-  if (profile?.prompt?.systemPrompt?.trim()) {
-    return 'opencode cannot run a text-only turn for a profile that replaces its system prompt: the text-only turn selects its own zero-tool agent, and the profile prompt rides on the profile primary agent. Send the turn with tools, or drop prompt.systemPrompt.'
-  }
-}
 
 /**
  * Lay the text-only tool surface into opencode's FINAL config layer and name
@@ -41,7 +35,7 @@ export function opencodeTextOnlyTurnRejection(profile?: AgentProfile | null): st
  * model is offered no tools at all, and analysis/trace callbacks stay outside
  * the nested model call on their own authority.
  */
-export function overlayOpencodeTextOnlyToolSurface(env: NodeJS.ProcessEnv): string {
+export function overlayOpencodeTextOnlyToolSurface(env: NodeJS.ProcessEnv, primaryAgentFile?: string): string {
   const current = env[OPENCODE_PROCESS_CONFIG_ENV] ?? process.env[OPENCODE_PROCESS_CONFIG_ENV]
   let base: Record<string, unknown> = {}
   if (current !== undefined && current.length > 0) {
@@ -82,6 +76,16 @@ export function overlayOpencodeTextOnlyToolSurface(env: NodeJS.ProcessEnv): stri
         + `${MAX_ENV_VALUE_BYTES} in one environment value, so it would not reach the process on the host executor`,
       'parse_error',
     )
+  }
+  // Selecting this agent bypasses default_agent. Reuse the exact generated markdown in
+  // the same private directory. Additions stay on the shared instructions list.
+  if (primaryAgentFile) {
+    try {
+      copyFileSync(primaryAgentFile, join(dirname(primaryAgentFile), `${agentName}.md`), constants.COPYFILE_EXCL)
+    } catch (error) {
+      throw new BackendError('opencode could not prepare the profile prompt for this text-only turn',
+        'capability_denied', error, { providerDispatch: 'not_started' })
+    }
   }
   env[OPENCODE_PROCESS_CONFIG_ENV] = value
   return agentName

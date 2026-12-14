@@ -22,7 +22,7 @@ import { versionHealth } from './health.js'
 import { BackendError, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
-import { opencodeTextOnlyTurnRejection, overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
+import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import { OPENCODE_MODEL_SIGNAL, OpencodeModelObservations } from './opencode-model-observations.js'
 import {
   admitNativeSubscription,
@@ -115,7 +115,8 @@ export function opencodeModelSpec(fullModel: string): string | null {
 
 export class OpencodeBackend implements NativeSessionBackend {
   readonly name = 'opencode'
-  readonly textOnlyTurnRejection = opencodeTextOnlyTurnRejection
+  // The retained endpoint checks for this hook to advertise zero-tool support.
+  readonly textOnlyTurnRejection: NonNullable<NativeSessionBackend['textOnlyTurnRejection']> = () => undefined
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
   // The signal plugin reports a call at its start; it is installed in the turn's private config
@@ -228,8 +229,6 @@ export class OpencodeBackend implements NativeSessionBackend {
       model?: AgentProfileModelHints
     } | null
     const outputCap = resolveOpencodeOutputTokenCap(req, profileForControls)
-    const refusal = req.toolChoice === 'none' && this.textOnlyTurnRejection(profile)
-    if (refusal) throw new BackendError(refusal, 'capability_denied', undefined, { providerDispatch: 'not_started' })
 
     const prompt = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
     const model = opencodeModelSpec(req.model)
@@ -307,18 +306,6 @@ export class OpencodeBackend implements NativeSessionBackend {
     // expose its dir read-only so the confined opencode can still read it.
     if (mcpMaterialized) registerJailReadable(req.jailSpec, dirname(mcpMaterialized.configPath))
 
-    // An explicit text-only turn (`tool_choice: "none"`) runs under its own
-    // fresh agent whose permission is the native wildcard deny: the resolver
-    // appends it after every global and agent default and checks every tool
-    // id, ambient action tools and MCP servers alike, so the model request
-    // carries zero tools. The project layer and the operator's global config
-    // stay live — a project-configured provider keeps working — and unrelated
-    // config keys survive the overlay.
-    let textOnlyAgent: string | undefined
-    if (req.toolChoice === 'none') {
-      textOnlyAgent = overlayOpencodeTextOnlyToolSurface(provisioned.env)
-    }
-
     // opencode installs itself under $HOME, and an fs-jail deliberately hides /home. The generic
     // derivation in `toolchainReadPaths` reaches the install root only when the on-PATH entry
     // realpaths INTO it; an operator whose `opencode` is a wrapper script elsewhere realpaths to
@@ -347,17 +334,19 @@ export class OpencodeBackend implements NativeSessionBackend {
     if (model) args.push('-m', model)
     if (variant) args.push('--variant', variant)
     if (session?.internalId) args.push('-s', session.internalId)
-    if (textOnlyAgent) args.push('--agent', textOnlyAgent)
     // A capped turn names its own title so opencode generates none. Title
     // generation is an extra model call in the same process: it carries the
     // cap on the wire, but `run` prints no step receipt for it, so its billed
     // output would sit outside every usage record the bridge can observe.
     if (outputCap) args.push('--title', CAPPED_TURN_TITLE)
 
-    args.push(...provisioned.flags)
     let spawned: Awaited<ReturnType<Spawner>>
     let codingPlan: Awaited<ReturnType<typeof openCodeCodingPlanLaunch>>
     try {
+      if (req.toolChoice === 'none') {
+        args.push('--agent', overlayOpencodeTextOnlyToolSurface(provisioned.env, provisioned.opencodePrimaryAgentFile))
+      }
+      args.push(...provisioned.flags)
       const envPassthroughKeys = OPENCODE_ENV_PASSTHROUGH_KEYS
       const database = opencodeDatabaseEnv(req, session)
       // A record-only resume can recover a bound store. A one-shot interruption

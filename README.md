@@ -288,9 +288,11 @@ Extra fields this bridge accepts beyond vanilla OpenAI:
   delegation is refused because its task boundary drops the field. `'auto'` and an absent
   field are the native default everywhere — ordinary turns keep their native coding tools
   and MCP passthrough, and an absent or empty `tools` list is never read as a request.
-  This is a provider tool-list restriction, not hosted-safe isolation. Measured against
-  OpenCode 1.18.30 with a local recording endpoint
-  (`tests/opencode-text-only-tool-choice-real.test.ts`).
+  On OpenCode, `tool_choice: "none"` keeps the profile's replacement system prompt,
+  followed by any appended text and instructions. The next ordinary turn restores the
+  profile's tools. This restricts the provider's tool list. Hosted isolation is separate.
+  [Run and retained session checks](tests/opencode-text-only-tool-choice-real.test.ts)
+  capture requests from OpenCode 1.19.6 at a local endpoint.
 
 Behavior:
 
