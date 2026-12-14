@@ -48,6 +48,8 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
     process.env.XDG_DATA_HOME = join(scratch, 'data')
     process.env.XDG_CACHE_HOME = join(scratch, 'cache')
     process.env.XDG_STATE_HOME = join(scratch, 'state')
+    // A new machine has an empty npm cache; a warm one hides OpenCode's cold installs.
+    process.env.npm_config_cache = join(scratch, 'npm-cache')
   })
 
   afterAll(async () => {

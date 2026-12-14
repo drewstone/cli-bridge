@@ -20,7 +20,6 @@ import { dirname, join } from 'node:path'
 
 const PLUGIN_PACKAGE = '@opencode-ai/plugin'
 const INSTALL_TIMEOUT_MS = 120_000
-const VERSION_TIMEOUT_MS = 15_000
 
 /** OpenCode's global config directory for a child environment, as xdg-basedir resolves it. */
 export function opencodeGlobalConfigDir(env: NodeJS.ProcessEnv): string {
@@ -62,20 +61,6 @@ function run(file: string, args: readonly string[], options: { env: NodeJS.Proce
   })
 }
 
-const versions = new Map<string, Promise<string | undefined>>()
-
-/** The installed OpenCode's version, read once per binary; undefined when it does not answer. */
-function opencodeVersion(bin: string): Promise<string | undefined> {
-  let pending = versions.get(bin)
-  if (pending === undefined) {
-    pending = run(bin, ['--version'], { env: process.env, timeout: VERSION_TIMEOUT_MS })
-      .then((out) => /^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u.exec(out.trim())?.[0])
-      .catch(() => undefined)
-    versions.set(bin, pending)
-  }
-  return pending
-}
-
 /** npm beside the node running the bridge first, then npm on PATH. */
 function npmCommand(): string {
   const beside = join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm')
@@ -108,14 +93,13 @@ function ensureGlobalPluginPackage(dir: string, version: string, env: NodeJS.Pro
 }
 
 /**
- * Prepares OpenCode's config directories before the bridge starts it with `env`: the global one gets the plugin
- * package once, and the turn's private one (OPENCODE_CONFIG_DIR, which the bridge creates fresh) links to it. Returns
- * whether OpenCode will find nothing to install in either.
+ * Prepares OpenCode's config directories before the bridge starts OpenCode `version` with `childEnv`: the global one
+ * gets the plugin package once, and the turn's private one (OPENCODE_CONFIG_DIR, which the bridge creates fresh) links
+ * to it. Returns whether OpenCode will find nothing to install in either. An unknown version changes nothing.
  */
-export async function prepareOpencodePluginPackage(bin: string, childEnv: NodeJS.ProcessEnv): Promise<boolean> {
+export async function prepareOpencodePluginPackage(version: string | undefined, childEnv: NodeJS.ProcessEnv): Promise<boolean> {
+  if (version === undefined || !/^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u.test(version)) return false
   const env = { ...process.env, ...childEnv }
-  const version = await opencodeVersion(bin)
-  if (version === undefined) return false
   const global = opencodeGlobalConfigDir(env)
   if (!(await ensureGlobalPluginPackage(global, version, env))) return false
   const own = env.OPENCODE_CONFIG_DIR?.trim()

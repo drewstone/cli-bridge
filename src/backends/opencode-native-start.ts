@@ -30,6 +30,8 @@ export interface OpencodeNativeStartOptions {
   bin: string
   spawner: Spawner
   jailEnv?: NodeJS.ProcessEnv
+  /** The installed OpenCode's version, so its plugin package can be in place before it starts. */
+  version?: string
 }
 
 /**
@@ -110,7 +112,7 @@ export async function startOpencodeNativeSession(
     req.subscriptionAdmission?.require()
     const codingPlan = await openCodeCodingPlanLaunch(req, spec, env)
     if (codingPlan) cleanups.push(codingPlan.close)
-    await prepareOpencodePluginPackage(options.bin, codingPlan?.env ?? env)
+    await prepareOpencodePluginPackage(options.version, codingPlan?.env ?? env)
     spawned = await options.spawner(process.execPath, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
