@@ -206,7 +206,9 @@ describe('a retained terminal session through the Bridge', () => {
     expect([attached.status, attached.ref.cols, attached.ref.rows, attached.ref.isRunning]).toEqual(['attached', 100, 30, true])
     const terminal = await frames(attached.ref.connectionId)
     const observer = await open<RuntimeEventEnvelope>(`${bridge.url}/v1/interactive/${sessionId}/events`)
-    await terminal.waitFor((seen) => screen(seen).includes('fixture ready 120x36') && screen(seen).includes('size 100x30'), 'the first screen')
+    // The runner learns the attached size either way: a runner that had already drawn is resized, and one still
+    // starting reads the new size with its first look at the terminal. A loaded host takes the second path.
+    await terminal.waitFor((seen) => /fixture ready 120x36[^]*size 100x30|fixture ready 100x30/.test(screen(seen)), 'the first screen at the attached size')
     expect(terminal.items[0]).toEqual({ type: 'ready', cols: 100, rows: 30 })
     // Idle at its prompt with no turn yet: the runner waits for the user.
     await observer.waitFor((seen) => statuses(seen).includes('started:waiting-for-input'), 'the first waiting state')
@@ -265,7 +267,7 @@ describe('a retained terminal session through the Bridge', () => {
     const fresh = await attach()
     const replay = await frames(fresh.ref.connectionId)
     await replay.waitFor((seen) => screen(seen).includes('size 90x19') && screen(seen).split('size 90x20').length === 3, 'the redraw after replay')
-    expect(screen(replay.items)).toContain('fixture ready 120x36')
+    expect(screen(replay.items)).toMatch(/fixture ready (120x36|100x30)/)
     expect(screen(replay.items)).toContain('echo: while away')
     expect(screen(replay.items)).not.toContain('\x1b[6n')
     // A replay keeps a control string whole or leaves it out. Half of one swallows the screen after it.
