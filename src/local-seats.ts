@@ -141,7 +141,8 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         } else if (result.code === 1 && /Not logged in\b/u.test(output)) fact.status = 'signed_out'
       } else if (key === 'opencode' && result.code === 0) {
         const store = await readOpenCodeNativeAuth(env)
-        if (options.provider) return [settle({ ...fact, ...await opencodeProviderSeat(options.provider, object(store[options.provider]), options.model, opencode) })]
+        if (options.provider)
+          return [settle({ ...fact, ...await opencodeProviderSeat(options.provider, object(store[options.provider]), options.model, opencode) })]
         // Inventory reports each usable provider on its own row, as model admission reads it: every stored credential,
         // every provider OpenCode's own configuration declares, and OpenCode's keyless free tier.
         const rows = await opencodeInventory(store, opencode)
@@ -298,7 +299,8 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
         : undefined),
   ])
   const rows: Array<[string, SeatRow]> = [
-    ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> => [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
+    ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> =>
+      [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
     ...declared.filter((row): row is [string, SeatRow] => row !== undefined),
     ...(free ? [['opencode', free] as [string, SeatRow]] : []),
   ]
