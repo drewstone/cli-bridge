@@ -125,24 +125,8 @@ export interface SpawnOpts {
   probe?: true
 }
 
-/**
- * A spawn's place in its executor's concurrency bound, for a process that outlives its work: a retained runner
- * between turns. The spawn holds the place when it returns.
- */
-export interface ExecutorSlot {
-  /** Give the place back while the process stays alive and idle. Does nothing when it is not held. */
-  park(): void
-  /**
-   * Take a place again before the process works. Resolves true when the place had been given back and false
-   * when it was still held. Waits and is refused like a spawn: `ExecutorSaturatedError` after the deadline.
-   */
-  resume(acquireDeadlineMs?: number, signal?: AbortSignal): Promise<boolean>
-}
-
 export interface SpawnResult {
   child: SpawnedChild
-  /** Present on the host executor for a workload spawn; absent for a probe and on executors that pool. */
-  readonly slot?: ExecutorSlot
   readonly effectiveNativeStore?: EffectiveNativeStore
   /**
    * Terminate the executor-owned workload and wait until it cannot keep

@@ -72,7 +72,6 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : 0,
         launch.cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema))
       return Object.assign(native, {
-        ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
         // A later turn reuses this process, so it re-presents the launch that was admitted.
         async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
           await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)
