@@ -400,7 +400,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       '/health',
       '/v1/models',
       '/v1/chat/completions',
-      '/v1/sessions',
+      '/v1/sessions', '/v1/native-sessions',
       '/v1/capabilities',
       '/v1/context-transfers',
       '/v1/context-transfers/:operationId',
