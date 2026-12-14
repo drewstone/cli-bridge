@@ -1108,6 +1108,8 @@ New host Codex sessions retain native rollouts and indexes under `BRIDGE_DATA_DI
 The existing session execution lease serializes turns using that home.
 The Codex backend serializes selected account preparation and refresh on one bridge process; access-only jailed turns can run concurrently.
 Unconfined ChatGPT turns hold that account lease until their native turn ends because the CLI may refresh during inference.
+A retained session's runner stays alive between turns, so an unconfined retained session holds the lease until it closes and a second one waits for it.
+A `host_configuration: "user"` session takes no lease: it runs on your own Codex home like one more of your terminals, so several run side by side, the way several terminals on one sign-in do.
 Host turns link `auth.json` to that home, so Codex writes a refreshed token to the persistent account file.
 ChatGPT subscription turns in an enforced `fs-jail` receive only their selected account's access credential.
 This subscription isolation requires Linux read confinement using bubblewrap or explicitly selected Landlock with its host prerequisites; the bridge rejects macOS jailed subscription turns.
