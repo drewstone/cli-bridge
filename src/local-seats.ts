@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cursorEnvironment, cursorPlanHasRoom } from './lib/cursor-auth.js'
 import { join, resolve } from 'node:path'
 import { findGitDir } from './jail/types.js'
@@ -98,7 +99,8 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
     // jail prepares the persistent session database, and these queries need only config
     // and credentials. Keep their transient SQLite state out of the actual session.
     const statusEnv = key === 'opencode' ? { ...native.env, OPENCODE_DB: ':memory:' } : native.env
-    const result = await probe(bin, [...native.flags, ...nativeArgs], statusEnv)
+    const opencode = (args: readonly string[]) => sharedOpenCodeRead([bin, args, options.cwd ?? '', statusEnv], () => probe(bin, args, statusEnv))
+    const result = key === 'opencode' ? await opencode([...native.flags, ...nativeArgs]) : await probe(bin, [...native.flags, ...nativeArgs], statusEnv)
     if (result.code === 'ENOENT') {
       delete fact.fix
       return { ...fact, status: 'missing', ...(installCommands[harness] ? { fix: installCommands[harness] } : {}) }
@@ -139,7 +141,6 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
         } else if (result.code === 1 && /Not logged in\b/u.test(output)) fact.status = 'signed_out'
       } else if (key === 'opencode' && result.code === 0) {
         const store = await readOpenCodeNativeAuth(env)
-        const opencode = (args: readonly string[]) => probe(bin, args, statusEnv)
         if (options.provider) return [settle({ ...fact, ...await opencodeProviderSeat(options.provider, object(store[options.provider]), options.model, opencode) })]
         // Inventory reports each usable provider on its own row, as model admission reads it: every stored credential,
         // every provider OpenCode's own configuration declares, and OpenCode's keyless free tier.
@@ -209,6 +210,26 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
         fix: `opencode models ${provider} --verbose --pure` })
   }
   return seat
+}
+
+/**
+ * OpenCode's completed read-only answers (credential list, catalog, resolved configuration), shared for a few seconds
+ * between reads with the same binary, arguments, directory and environment. `/v1/models` describes each OpenCode route
+ * with the same reads, one route at a time: unshared, a Sandbox's 13 routes took 33.7 s. A timed out, aborted or
+ * unstarted read is never shared, and no read is shared while it runs.
+ */
+const openCodeReads = new Map<string, { at: number; result: NativeStatus }>()
+const OPENCODE_READ_SHARE_MS = 5_000
+async function sharedOpenCodeRead(identity: unknown, read: () => Promise<NativeStatus>): Promise<NativeStatus> {
+  const key = createHash('sha256').update(JSON.stringify(identity, (_, value: unknown) =>
+    value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort()) : value)).digest('hex')
+  const now = Date.now()
+  for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
+  const shared = openCodeReads.get(key)
+  if (shared) return shared.result
+  const result = await read()
+  if (typeof result.code === 'number') openCodeReads.set(key, { at: Date.now(), result })
+  return result
 }
 
 type OpenCodeProbe = (args: readonly string[]) => Promise<NativeStatus>
