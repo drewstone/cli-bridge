@@ -49,6 +49,8 @@ export interface CodexNativeSessionOptions {
   /** A Codex thread id to continue; null starts one. */
   resumeThreadId: string | null
   readOnly: boolean
+  /** Config overrides of the thread, as dotted keys (`mcp_servers.<name>`); they add to the Codex home's config. */
+  threadConfig?: Record<string, unknown>
   /** Bound on every request. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
@@ -139,7 +141,8 @@ export class CodexNativeSession implements NativeSession {
     await this.call('initialize', { clientInfo: { name: 'cli-bridge', title: 'CLI Bridge', version: '0.4.0' } }, 'initialization', signal)
     this.write({ method: 'initialized', params: {} })
     const { cwd, resumeThreadId } = this.options
-    const thread = { cwd, approvalPolicy: 'untrusted', sandbox: this.options.readOnly ? 'read-only' : 'danger-full-access' }
+    const thread = { cwd, approvalPolicy: 'untrusted', sandbox: this.options.readOnly ? 'read-only' : 'danger-full-access',
+      ...(this.options.threadConfig ? { config: this.options.threadConfig } : {}) }
     const opened = resumeThreadId
       ? await this.call('thread/resume', { threadId: resumeThreadId, ...thread, excludeTurns: true }, 'thread resume', signal)
       : await this.call('thread/start', { ...thread, ephemeral: false }, 'thread start', signal)

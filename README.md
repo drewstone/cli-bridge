@@ -661,7 +661,7 @@ Existing Claude sessions retain their recorded plan when resumed after an upgrad
 Shared skills and task files still require identical bytes; conflicting content is refused before the CLI starts.
 If a caller derives session ids from a digest, the digest must include an attempt-scoped or run-scoped term.
 
-Every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
+By default every Claude turn runs without the host user's `~/.claude` layer, with or without a profile.
 The bridge passes `--setting-sources project,local` and `--strict-mcp-config` and sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
 The turn therefore loads no user CLAUDE.md or file it imports, no user skills, commands, subagents, rules, output style, plugins, hooks or auto-memory, and no MCP server outside the request.
 The run workspace's own CLAUDE.md and `.claude/` files still load, and so does the profile's generated `--settings` file.
@@ -673,6 +673,23 @@ A turn without a model or effort therefore uses Claude Code's defaults, and comm
 Retention cleanup does not run in these turns: Claude Code skips it when the user settings layer is off, so the host's transcripts keep the host's retention.
 CLAUDE.md files in directories above the workspace are still read as project memory, so keep run workspaces outside directories that hold one.
 `CLI_BRIDGE_REAL_CLAUDE_TESTS=1 pnpm exec vitest run tests/claude-host-isolation.real.test.ts` checks this against the installed `claude` without a login or any spend.
+
+### Your own runner setup on a single-user Bridge
+
+`BRIDGE_HOST_CONFIGURATION=user` starts a Bridge whose retained sessions (`POST /v1/sessions`) run Claude Code and Codex
+the way your own terminal does, with your settings, skills, subagents, commands, hooks, MCP servers and memory files.
+It is for one person's local Bridge: the start is refused on a bind that is not loopback and under a jail floor.
+
+| Runner | Isolated (the default) | `user` |
+|---|---|---|
+| Claude Code | `--setting-sources project,local`, `--strict-mcp-config`, auto-memory off | `--setting-sources user,project,local`, your MCP servers beside the request's, auto-memory on |
+| Codex | a private `CODEX_HOME` per session, your `mcp_servers` and `projects` removed | your own Codex home, read in place and never written; the request's MCP servers go in as `thread/start` config overrides |
+
+A session takes the Bridge's mode unless it asks for the other one with `host_configuration: "isolated"` or `"user"`.
+An isolated Bridge answers `"user"` with 403 `capability_denied`, and a jailed session is always isolated.
+The session view names the mode in `host_configuration`.
+Permission prompts still go to the caller in both modes: the mode changes what the runner loads, not who approves a tool.
+One-shot chat requests stay isolated.
 
 OpenCode profiles can also share a task directory, and the bridge closes that directory as a channel into the process.
 OpenCode reads the project layer of its working directory on every model request, so a file written there changed the next profile's turn.

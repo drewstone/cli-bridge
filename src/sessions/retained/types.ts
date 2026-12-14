@@ -77,6 +77,8 @@ export interface RetainedSessionView {
   created_at: string
   updated_at: string
   capabilities: AgentEnvironmentCapabilities
+  /** Whose runner setup this session loads: the caller's only (`isolated`) or the host user's too (`user`). */
+  host_configuration: 'isolated' | 'user'
   profile_materialization_receipt: Record<string, unknown> | null
   context_boundary: Record<string, unknown> | null
   run?: DurableRetainedRunSnapshot
@@ -90,6 +92,8 @@ export interface RetainedSessionServiceOptions {
   runs: RunRegistry
   /** Writes the change ledger rows of each turn; absent means none are written. */
   changes?: import('../../change-ledger/recorder.js').ChangeRecorder
+  /** The Bridge's `BRIDGE_HOST_CONFIGURATION`; absent means `isolated`. */
+  hostConfiguration?: 'isolated' | 'user'
   inputQueueMaxDepth?: number
   inputQueueTimeoutMs?: number
   healthProbeTimeoutMs?: number

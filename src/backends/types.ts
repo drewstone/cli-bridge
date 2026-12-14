@@ -239,6 +239,11 @@ export interface ChatRequest {
   mode?: BridgeMode
   /** Approval policy for native interaction-capable retained or one-shot turns. */
   interaction_policy?: 'interactive' | 'unattended-deny' | 'unattended-allow'
+  /**
+   * `user` starts the retained runner with the host user's own setup (config.ts `HostConfiguration`). Set only by
+   * the retained-session service, from a session a loopback Bridge in that mode created; never read from caller JSON.
+   */
+  hostConfiguration?: 'user'
   /** Exact interaction kinds admitted for this turn. */
   interactions?: RequestedInteractions
   /**
@@ -796,6 +801,8 @@ export interface NativeSession {
 /** Backend extension for exact, retained provider-native sessions. */
 export interface NativeSessionBackend extends Backend {
   readonly nativeModes: readonly NonNullable<ChatRequest['mode']>[]
+  /** True when a retained session of this backend can start with the host user's own setup (`hostConfiguration: 'user'`). */
+  readonly userHostConfiguration?: boolean
   nativeCapabilities?(): AgentEnvironmentCapabilities
   startNativeSession(
     req: ChatRequest,
