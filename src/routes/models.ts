@@ -8,7 +8,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readdirSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
 import type { Hono } from 'hono'
 import { boundedProbe, resolveHealthProbeTimeoutMs } from '../backends/health.js'
@@ -147,7 +147,7 @@ const PROJECT_CONFIG = ['opencode.json', 'opencode.jsonc', '.opencode', '.claude
   '.codex/config.toml', '.pi/settings.json']
 
 /**
- * What a listing is read from, by file stats alone: the environment and working directory, each registered runner's
+ * What a listing is read from, without starting a process: the environment and working directory, each registered runner's
  * credential and configuration files (the sources `authSourcesFor` copies into a jail), its project files, and the
  * directories a login or an install adds an entry to (home, the XDG bases, each PATH directory). A source with a file
  * list is read by those files only: Codex writes temporary files into its home on every read.
@@ -156,7 +156,11 @@ function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
   const hash = createHash('sha256')
   const stat = (path: string): void => {
     let state = 'absent'
-    try { const found = statSync(path); state = `${found.ino}:${found.size}:${found.mtimeMs}` } catch { /* An absent file is part of the state. */ }
+    try {
+      // A file counts by its content: OpenCode rewrites its unchanged configuration on every read.
+      const found = statSync(path)
+      state = found.isFile() && found.size <= 1 << 20 ? createHash('sha256').update(readFileSync(path)).digest('hex') : `${found.ino}:${found.size}:${found.mtimeMs}`
+    } catch { /* An absent file is part of the state. */ }
     hash.update(`${path}\0${state}\n`)
   }
   const env = process.env, home = backendHome(), cwd = deps.cwd ?? process.cwd()
