@@ -1,3 +1,3 @@
-import { tsImport } from 'tsx/esm/api'
+import { load } from './load.mjs'
 
-export const { detectLocalSeats } = await tsImport('./src/local-seats.ts', import.meta.url)
+export const { detectLocalSeats } = await load('local-seats')

@@ -14,7 +14,8 @@ try {
     const receipt = await retirePools()
     console.log(values.json ? JSON.stringify(receipt) : `Retired ${Object.keys(receipt.slots).length} pool slots; containers and data preserved`)
   } else if (values.seats) {
-    const { detectLocalSeats } = await import('../index.mjs')
+    // The seat probe alone, not the server's module graph.
+    const { detectLocalSeats } = await import('../native-seats.mjs')
     const seats = await detectLocalSeats()
     console.log(values.json ? JSON.stringify(seats) : seats.map((seat) =>
       `${seat.harness}${seat.provider ? `/${seat.provider}` : ''}: ${seat.status} ` +

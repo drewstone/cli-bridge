@@ -27,8 +27,12 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { createVitest } from 'vitest/node'
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).split('\n').filter(Boolean)
-const names = new Map(git('ls-files', '--', '*.ts', '*.mjs', '*.js').map((file) => [file, [...readFileSync(file, 'utf8')
-  .matchAll(/(?:tsImport|new URL)\(['"](\.\.?\/[^'"]+)/gu)].map((match) => join(dirname(file), match[1]))]))
+// A package entry names its module through load.mjs by its path under src/, without extension.
+const loaded = (text) => /from '(?:\.\.?\/)+load\.mjs'/u.test(text)
+  ? [...text.matchAll(/\bload\('([^']+)'\)/gu)].map((match) => `src/${match[1]}.ts`) : []
+const names = new Map(git('ls-files', '--', '*.ts', '*.mjs', '*.js').map((file) => [file, readFileSync(file, 'utf8')])
+  .map(([file, text]) => [file, [...[...text.matchAll(/(?:tsImport|new URL)\(['"](\.\.?\/[^'"]+)/gu)]
+    .map((match) => join(dirname(file), match[1])), ...loaded(text)]]))
 const tests = [...names.keys()].filter((file) => /\.test\.ts$|\.integration\.mjs$/u.test(file))
 const vitest = await createVitest('test', { watch: false, fsModuleCache: false,
   include: [...tests, ...[...names.values()].flat().filter((path) => names.has(path))] })

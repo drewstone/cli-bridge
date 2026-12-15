@@ -5,8 +5,8 @@ import { closeSync, constants, fsyncSync, fstatSync, lstatSync, openSync, readFi
 import { dirname, join, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { tsImport } from 'tsx/esm/api'
 import { z } from 'zod'
+import { load } from '../load.mjs'
 
 const execute = promisify(execFile)
 const identity = z.string().regex(/^[a-f0-9]{64}$/u)
@@ -92,7 +92,7 @@ export async function retirePools(inputDir = process.env.BRIDGE_DATA_DIR ?? './d
   const dataDir = realpathSync(inputDir)
   const stat = lstatSync(dataDir)
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error('pool retirement data directory must be private and owned')
-  const { acquireDataDirectoryLock } = await tsImport('../src/runtime/single-instance.ts', import.meta.url)
+  const { acquireDataDirectoryLock } = await load('runtime/single-instance')
   const locks = [acquireDataDirectoryLock(join(dataDir, '.pool-retirement'))]
   try {
     const original = readPrivate(join(dataDir, 'pool-maintenance.json'))

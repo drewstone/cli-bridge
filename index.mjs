@@ -1,4 +1,3 @@
-import { tsImport } from 'tsx/esm/api'
+import { load } from './load.mjs'
 
-const server = await tsImport('./src/server.ts', import.meta.url)
-export const { loadConfig, localBackends, startServer, detectLocalSeats, listLocalModels } = server
+export const { loadConfig, localBackends, startServer, detectLocalSeats, listLocalModels } = await load('server')

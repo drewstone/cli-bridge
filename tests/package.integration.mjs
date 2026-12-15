@@ -37,19 +37,21 @@ test('packed production install embeds isolated HTTP services and runs the exist
     }
     await rm(root, { recursive: true, force: true })
   })
-  const source = join(root, 'source')
-  await mkdir(source)
-  await command('git', ['archive', '--format=tar', '--output', join(root, 'source.tar'), 'HEAD'], repo)
-  await command('tar', ['-xf', join(root, 'source.tar'), '-C', source], repo)
-  const packed = JSON.parse((await command(npm, ['pack', '--ignore-scripts', '--json', '--pack-destination', root], source)).stdout)[0]
+  // PACKAGE_COMMIT names another commit to pack, as a red control does with the base.
+  const packed = JSON.parse((await command(process.execPath, ['scripts/pack.mjs', process.env.PACKAGE_COMMIT ?? 'HEAD', root], repo)).stdout)[0]
   await writeFile(join(root, 'package.json'), '{"private":true,"type":"module"}\n')
   await command(npm, ['install', '--omit=dev', '--no-audit', '--no-fund', '--package-lock=false', join(root, packed.filename)], root)
   const manifest = JSON.parse(await readFile(join(root, 'node_modules/@tangle-network/cli-bridge/package.json'), 'utf8'))
   assert.equal(packed.name, '@tangle-network/cli-bridge')
   assert.equal(manifest.repository.url, 'git+https://github.com/drewstone/cli-bridge.git', 'npm provenance binds this exact repository')
   assert.ok(packed.files.some((file) => file.path === manifest.bin['cli-bridge'].replace(/^\.\//, '')), 'the binary ships in the tarball')
-  assert.ok(manifest.dependencies.tsx, 'the existing loader must be installed in production')
+  for (const built of ['dist/server.js', 'dist/local-seats.js', 'dist/sessions/durable-writer-worker.js', 'dist/jail/landlock-exec.py',
+    'dist/backends/opencode-serve-socket.mjs']) assert.ok(packed.files.some((file) => file.path === built), `the tarball ships ${built}`)
+  // A commit installed from its source tarball has no dist/ and still runs src/ through tsx.
+  assert.ok(manifest.dependencies.tsx, 'source-tarball installs keep their TypeScript loader')
   assert.equal(manifest.devDependencies?.tsx, undefined)
+  // The packed package starts from the JavaScript the pack built: with its TypeScript loader gone, everything below runs.
+  await rm(join(root, 'node_modules/tsx'), { recursive: true })
   await writeFile(join(root, 'consumer.mts'), `
     import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from '@tangle-network/cli-bridge';
     import { detectLocalSeats, type LocalSeat } from '@tangle-network/cli-bridge/native-seats';
