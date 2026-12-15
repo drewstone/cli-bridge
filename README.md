@@ -345,7 +345,8 @@ Behavior:
 - A stateless OpenCode turn that carries a profile also starts the `opencode serve` that the next turn of the same
   launch will use: the same model, profile, working directory and every other request field except the messages.
   That next turn sends its prompt to the running server instead of starting `opencode run`, so it does not wait
-  for OpenCode to start (STANDBY_NUMBERS). Each server is one turn's own runner: it has its own private config
+  for OpenCode to start. With 4 s between turns, a warm turn's time beyond the model's own fell from 2.9-5.2 s to
+  0.39-1.1 s (Sandbox gate sandbox-80ee6e980adf2ffeebd30733f9cbcded, OpenCode 1.19.6). Each server is one turn's own runner: it has its own private config
   directory, signals and output-cap plugins, MCP config, cap flag and environment, it is recorded and cancelled as
   the run's process, and it stops when its turn ends. Its session is named when it is created, so OpenCode makes no
   title call for it. A turn that continues a session, runs in a jail, or carries a per-request trace, lineage,
