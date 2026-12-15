@@ -229,7 +229,9 @@ export class KimiBackend implements NativeSessionBackend {
       const childEnv = { ...process.env, ...provisioned.env, ...(mcpMaterialized ? { KIMI_CODE_TRUST_WORKSPACE: '1' } : {}) }
       await admitNativeSubscription(req, { env: childEnv, args, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
-      const startedAt = Date.now()
+      if (this.spawner.executionEnvironment === 'host' && !req.jailSpec) {
+        nativeSession = observeKimiPrintSession(kimiNativeHome(childEnv), cwd ?? process.cwd())
+      }
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd,
@@ -240,10 +242,9 @@ export class KimiBackend implements NativeSessionBackend {
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
         ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
       })
-      if (this.spawner.executionEnvironment === 'host' && !req.jailSpec) {
-        nativeSession = observeKimiPrintSession(kimiNativeHome(childEnv), cwd ?? process.cwd(), spawned, startedAt)
-      }
+      nativeSession?.bind(spawned)
     } catch (error) {
+      nativeSession?.close()
       mcpMaterialized?.cleanup()
       policy?.root.cleanup()
       throw error

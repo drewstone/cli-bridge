@@ -191,7 +191,7 @@ export async function bindKimiAcpTurn(home: string, cwd: string, sessionId: stri
   } catch { return }
 }
 
-export function observeKimiPrintSession(home: string, cwd: string, spawned: SpawnResult, since: number) {
+export function observeKimiPrintSession(home: string, cwd: string) {
   try {
     // A fresh Kimi home has no lease directory until Kimi's first session; create it as Kimi does, so the watch can start.
     mkdirSync(join(home, 'locks', 'sessions'), { recursive: true, mode: 0o700 })
@@ -201,9 +201,22 @@ export function observeKimiPrintSession(home: string, cwd: string, spawned: Spaw
     let session: string | undefined
     let ambiguous = false
     let candidate: { id: string; pid: number } | undefined
-    const watcher = watch(locks, { persistent: false }, (_event, name) => {
-      const parts = name && sessionLease.exec(name)
-      if (!parts || ambiguous) return
+    const since = Date.now()
+    let spawned: SpawnResult | undefined
+    const staged = new Set<string>()
+    const observe = (name: string | null) => {
+      if (!name || ambiguous) return
+      const parts = sessionLease.exec(name)
+      if (!parts) return
+      // The child may publish before the executor returns. Keep only staged names
+      // during admission, never lease contents. On overflow ownership is unknown.
+      if (!spawned) {
+        if (parts[2]) {
+          if (staged.size >= 2048) ambiguous = true
+          else staged.add(name)
+        }
+        return
+      }
       const id = parts[1]!
       try {
         // Kimi stages its lease as <session>.lock.tmp-<pid>-<uuid>, then
@@ -222,9 +235,15 @@ export function observeKimiPrintSession(home: string, cwd: string, spawned: Spaw
             holder.pid !== pid || !belongsToChild(pid, spawned)) return
         session = id
       } catch { /* A lock may already be gone. Missing proof stays unknown. */ }
-    })
+    }
+    const watcher = watch(locks, { persistent: false }, (_event, name) => observe(name))
     watcher.on('error', () => { ambiguous = true; watcher.close() })
     return {
+      bind(child: SpawnResult) {
+        spawned = child
+        for (const name of staged) observe(name)
+        staged.clear()
+      },
       close: () => watcher.close(),
       async failure(prompt: string): Promise<BackendReportedFailureError | undefined> {
         if (!session || ambiguous) return

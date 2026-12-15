@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -144,7 +144,12 @@ function kimiFailureApp() {
   const cwd = tempDir('kimi-workspace-')
   mkdirSync(join(home, 'locks', 'sessions'), { recursive: true })
   const fixture = new URL('./fixtures/kimi-print-wire.mjs', import.meta.url).pathname
-  const spawner: Spawner = (bin, args, opts) => hostSpawner(bin, [fixture, ...args], opts)
+  const spawner: Spawner = async (bin, args, opts) => {
+    const spawned = await hostSpawner(bin, [fixture, ...args], opts)
+    // A print process can publish and unlink its staged lease before the executor returns its PID.
+    if (args.includes('kimi-code/rate')) await once(spawned.child.stderr!, 'readable')
+    return spawned
+  }
   spawner.executionEnvironment = 'host'
   // A failed print holds its lease 5 s (kimi-print-wire.mjs); six concurrent turns on a loaded host need more than 10 s.
   return { home, cwd, app: chatApp(new KimiBackend({ bin: process.execPath, timeoutMs: 25_000, spawner })) }

@@ -43,6 +43,11 @@ function syntheticModel(requests: ModelRequest[]): Server {
     const tools = (parsed.tools ?? []).map((tool) => tool.function?.name ?? '')
     requests.push({ users: messages.filter(real).map((message) => text(message.content)), roles: messages.map((message) => message.role),
       system: text(messages.find((message) => message.role === 'system')?.content), tools })
+    if (instruction === 'Hit the quota') {
+      res.writeHead(429, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'insufficient_quota', message: 'private provider detail' } }))
+      return
+    }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     const chunk = (delta: Record<string, unknown>, finish: string | null = null) => res.write(`data: ${JSON.stringify({
       id: 'synthetic', object: 'chat.completion.chunk', created: 0, model: parsed.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`)
@@ -244,6 +249,18 @@ describe.skipIf(!kimi)(`retained Kimi Code sessions on Kimi's local server (${ki
     // Kimi's print stream carries no usage; the one model call's receipt comes from its session wire, not an estimate.
     expect(body.usage).toMatchObject({ prompt_tokens: 100, completion_tokens: 7 })
     expect(body.usage.estimated).not.toBe(true)
+  }, 120_000)
+
+  it('preserves a failed print turn’s quota refusal without retrying or exposing provider details', async () => {
+    const cwd = await mkdtemp(join(root, 'quota-'))
+    const before = requests.length
+    const response = await call('/v1/chat/completions', { model: MODEL, cwd, stream: false,
+      messages: [{ role: 'user', content: 'Hit the quota' }] })
+    expect(requests.length - before).toBe(1)
+    expect(response.status).toBe(429)
+    expect(await response.json()).toEqual({ error: {
+      message: 'Kimi: The provider subscription quota is exhausted.', type: 'provider.api_error', status: 429, retryable: false,
+    } })
   }, 120_000)
 
   it('refuses a retained session whose Kimi provider is not a subscription before Kimi takes a turn', async () => {
