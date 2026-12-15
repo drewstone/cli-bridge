@@ -134,6 +134,12 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
    */
   primePersistentAgentDir: string | null
   cliTimeoutMsDefault: number
+  /**
+   * `CLAUDE_BACKGROUND_HOLD_MS`. Longest a retained Claude turn stays open after its `result` while background
+   * tasks it started still run, so the turn Claude starts on its own when one ends is part of it. Absent, 30 min
+   * (`CLAUDE_BACKGROUND_HOLD_MS` in claude-native-session.ts).
+   */
+  claudeBackgroundHoldMs?: number
   admission: {
     maxActive: number
     maxQueue: number
@@ -373,6 +379,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     primeTimeoutMs: parseExecutionTimeoutMs('PRIME_TIMEOUT_MS', env.PRIME_TIMEOUT_MS, defaultTimeout),
     ...parsePrimeStateConfig(env, backends),
     cliTimeoutMsDefault: defaultTimeout,
+    ...(env.CLAUDE_BACKGROUND_HOLD_MS ? { claudeBackgroundHoldMs: parseNonNegativeInt(env.CLAUDE_BACKGROUND_HOLD_MS, 0) } : {}),
     admission: admissionConfig(env),
     admissionReservedClients: parseClientList(env.BRIDGE_HOST_CHAT_RESERVED_CLIENTS, ['pr-reviewer']),
     executors: executorLimitsFromEnv(env),
