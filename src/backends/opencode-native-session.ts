@@ -131,6 +131,36 @@ export class OpencodeNativeSession implements NativeSession {
 
   /** Wait for the server, subscribe to its events, then create (or find) the opencode session. */
   async start(signal?: AbortSignal): Promise<void> {
+    await this.connect(signal)
+    await this.openSession()
+  }
+
+  /** The runner process, for the record a turn publishes of it. */
+  get pid(): number | undefined { return this.life.child.pid }
+
+  /**
+   * The signal that ended the server process, or `exit <n>` for an exit status above 128 (a shell's report of one);
+   * null after a plain exit, or while it still runs `waitMs` from now. Its event stream can break a moment before
+   * the process is reaped, so this waits that long for the exit.
+   */
+  async killedBy(waitMs: number): Promise<string | null> {
+    const child = this.life.child
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer)
+          child.off('exit', done)
+          resolve()
+        }
+        const timer = setTimeout(done, waitMs)
+        child.once('exit', done)
+      })
+    }
+    return child.signalCode ?? (child.exitCode !== null && child.exitCode > 128 ? `exit ${child.exitCode}` : null)
+  }
+
+  /** Wait for the server and subscribe to its events; `openSession` then makes it ready for a turn. */
+  async connect(signal?: AbortSignal): Promise<void> {
     await this.bounded('opencode serve readiness', READY_TIMEOUT_MS, signal, (waiter) => {
       if (this.isReady) waiter.resolve()
       else this.ready = waiter
@@ -139,6 +169,23 @@ export class OpencodeNativeSession implements NativeSession {
       this.connected = waiter
       this.subscribe()
     })
+  }
+
+  /**
+   * Load what the first prompt would otherwise load before it reaches the model: the instance (config, plugins) and
+   * the provider catalog. Neither request starts a session or calls a model. Measured on opencode 1.19.6 with a
+   * model that answers in 2 ms (Sandbox gate sandbox-8a2d66c804c3c6cdf6ec0c9dd512979a, 2026-12-15): a new server's first prompt reached
+   * the model after 1146 ms, after `/path` alone 809 ms, after both 299 to 351 ms; no further read lowered it.
+   */
+  async warm(): Promise<void> {
+    for (const path of ['/path', '/config/providers']) {
+      const response = await this.call('GET', path)
+      if (response.status !== 200) throw new BackendError(`opencode serve did not answer ${path}: HTTP ${response.status}`, 'upstream')
+    }
+  }
+
+  /** Create the opencode session, or find the one to continue. */
+  async openSession(): Promise<void> {
     const resume = this.options.resumeSessionId
     const response = resume
       ? await this.call('GET', `/session/${encodeURIComponent(resume)}`)

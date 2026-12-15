@@ -46,8 +46,10 @@ import { dirname, join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { contentToText, toolResult } from './content.js'
-import { scopedHostSpawner } from '../executors/scoped-host.js'
-import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
+import { scopedHostExecutorSnapshot, scopedHostSpawner } from '../executors/scoped-host.js'
+import { outsideRunCapture } from '../executors/raw-capture.js'
+import { hostExecutorSnapshot } from '../executors/host.js'
+import { ExecutorSaturatedError, resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
@@ -59,7 +61,9 @@ import { withResolvedResources } from '../profile-resources.js'
 import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-budget.js'
 export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
-import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
+import { opencodeNativeCapabilities, startOpencodeNativeSession, type OpencodeStandbySession } from './opencode-native-start.js'
+import { OPENCODE_TURN_SETTLED } from './opencode-native-session.js'
+import { OpencodeStandbyPool, opencodeStandbyEnabled, opencodeStandbyKey, opencodeStandbyRequest } from './opencode-standby.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv, RETRY_WAIT_LIMIT_MS } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
@@ -84,6 +88,9 @@ export interface OpencodeBackendOptions {
   /** Retained host state. Native import and its later resume share a store under here. */
   stateDir?: string
 }
+
+/** How long a standby turn whose server stopped waits to read how its process ended, once its scope is stopped. */
+const STANDBY_EXIT_WAIT_MS = 2_000
 
 /** The operator's proxy and trust roots, kept through the host sanitizer; these names are not request-controlled. */
 export const OPENCODE_ENV_PASSTHROUGH_KEYS: readonly string[] = ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
@@ -129,6 +136,8 @@ export class OpencodeBackend implements NativeSessionBackend {
   private readonly spawner: Spawner
   private installedVersion: string | undefined
   private nativeImportProtocolQualified = false
+  /** Servers started for the next stateless turn of a launch already seen (opencode-standby.ts). */
+  private readonly standbys = new OpencodeStandbyPool()
   constructor(private readonly opts: OpencodeBackendOptions) {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.spawner = opts.spawner ?? scopedHostSpawner
@@ -204,6 +213,11 @@ export class OpencodeBackend implements NativeSessionBackend {
     return opencodeNativeCapabilities()
   }
 
+  /** Stops the standby servers no turn claimed. */
+  async close(): Promise<void> {
+    await this.standbys.close()
+  }
+
   /** One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. */
   startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
     // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
@@ -245,6 +259,27 @@ export class OpencodeBackend implements NativeSessionBackend {
       resolveRequestedReasoningEffort(req, session),
       model ?? undefined,
     )
+    // A stateless turn sends its prompt to the server a turn of the same launch started for it, and starts the next
+    // turn's server. Only the real host runner: a test's spawner answers as `opencode run`, not as a server.
+    const launch = this.spawner === scopedHostSpawner && opencodeStandbyEnabled()
+      ? opencodeStandbyKey(req, cwd, session !== null) : undefined
+    // A waiting server holds no executor slot (opencode-native-start.ts parks it). Once every slot is taken the
+    // waiting servers stop all the same, so a busy host does not also keep idle OpenCode processes: this turn may
+    // still use the server that waited for it.
+    const free = freeRunnerSlots()
+    const standby = launch === undefined ? undefined : await this.standbys.claim(launch, signal)
+    if (free < 1) void this.standbys.close()
+    const claimed = standby !== undefined && await this.readyStandby(standby, req, signal)
+    // The next turn's server, which needs an executor slot of its own. A turn on a server starts it at once. A turn on
+    // its own `opencode run` starts it once that runner has printed its first event: two OpenCode processes opening
+    // a new database together can fail with "database is locked" (Sandbox gate sandbox-c9085d0ce9b085a4e270f225951c8ebd).
+    let armNext = launch === undefined ? undefined : this.standbyStarter(launch, req, outputCap)
+    if (standby !== undefined && claimed) {
+      if (free >= 1) armNext?.()
+      yield* this.runStandbyTurn(standby, req, prompt, cwd, outputCap, signal, watch)
+      return
+    }
+
     const provisioned = provisionProfileWorkspace(
       req,
       session,
@@ -429,7 +464,6 @@ export class OpencodeBackend implements NativeSessionBackend {
           ...(spawned.effectiveNativeStore && { effective_native_store: spawned.effectiveNativeStore }),
         }
       }
-      let internalSessionId: string | undefined
       const stderr = new BoundedDiagnosticBuffer()
       child.stderr?.on('data', (b) => { stderr.append(b) })
       if (spawnErrorMessage) {
@@ -454,20 +488,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       if (!stdinResult.ok) {
         throw new BackendError(`opencode stdin write failed: ${stdinResult.error}`, 'upstream')
       }
-      let sawError: BackendFailureReason | null = null
-      let emittedContent = false
-      let emittedToolCall = false
-      // The turn ended because the provider stopped a completion at the output cap.
-      let sawNativeLength = false
-      const modelObservations = new OpencodeModelObservations()
-      // Calls already reported at their start, so their finished part carries only the outcome.
-      const startedTools = new Set<string>()
-      let toolSession: string | null = null
-      // Steps yield their own usage as they finish; a non-step usage event is the fallback only for a stream with no step receipt.
-      let billedOutputTokens = 0
-      let sawStepUsage = false
-      let sawTerminal = false
-      let fallbackUsage: UsageReceipt | undefined
+      const reader = new OpencodeTurnReader(watch, outputCap)
       const progressIntervalMs = Math.max(10, Number(process.env.OPENCODE_PROGRESS_MS ?? 30_000))
 
       for await (const next of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
@@ -487,166 +508,43 @@ export class OpencodeBackend implements NativeSessionBackend {
         if (!line.trim()) continue
         let ev: Record<string, unknown>
         try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
-
-        const type = String(ev.type ?? '')
-        if (type === OPENCODE_MODEL_SIGNAL) {
-          // The plugin sees all sessions. It cannot select the session this run owns.
-          const model = modelObservations.observe(ev, internalSessionId)
-          if (model) yield { provider_models: [model] }
-          continue
+        if (armNext) {
+          const start = armNext
+          armNext = undefined
+          if (freeRunnerSlots() >= 1) start()
         }
 
-        // opencode emits a mix of event types. Session id comes early
-        // on a session.created / session.started event, or as a top
-        // level session field on many events.
-        const sessId = pickSessionId(ev)
-        if (sessId && !internalSessionId) {
-          internalSessionId = sessId
-          watch.nativeSessionId = sessId
-          yield { internal_session_id: internalSessionId }
-        }
-
-        if (type === RETRY_SIGNAL_TYPE) {
-          const refusal = longRetryWait(ev)
-          if (refusal === null) continue
-          // The process is still asleep in its retry; the `finally` below stops it.
-          yield { ...terminalOutcome('opencode', refusal, emittedToolCall), internal_session_id: internalSessionId }
-          return
-        }
-        if (type === TOOL_START_SIGNAL_TYPE) {
-          // The plugin sees every session's parts; `run` prints only its own session's, so a
-          // subagent's tool would open a call that no finished part ever closes. The first start
-          // can precede `run`'s first event, and it is the run's own: a subagent's tool starts
-          // only inside a root tool that started before it.
-          toolSession ??= internalSessionId ?? (typeof ev.partSession === 'string' ? ev.partSession : null)
-          if (ev.partSession !== toolSession) continue
-          const started = extractToolUse(ev)
-          if (started && !startedTools.has(started.id)) {
-            startedTools.add(started.id)
-            watch.openTools.set(started.id, started.name)
-            yield { tool_calls: [started] }
-            emittedToolCall = true
-          }
-          continue
-        }
-        // Every step ends on a receipt; the turn's last one gives a reason other than `tool-calls`.
-        let stepReason: unknown
-        if (isStepReceipt(ev)) {
-          const model = modelObservations.observe(ev, internalSessionId)
-          if (model) yield { provider_models: [model] }
-          stepReason = (ev.part as { reason?: unknown } | undefined)?.reason
-          if (stepReason !== 'tool-calls') sawTerminal = true
-          // The provider stopped the completion at the request's output cap.
-          if (stepReason === 'length') sawNativeLength = true
-        }
-        const eventUsage = extractUsage(ev, outputCap !== null && isStepReceipt(ev))
-        if (eventUsage && !isStepReceipt(ev)) fallbackUsage = eventUsage
-        else if (eventUsage) {
-          sawStepUsage = true
-          if (eventUsage.output_tokens !== undefined) billedOutputTokens += eventUsage.output_tokens
-          yield { usage: { ...eventUsage, model_call: true, model_requests: 1 } }
-          if (outputCap) {
-            // The output-budget plugin asks each call for only the remaining
-            // allowance, so receipts normally land at or below the cap. This cut
-            // is the backstop for spend the plugin cannot see, and the stop for
-            // a continuation whose budget is already gone: the run ends
-            // truncated here — never a `stop` success above the cap (#138).
-            // The `finally` below terminates the process tree.
-            if (billedOutputTokens > outputCap.cap || (billedOutputTokens === outputCap.cap && stepReason === 'tool-calls')) {
-              yield { finish_reason: 'length', internal_session_id: internalSessionId }
-              return
-            }
-          }
-        }
-        if (type === 'error' || ev.error) {
-          // When the event carries no message field, surface the raw event instead of the
-          // constant string 'opencode error'. That constant reached run ledgers verbatim:
-          // measured 2026-08-19 in discovery-lab, four director rounds died across two lines
-          // with 'bridgeExecutor: bridge stream error: opencode: opencode error' as their
-          // ONLY recorded cause, and the retry ladder burned ~48 minutes per round against a
-          // failure nobody could read. An error the operator cannot see is one nobody fixes.
-          // `data.message` FIRST, because that is where opencode actually puts it. Every error
-          // in its SDK is a NamedError, `{ name, data: { message, ... } }`, and there is no
-          // top-level `error.message` on any of them. opencode's own reader agrees:
-          //   function b(j){ if(j.data?.message) return j.data.message
-          //                  if(j.message) return j.message
-          //                  if(j.name) return j.name
-          //                  return "unknown error" }
-          // Reading only `error.message` therefore missed EVERY error, and the raw-event
-          // fallback below fired on all of them — 16 of them in this host's bridge logs, each
-          // one a readable provider message rendered as an unreadable JSON dump truncated at
-          // 400 chars, which is where `data` was being cut off.
-          const errorObject = ev.error as { message?: unknown; name?: unknown; data?: { message?: unknown; statusCode?: unknown } } | undefined
-          // opencode's APIError states the provider's HTTP status as `data.statusCode`. Without it a
-          // provider's 429 ("Rate limit reached for requests", "Usage limit reached") reached
-          // agent-runtime as bare prose, was classed a transient fault, and was retried every few
-          // seconds instead of paused: magnetar-rust-20261017c ended 636 driver attempts that way.
-          const status = providerStatus(errorObject?.data?.statusCode)
-          sawError = {
-            message: String(
-              ev.message ??
-                errorObject?.data?.message ??
-                errorObject?.message ??
-                errorObject?.name ??
-                `opencode error event without a message: ${JSON.stringify(ev).slice(0, 400)}`,
-            ),
-            type: 'upstream',
-            ...(status === undefined ? {} : { status }),
-          }
-          continue
-        }
-
-        // Reasoning rides `part.text` too, so it must be claimed before `extractText` would
-        // yield it as assistant content.
-        if (type === 'reasoning') {
-          const reasoning = extractText(ev)
-          if (reasoning) yield { reasoning }
-          continue
-        }
-        const text = extractText(ev)
-        if (text) {
-          const assistant = (type === 'text' && ev.role !== 'user') ||
-            (['message', 'message.completed'].includes(type) && ev.role === 'assistant')
-          yield { content: text, ...(assistant ? { final_text: text } : {}) }
-          emittedContent = true
-        }
-        const toolCall = extractToolUse(ev)
-        // `run` prints a tool part only once it has finished. A call the plugin reported at its
-        // start gets only its outcome here; one it missed is reported whole, call and outcome.
-        if (toolCall && !startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; emittedToolCall = true }
-        const toolResult = extractToolResult(ev)
-        if (toolResult) { watch.openTools.delete(toolResult.id); yield { tool_results: [toolResult] } }
-
+        if (yield* reader.read(ev)) return
       }
 
       const closed = await waitForHarnessExit(spawned)
       // A signal the bridge did not send, before the turn's last step finished: the runner was killed.
       // A wrapper that does not exec opencode (opencode-isolated runs it under `timeout`) reports that as exit 128+n.
       const killed = closed.signal ?? (closed.code !== null && closed.code > 128 ? `exit ${closed.code}` : null)
-      if (!sawTerminal && killed) watch.exit = killed
+      if (!reader.sawTerminal && killed) watch.exit = killed
       // Each step's usage already went out as its own model call; a run that printed no step receipts reports its total.
-      if (!sawStepUsage && fallbackUsage) {
-        yield { usage: fallbackUsage }
+      if (!reader.sawStepUsage && reader.fallbackUsage) {
+        yield { usage: reader.fallbackUsage }
       }
 
       if (signal.aborted) {
-        yield { finish_reason: 'error', internal_session_id: internalSessionId }
+        yield { finish_reason: 'error', internal_session_id: reader.internalSessionId }
         return
       }
       // Ended through the delta envelope, not a throw, so the provider's status reaches the caller.
-      if (sawError) {
-        yield { ...terminalOutcome('opencode', sawError, emittedToolCall), internal_session_id: internalSessionId }
+      if (reader.sawError) {
+        yield { ...terminalOutcome('opencode', reader.sawError, reader.emittedToolCall), internal_session_id: reader.internalSessionId }
         return
       }
       await assertSuccessfulHarnessExit(spawned, 'opencode', () => stderr.render())
-      if (!emittedContent && !emittedToolCall) {
+      if (!reader.emittedContent && !reader.emittedToolCall) {
         throw new BackendError(`opencode produced no stream output: ${stderr.render(300)}`, 'upstream')
       }
       yield {
         // A provider that stopped the completion at the cap ends the turn truncated,
         // whatever tool calls completed earlier in it.
-        finish_reason: sawNativeLength ? 'length' : emittedToolCall ? 'tool_calls' : 'stop',
-        internal_session_id: internalSessionId,
+        finish_reason: reader.sawNativeLength ? 'length' : reader.emittedToolCall ? 'tool_calls' : 'stop',
+        internal_session_id: reader.internalSessionId,
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
@@ -666,11 +564,388 @@ export class OpencodeBackend implements NativeSessionBackend {
     }
   }
 
+  /**
+   * What starts the server the next turn of this launch will claim, from a copy of the request with no prompt. It
+   * gets what `runRunner` gives a fresh `opencode run`: the signals plugin, the output-cap plugin and flag, the run
+   * timeout, and (in `startOpencodeNativeSession`) its own private config directory, MCP config and plugin package.
+   */
+  private standbyStarter(launch: string, req: ChatRequest, outputCap: OpencodeOutputTokenCap | null): (() => void) | undefined {
+    // Before the health probe has read OpenCode's version its plugin package may not be installed, and a server
+    // would wait on OpenCode's own install of it (opencode-plugin-deps.ts).
+    const version = this.installedVersion
+    if (version === undefined) return undefined
+    const timeoutSeconds = String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000))
+    // Copied now, before this turn's own launch writes to the request. It takes a free executor slot or none: it
+    // never queues ahead of a turn.
+    const copy: ChatRequest = { ...opencodeStandbyRequest(req), acquireDeadlineMs: 1 }
+    // The server outlives this turn, so it is not this turn's process: started inside the turn's run capture, the
+    // turn's answer waited until the unclaimed server was stopped (300 s, Sandbox gate
+    // sandbox-d19ecba13f3aa62ccdaeedde377a50ce). The turn that claims it publishes it as its runner.
+    return () => this.standbys.arm(launch, (signal) => outsideRunCapture(async () => await new Promise<void>((resolve) => setImmediate(resolve)).then(() => startOpencodeNativeSession({
+      bin: this.opts.bin,
+      spawner: this.spawner,
+      jailEnv: this.opts.jailEnv,
+      version,
+      standby: {
+        env: {
+          OPENCODE_RUN_TIMEOUT_SECONDS: timeoutSeconds,
+          ...(outputCap ? { [OUTPUT_TOKEN_FLAG_ENV]: String(outputCap.cap) } : {}),
+        },
+        prepareConfigDir: (configDir) => {
+          installSignals(configDir)
+          if (outputCap && configDir !== undefined) installOutputCapPlugin(configDir, outputCap.cap)
+        },
+      },
+    }, copy, null, signal))))
+  }
+
+  /**
+   * Make a claimed server this turn's runner, or stop it and answer false so the turn starts `opencode run`. The turn
+   * first takes the executor slot `opencode run` would take (the server waited without one): it waits its deadline
+   * and is refused as a spawn is, and it never shares a slot with another turn. A server that stopped while it waited
+   * cannot take a slot or open a session.
+   */
+  private async readyStandby(standby: OpencodeStandbySession, req: ChatRequest, signal: AbortSignal): Promise<boolean> {
+    try {
+      await standby.executorSlot?.resume(req.acquireDeadlineMs, signal)
+    } catch (error) {
+      await standby.close().catch(() => {})
+      if (signal.aborted || error instanceof ExecutorSaturatedError) throw error
+      return false
+    }
+    return await standby.openSession().then(() => true, async () => await standby.close().then(() => false, () => false))
+  }
+
+  /**
+   * One stateless turn on the server started for it. The server is this turn's own runner: it is recorded, read,
+   * cancelled and stopped as `opencode run` is, and its events pass through the same reader.
+   */
+  private async *runStandbyTurn(
+    standby: OpencodeStandbySession,
+    req: ChatRequest,
+    prompt: string,
+    cwd: string | undefined,
+    outputCap: OpencodeOutputTokenCap | null,
+    signal: AbortSignal,
+    watch: RunnerWatch,
+  ): AsyncIterable<ChatDelta> {
+    const reader = new OpencodeTurnReader(watch, outputCap)
+    const sessionID = standby.providerSessionId()
+    try {
+      // The receipt of the profile this server was started with, which is this request's own.
+      if (standby.receipt) req.profile_materialization_receipt = standby.receipt
+      if (standby.runner.pid !== undefined) {
+        watch.pid = standby.runner.pid
+        yield runnerDelta(this.name, standby.runner.pid, standby.runner, req.mode ?? 'byob', cwd, req)
+      }
+      if (sessionID) {
+        reader.internalSessionId = sessionID
+        watch.nativeSessionId = sessionID
+        yield { internal_session_id: sessionID }
+      }
+      const progressIntervalMs = Math.max(10, Number(process.env.OPENCODE_PROGRESS_MS ?? 30_000))
+      const shapes = standbyRunEvents()
+      try {
+        for await (const next of quietProgress(standby.turn(prompt, signal, req.toolChoice) as AsyncIterable<Record<string, unknown>>, progressIntervalMs)) {
+          if ('elapsedMs' in next) {
+            yield { keepalive: { source: 'opencode', elapsedMs: next.elapsedMs } }
+            continue
+          }
+          const event = next.event
+          if (event.type === OPENCODE_TURN_SETTLED) break
+          // `opencode run` answers a permission request with a refusal; so does this turn.
+          const asked = (event.properties as { id?: unknown } | undefined)?.id
+          if (event.type === 'permission.asked' && typeof asked === 'string') {
+            await standby.respondToNativeInteraction(asked, { value: 'reject' }).catch(() => {})
+            continue
+          }
+          for (const ev of shapes(event)) if (yield* reader.read(ev)) return
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          // A server that died before the turn's last step is an interrupted runner, as an `opencode run` killed
+          // mid-turn is: what it showed goes on `watch`, and `chatContinuing` continues the turn once in the same
+          // OpenCode session (`opencode run -s`, which reads the store this server wrote) when it ended by a signal
+          // and its scope was proven empty.
+          if (standby.isClosed() && !reader.sawTerminal) {
+            watch.drained = await standby.close().then(() => true, () => false) && standby.runner.scope !== undefined
+            const killed = await standby.killedBy(STANDBY_EXIT_WAIT_MS)
+            if (killed) watch.exit = killed
+          }
+          throw error instanceof BackendError ? error : new BackendError(
+            `opencode server stopped during the turn: ${error instanceof Error ? error.message : String(error)}`, 'upstream', error)
+        }
+      }
+      // Each step's usage already went out as its own model call; a turn with no step receipt reports its total.
+      if (!reader.sawStepUsage && reader.fallbackUsage) yield { usage: reader.fallbackUsage }
+      if (signal.aborted) {
+        yield { finish_reason: 'error', internal_session_id: reader.internalSessionId }
+        return
+      }
+      if (reader.sawError) {
+        yield { ...terminalOutcome('opencode', reader.sawError, reader.emittedToolCall), internal_session_id: reader.internalSessionId }
+        return
+      }
+      if (!reader.emittedContent && !reader.emittedToolCall) throw new BackendError('opencode produced no stream output', 'upstream')
+      yield {
+        finish_reason: reader.sawNativeLength ? 'length' : reader.emittedToolCall ? 'tool_calls' : 'stop',
+        internal_session_id: reader.internalSessionId,
+      }
+    } finally {
+      // Stops the process, then removes its private config directory and MCP config and frees its executor slot.
+      await standby.close().catch(() => {})
+    }
+  }
+
   private flattenPrompt(messages: ChatRequest['messages']): string {
     if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
     return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 
+}
+
+/** Runner slots free for work no caller is waiting on: none while a turn queues for one. */
+function freeRunnerSlots(): number {
+  const scoped = scopedHostExecutorSnapshot()
+  const host = hostExecutorSnapshot()
+  if (scoped.queued > 0 || host.queued > 0) return 0
+  return Math.min(scoped.max - scoped.in_flight, scoped.bulk_max - scoped.bulk_in_flight,
+    host.max === 0 ? Number.POSITIVE_INFINITY : host.max - host.in_flight)
+}
+
+/**
+ * A standby server's event as the lines `opencode run --format json --thinking` prints for it (opencode 1.19.6,
+ * cli/cmd/run.ts): a finished text or reasoning part, a finished tool part, each step's start and receipt, and a
+ * session error. The signals plugin prints to the server's stdout, which carries no order against this stream, so
+ * its three lines are made here from the same bus events the plugin reads. A user message's parts are not output.
+ */
+function standbyRunEvents(): (event: Record<string, unknown>) => Record<string, unknown>[] {
+  const userMessages = new Set<string>()
+  const printed = new Set<string>()
+  const once = (key: string): boolean => !printed.has(key) && printed.add(key).has(key)
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+  return (event) => {
+    const props = record(event.properties) ?? {}
+    if (event.type === 'message.updated') {
+      const info = record(props.info)
+      if (info?.role === 'user' && typeof info.id === 'string') userMessages.add(info.id)
+      if (info?.role !== 'assistant' || info.error) return []
+      return [{ type: OPENCODE_MODEL_SIGNAL, sessionID: info.sessionID, messageID: info.id, providerID: info.providerID, modelID: info.modelID }]
+    }
+    if (event.type === 'session.status') {
+      const status = record(props.status)
+      if (status?.type !== 'retry') return []
+      return [{ type: RETRY_SIGNAL_TYPE, sessionID: props.sessionID, attempt: status.attempt, message: status.message, next: status.next, timestamp: Date.now() }]
+    }
+    if (event.type === 'session.error') {
+      return props.error ? [{ type: 'error', timestamp: Date.now(), sessionID: props.sessionID, error: props.error }] : []
+    }
+    const part = record(props.part)
+    if (event.type !== 'message.part.updated' || !part || typeof part.id !== 'string') return []
+    if (typeof part.messageID === 'string' && userMessages.has(part.messageID)) return []
+    const line = (type: string): Record<string, unknown> => ({ type, timestamp: Date.now(), sessionID: part.sessionID, part })
+    if (part.type === 'tool') {
+      const state = record(part.state)
+      const lines: Record<string, unknown>[] = []
+      if (state?.status === 'running' && once(`start ${part.id}`)) {
+        lines.push({ type: TOOL_START_SIGNAL_TYPE, partSession: part.sessionID, timestamp: Date.now(),
+          part: { type: 'tool', id: part.id, callID: part.callID, tool: part.tool, state: { status: 'running', input: state.input } } })
+      }
+      if ((state?.status === 'completed' || state?.status === 'error') && once(`tool ${part.id}`)) lines.push(line('tool_use'))
+      return lines
+    }
+    if (part.type === 'step-start') return once(`step ${part.id}`) ? [line('step_start')] : []
+    if (part.type === 'step-finish') return once(`step ${part.id}`) ? [line('step_finish')] : []
+    if ((part.type === 'text' || part.type === 'reasoning') && record(part.time)?.end !== undefined) {
+      return once(`text ${part.id}`) ? [line(part.type)] : []
+    }
+    return []
+  }
+}
+
+/** A source's items, with a mark each time it has been quiet for `intervalMs`, as `readProcessLines` marks stdout. */
+async function* quietProgress<T>(source: AsyncIterable<T>, intervalMs: number): AsyncGenerator<{ event: T } | { elapsedMs: number }> {
+  const iterator = source[Symbol.asyncIterator]()
+  let quietSince = Date.now()
+  let pending = iterator.next()
+  try {
+    while (true) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const quiet = new Promise<'quiet'>((resolve) => { timer = setTimeout(() => resolve('quiet'), intervalMs) })
+      const next = await Promise.race([pending, quiet])
+      clearTimeout(timer)
+      if (next === 'quiet') {
+        yield { elapsedMs: Date.now() - quietSince }
+        continue
+      }
+      if (next.done) return
+      quietSince = Date.now()
+      pending = iterator.next()
+      yield { event: next.value }
+    }
+  } finally {
+    // The source ends when its server closes; a read still waiting then settles on its own.
+    pending.catch(() => {})
+    void iterator.return?.().catch(() => {})
+  }
+}
+
+/**
+ * One turn's reading of the runner's events. `opencode run --format json` prints them on stdout; a standby server
+ * (opencode-standby.ts) sends the same parts on its event stream, and `standbyRunEvents` gives them these shapes.
+ */
+class OpencodeTurnReader {
+  internalSessionId: string | undefined
+  sawError: BackendFailureReason | null = null
+  emittedContent = false
+  emittedToolCall = false
+  /** The turn ended because the provider stopped a completion at the output cap. */
+  sawNativeLength = false
+  /** Steps yield their own usage as they finish; a non-step usage event is the fallback only for a stream with no step receipt. */
+  sawStepUsage = false
+  sawTerminal = false
+  fallbackUsage: UsageReceipt | undefined
+  private readonly modelObservations = new OpencodeModelObservations()
+  /** Calls already reported at their start, so their finished part carries only the outcome. */
+  private readonly startedTools = new Set<string>()
+  private toolSession: string | null = null
+  private billedOutputTokens = 0
+
+  constructor(private readonly watch: RunnerWatch, private readonly outputCap: OpencodeOutputTokenCap | null) {}
+
+  /** One event's deltas. Returns true when the turn ends at this event; the caller then stops the runner. */
+  *read(ev: Record<string, unknown>): Generator<ChatDelta, boolean> {
+    const type = String(ev.type ?? '')
+    if (type === OPENCODE_MODEL_SIGNAL) {
+      // The plugin sees all sessions. It cannot select the session this run owns.
+      const model = this.modelObservations.observe(ev, this.internalSessionId)
+      if (model) yield { provider_models: [model] }
+      return false
+    }
+
+    // opencode emits a mix of event types. Session id comes early
+    // on a session.created / session.started event, or as a top
+    // level session field on many events.
+    const sessId = pickSessionId(ev)
+    if (sessId && !this.internalSessionId) {
+      this.internalSessionId = sessId
+      this.watch.nativeSessionId = sessId
+      yield { internal_session_id: this.internalSessionId }
+    }
+
+    if (type === RETRY_SIGNAL_TYPE) {
+      const refusal = longRetryWait(ev)
+      if (refusal === null) return false
+      // The process is still asleep in its retry; the caller's `finally` stops it.
+      yield { ...terminalOutcome('opencode', refusal, this.emittedToolCall), internal_session_id: this.internalSessionId }
+      return true
+    }
+    if (type === TOOL_START_SIGNAL_TYPE) {
+      // The plugin sees every session's parts; `run` prints only its own session's, so a
+      // subagent's tool would open a call that no finished part ever closes. The first start
+      // can precede `run`'s first event, and it is the run's own: a subagent's tool starts
+      // only inside a root tool that started before it.
+      this.toolSession ??= this.internalSessionId ?? (typeof ev.partSession === 'string' ? ev.partSession : null)
+      if (ev.partSession !== this.toolSession) return false
+      const started = extractToolUse(ev)
+      if (started && !this.startedTools.has(started.id)) {
+        this.startedTools.add(started.id)
+        this.watch.openTools.set(started.id, started.name)
+        yield { tool_calls: [started] }
+        this.emittedToolCall = true
+      }
+      return false
+    }
+    // Every step ends on a receipt; the turn's last one gives a reason other than `tool-calls`.
+    let stepReason: unknown
+    if (isStepReceipt(ev)) {
+      const model = this.modelObservations.observe(ev, this.internalSessionId)
+      if (model) yield { provider_models: [model] }
+      stepReason = (ev.part as { reason?: unknown } | undefined)?.reason
+      if (stepReason !== 'tool-calls') this.sawTerminal = true
+      // The provider stopped the completion at the request's output cap.
+      if (stepReason === 'length') this.sawNativeLength = true
+    }
+    const eventUsage = extractUsage(ev, this.outputCap !== null && isStepReceipt(ev))
+    if (eventUsage && !isStepReceipt(ev)) this.fallbackUsage = eventUsage
+    else if (eventUsage) {
+      this.sawStepUsage = true
+      if (eventUsage.output_tokens !== undefined) this.billedOutputTokens += eventUsage.output_tokens
+      yield { usage: { ...eventUsage, model_call: true, model_requests: 1 } }
+      if (this.outputCap) {
+        // The output-budget plugin asks each call for only the remaining
+        // allowance, so receipts normally land at or below the cap. This cut
+        // is the backstop for spend the plugin cannot see, and the stop for
+        // a continuation whose budget is already gone: the run ends
+        // truncated here — never a `stop` success above the cap (#138).
+        // The caller's `finally` terminates the process tree.
+        if (this.billedOutputTokens > this.outputCap.cap || (this.billedOutputTokens === this.outputCap.cap && stepReason === 'tool-calls')) {
+          yield { finish_reason: 'length', internal_session_id: this.internalSessionId }
+          return true
+        }
+      }
+    }
+    if (type === 'error' || ev.error) {
+      // When the event carries no message field, surface the raw event instead of the
+      // constant string 'opencode error'. That constant reached run ledgers verbatim:
+      // measured 2026-08-19 in discovery-lab, four director rounds died across two lines
+      // with 'bridgeExecutor: bridge stream error: opencode: opencode error' as their
+      // ONLY recorded cause, and the retry ladder burned ~48 minutes per round against a
+      // failure nobody could read. An error the operator cannot see is one nobody fixes.
+      // `data.message` FIRST, because that is where opencode actually puts it. Every error
+      // in its SDK is a NamedError, `{ name, data: { message, ... } }`, and there is no
+      // top-level `error.message` on any of them. opencode's own reader agrees:
+      //   function b(j){ if(j.data?.message) return j.data.message
+      //                  if(j.message) return j.message
+      //                  if(j.name) return j.name
+      //                  return "unknown error" }
+      // Reading only `error.message` therefore missed EVERY error, and the raw-event
+      // fallback below fired on all of them — 16 of them in this host's bridge logs, each
+      // one a readable provider message rendered as an unreadable JSON dump truncated at
+      // 400 chars, which is where `data` was being cut off.
+      const errorObject = ev.error as { message?: unknown; name?: unknown; data?: { message?: unknown; statusCode?: unknown } } | undefined
+      // opencode's APIError states the provider's HTTP status as `data.statusCode`. Without it a
+      // provider's 429 ("Rate limit reached for requests", "Usage limit reached") reached
+      // agent-runtime as bare prose, was classed a transient fault, and was retried every few
+      // seconds instead of paused: magnetar-rust-20261017c ended 636 driver attempts that way.
+      const status = providerStatus(errorObject?.data?.statusCode)
+      this.sawError = {
+        message: String(
+          ev.message ??
+            errorObject?.data?.message ??
+            errorObject?.message ??
+            errorObject?.name ??
+            `opencode error event without a message: ${JSON.stringify(ev).slice(0, 400)}`,
+        ),
+        type: 'upstream',
+        ...(status === undefined ? {} : { status }),
+      }
+      return false
+    }
+
+    // Reasoning rides `part.text` too, so it must be claimed before `extractText` would
+    // yield it as assistant content.
+    if (type === 'reasoning') {
+      const reasoning = extractText(ev)
+      if (reasoning) yield { reasoning }
+      return false
+    }
+    const text = extractText(ev)
+    if (text) {
+      const assistant = (type === 'text' && ev.role !== 'user') ||
+        (['message', 'message.completed'].includes(type) && ev.role === 'assistant')
+      yield { content: text, ...(assistant ? { final_text: text } : {}) }
+      this.emittedContent = true
+    }
+    const toolCall = extractToolUse(ev)
+    // `run` prints a tool part only once it has finished. A call the plugin reported at its
+    // start gets only its outcome here; one it missed is reported whole, call and outcome.
+    if (toolCall && !this.startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; this.emittedToolCall = true }
+    const toolResult = extractToolResult(ev)
+    if (toolResult) { this.watch.openTools.delete(toolResult.id); yield { tool_results: [toolResult] } }
+    return false
+  }
 }
 
 /**

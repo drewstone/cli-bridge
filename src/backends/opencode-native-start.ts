@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
-import type { ChatRequest, NativeSession } from './types.js'
+import type { ChatRequest } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
 import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec } from './opencode.js'
@@ -14,7 +14,7 @@ import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
+import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
@@ -25,6 +25,8 @@ import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-codi
 import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
+/** Read by the shim: stop the server when the Bridge's end of its stdin closes. */
+const SERVE_SOCKET_FOLLOW_STDIN_ENV = 'OPENCODE_SERVE_SOCKET_FOLLOW_STDIN'
 
 export interface OpencodeNativeStartOptions {
   bin: string
@@ -32,6 +34,24 @@ export interface OpencodeNativeStartOptions {
   jailEnv?: NodeJS.ProcessEnv
   /** The installed OpenCode's version, so its plugin package can be in place before it starts. */
   version?: string
+  /** Start a server for one stateless turn that has not arrived yet (opencode-standby.ts). */
+  standby?: OpencodeStandbyLaunch
+}
+
+/** What a one-shot `opencode run` launch has that a retained session's does not. */
+export interface OpencodeStandbyLaunch {
+  /** The turn's own environment: its output cap and its run timeout. */
+  env: NodeJS.ProcessEnv
+  /** Writes the turn's plugins into its private config directory. */
+  prepareConfigDir(configDir: string | undefined): void
+}
+
+/** A started server with its process and profile receipt, as the turn that claims it publishes them. */
+export type OpencodeStandbySession = OpencodeNativeSession & {
+  readonly runner: { readonly pid: number | undefined; readonly scope?: string }
+  /** Parked while the server waits; absent on an executor that has no slots to park. */
+  readonly executorSlot?: ExecutorSlot
+  readonly receipt?: ChatRequest['profile_materialization_receipt']
 }
 
 /**
@@ -43,7 +63,7 @@ export async function startOpencodeNativeSession(
   req: ChatRequest,
   session: SessionRecord | null,
   signal?: AbortSignal,
-): Promise<NativeSession> {
+): Promise<OpencodeStandbySession> {
   const outputSchema = agentOutputSchema.optional().parse(req.providerOptions?.outputSchema)
   assertModeSupported('opencode', req.mode ?? 'byob', ['byob'],
     'opencode hosted-safe requires a verified per-provider tool-disable flag path')
@@ -51,7 +71,8 @@ export async function startOpencodeNativeSession(
   const model = spec ? opencodeModelRef(spec) : null
   const cwd = resolveSpawnerCwd(options.spawner, req.cwd ?? session?.cwd ?? undefined)
   // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
-  req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
+  // A standby copies a turn the route already resolved to no jail.
+  if (!options.standby) req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
   const profile = resolveAgentProfile(req, session) as { permissions?: Record<string, unknown>; tools?: Record<string, boolean> } | null
 
@@ -70,6 +91,7 @@ export async function startOpencodeNativeSession(
     const provisioned = provisionProfileWorkspace(req, session, 'opencode', cwd,
       profileExecutionIdentity(req, session, 'opencode', variant))
     if (provisioned.cleanup) cleanups.push(() => provisioned.cleanup?.())
+    options.standby?.prepareConfigDir(provisioned.env.OPENCODE_CONFIG_DIR)
     // opencode's plan carries launch flags only for an `--agent` binding cli-bridge never asks for; `serve` takes none.
     if (provisioned.flags.length > 0) {
       throw new BackendError(`opencode serve cannot apply profile launch flags: ${provisioned.flags.join(' ')}`, 'capability_denied')
@@ -94,15 +116,22 @@ export async function startOpencodeNativeSession(
       ...provisioned.env,
       ...opencodeDatabaseEnv(req, session),
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
+      ...options.standby?.env,
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
+      // The server stops with the Bridge: no run record names a server no turn has claimed.
+      ...(options.standby ? { [SERVE_SOCKET_FOLLOW_STDIN_ENV]: '1' } : {}),
     }
     pinProtectedOpenCodeTurn(req, spec, env)
     // An optional control may exceed the host's environment limit even when the normal session fits.
     let textOnlyAgent: string | BackendError
-    try { textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env, provisioned.opencodePrimaryAgentFile) }
+    // A one-shot turn's config carries the text-only agent only when the turn asks for it.
+    if (options.standby && req.toolChoice !== 'none') {
+      textOnlyAgent = new BackendError('this opencode turn was started without the text-only agent', 'upstream')
+    } else try { textOnlyAgent = overlayOpencodeTextOnlyToolSurface(env, provisioned.opencodePrimaryAgentFile) }
     catch (error) {
-      if (!(error instanceof BackendError)) throw error
+      // The one-shot launch refuses a text-only turn it cannot bind; so does its standby.
+      if (options.standby || !(error instanceof BackendError)) throw error
       textOnlyAgent = error
     }
     const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
@@ -116,6 +145,7 @@ export async function startOpencodeNativeSession(
     spawned = await options.spawner(process.execPath, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...(options.standby ? { nativeStore: 'opencode' as const } : {}),
       envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS,
       cwd,
       env: codingPlan?.env ?? env,
@@ -125,6 +155,10 @@ export async function startOpencodeNativeSession(
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
     })
+    // A server waiting for its turn holds no executor slot: it never keeps one from another backend's turn or a
+    // retained session. The turn that claims it takes a slot again before its prompt goes out (`executorSlot.resume`).
+    const executorSlot = options.standby ? spawned.slot : undefined
+    executorSlot?.park()
     const spawnError = spawned.spawnError?.()
     if (spawnError || !spawned.child.stdout)
       throw new BackendError('opencode serve failed to start with a stdout pipe', 'upstream', spawnError)
@@ -139,15 +173,23 @@ export async function startOpencodeNativeSession(
       resumeSessionId: session?.internalId || null,
       cleanup,
     })
+    const runner = { pid: spawned.child.pid, ...(spawned.scope ? { scope: spawned.scope } : {}) }
     spawned = null
     sessionOwnsFiles = true
     try {
-      await native.start(signal)
+      if (options.standby) {
+        // The session is created when a turn claims the server, so an unclaimed one leaves no session behind.
+        await native.connect(signal)
+        await native.warm()
+      } else await native.start(signal)
     } catch (error) {
       await native.close().catch(() => {})
       throw error
     }
     return Object.assign(native, {
+      runner,
+      ...(executorSlot ? { executorSlot } : {}),
+      ...(provisioned.receipt ? { receipt: provisioned.receipt } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
         await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)

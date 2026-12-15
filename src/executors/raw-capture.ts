@@ -172,6 +172,15 @@ function trackChild(scope: CaptureScope, child: ChildProcess, captureId: string,
   scope.pending.push(pending)
 }
 
+/**
+ * Run `start` as no run's work: a process it spawns is not captured with the current run, and the run does not wait
+ * for it to end. For a process started on a run's behalf that outlives it, such as an OpenCode server started for
+ * the next turn (opencode-standby.ts).
+ */
+export function outsideRunCapture<T>(start: () => T): T {
+  return scopes.exit(start)
+}
+
 /** All shared executors use this spawn seam; harness adapters do not select capture behavior. */
 export function spawnCaptured(command: string, args: readonly string[], options: SpawnOptions): ChildProcess {
   const scope = scopes.getStore()
