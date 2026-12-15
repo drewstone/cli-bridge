@@ -523,6 +523,8 @@ describe('auth preservation', () => {
     expect(await readFile(join(destination, 'live-run.json'), 'utf8')).toBe('still in use')
   })
 
+  // The 24 seeds of a 40-directory tree run one after another by design: about 0.8 s on an idle
+  // host and over 5 s, vitest's default limit, on a gate host at load 38.
   it('serializes concurrent seedAuthIntoJail into the same jail root', async () => {
     // Measured failure: multi-seat paper graphs wrap several OpenCode seats into
     // one shared `.agent-home`; concurrent recursive `cp` raced mkdir of
@@ -550,7 +552,7 @@ describe('auth preservation', () => {
     expect(await readFile(join(root, '.config', 'opencode', 'plugins', 'p0', 'index.js'), 'utf8')).toBe(
       'export default 0\n',
     )
-  })
+  }, 60_000)
 
   it('removes dead-process Pi config copies without touching a live process copy', async () => {
     const projectDir = await tempDirectory()
