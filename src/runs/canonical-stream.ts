@@ -10,7 +10,7 @@
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 import type { RunReplayLog } from './replay-log.js'
-import type { CanonicalEventInput, CanonicalEventListener, RunStatus, SeqCanonicalEvent } from './types.js'
+import type { CanonicalEventInput, CanonicalEventListener, RunStatus } from './types.js'
 
 export interface CanonicalStreamHost {
   /** The run's own abort signal; only explicit cancellation raises it. */
@@ -47,14 +47,6 @@ export class CanonicalRunStream {
 
   subscribe(listener: CanonicalEventListener): () => void {
     return this.log.subscribeCanonical(listener)
-  }
-
-  assertCursor(afterSeq: number): void {
-    this.log.assertCanonicalReplayCursor(afterSeq)
-  }
-
-  attach(afterSeq: number, readerSignal?: AbortSignal): AsyncGenerator<SeqCanonicalEvent> {
-    return this.log.attachCanonical(afterSeq, readerSignal)
   }
 
   /** True once a commit failed and the run's outcome can no longer be proven. */

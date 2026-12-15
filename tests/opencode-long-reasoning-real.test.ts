@@ -7,9 +7,14 @@
  * ended at least 50 s behind, and drained its backlog without giving I/O a turn: Braid got no event for 45 s, every
  * status read missed its 15 s deadline for 61 s, and the run was recorded as unknown.
  *
+ * With that fixed, the same Braid rerun's freecad-impeller Bridge ran out of its 2 GB heap on one 156 KB reasoning
+ * part. It held every one of its 15,654 events with its own copy of the whole text, so its memory grew as the events
+ * times the text.
+ *
  * Here the scripted model streams one long reasoning part. Its server and the client run on a worker thread, so they
- * keep their own pace however busy the Bridge's thread is. Status reads must answer within a few seconds, and the run's
- * event stream must stay within a few seconds of the model.
+ * keep their own pace however busy the Bridge's thread is. Status reads must answer within a few seconds, the run's
+ * event stream must stay within a few seconds of the model, and the heap the run leaves behind must stay a bound that
+ * does not grow with the event count.
  *
  * Real Bridge, real OpenCode. Skipped when the binary is absent, and by `CLI_BRIDGE_SKIP_REAL_OPENCODE=1`. Measured
  * against opencode 1.19.6.
@@ -17,6 +22,8 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getHeapStatistics, setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { Worker } from 'node:worker_threads'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
@@ -31,6 +38,18 @@ const STREAM = { total: 200_000, piece: 30, perTick: 3, tickMs: 20 }
 /** How long a status read or the event stream may trail. Each was over 15 s in the trial. */
 const ANSWER_MS = 3_000
 const LAG_MS = 5_000
+/** What the finished run may leave on the heap: a few copies of a 200,000-character part and the delta replay window,
+ * against several hundred MB when every event kept its own copy. */
+const HEAP_MB = 128
+
+setFlagsFromString('--expose-gc')
+const gc = runInNewContext('gc') as () => void
+/** The Bridge thread's live heap, in MB, after full collections. */
+const liveHeapMb = (): number => {
+  gc()
+  gc()
+  return getHeapStatistics().used_heap_size / 2 ** 20
+}
 
 /** The scripted model and the client, on their own thread. */
 const WORKER = String.raw`
@@ -203,7 +222,7 @@ describe.skipIf(!ENABLED)('a retained opencode turn with a long reasoning part',
     rmSync(scratch, { recursive: true, force: true })
   })
 
-  it('answers status reads and keeps its event stream near the model while the part streams', async () => {
+  it('answers status reads, keeps its event stream near the model and its heap bounded while the part streams', async () => {
     const id = 'long-part'
     const runId = `${id}-run`
     const created = await call('/v1/sessions', { id, model: `opencode/${PROVIDER}/m`, cwd,
@@ -212,15 +231,23 @@ describe.skipIf(!ENABLED)('a retained opencode turn with a long reasoning part',
     const posted = await call(`/v1/sessions/${id}/turns`, { run_id: runId, execution_id: runId, turn_id: `${runId}-turn`,
       message: 'Plan the coastal survey. LONG-REASONING', interactions: { permission: true } })
     expect(posted.ok, await posted.text()).toBe(true)
+    const before = liveHeapMb()
+    let peakMb = 0
+    const sampler = setInterval(() => { peakMb = Math.max(peakMb, getHeapStatistics().used_heap_size / 2 ** 20) }, 250)
     const report = next('report') as Promise<unknown> as Promise<Report>
     worker.postMessage({ type: 'probe', bridge: bridge.url, key: KEY, runId })
     const result = await report
+    clearInterval(sampler)
+    // The run is over and its session still open, as a client that reads the outcome would leave it.
+    const retainedMb = liveHeapMb() - before
     await call(`/v1/sessions/${id}/close`, {})
-    console.info(`[long-reasoning] ${JSON.stringify(result)}`)
+    console.info(`[long-reasoning] ${JSON.stringify({ ...result, heap: { beforeMb: Math.round(before), peakMb: Math.round(peakMb),
+      retainedMb: Math.round(retainedMb) } })}`)
     expect(result.stream.terminal).toBe('completed')
     // OpenCode may trim the finished part's trailing space.
     expect(result.stream.lastLength).toBeGreaterThanOrEqual(STREAM.total - STREAM.piece)
     expect(result.status.maxMs, 'the slowest status read, ms').toBeLessThan(ANSWER_MS)
     expect(result.stream.maxLagMs, 'how far the event stream trailed the model, ms').toBeLessThan(LAG_MS)
+    expect(retainedMb, 'heap the finished run left behind, MB').toBeLessThan(HEAP_MB)
   }, 300_000)
 })

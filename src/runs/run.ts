@@ -28,7 +28,6 @@ import type {
   NativeRunCapture,
   RunState,
   RunStatus,
-  SeqCanonicalEvent,
   SeqDelta,
 } from './types.js'
 
@@ -266,14 +265,6 @@ export class Run {
 
   subscribeCanonical(listener: CanonicalEventListener): () => void {
     return this.canonical.subscribe(listener)
-  }
-
-  assertCanonicalReplayCursor(afterSeq: number): void {
-    this.canonical.assertCursor(afterSeq)
-  }
-
-  async *attachCanonical(afterSeq = 0, readerSignal?: AbortSignal): AsyncGenerator<SeqCanonicalEvent> {
-    yield* this.canonical.attach(afterSeq, readerSignal)
   }
 
   /** Consume one canonical event source to a terminal status, exactly once. */
