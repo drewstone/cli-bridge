@@ -2392,6 +2392,13 @@ describe('retained Agent Interface sessions', () => {
     expect(fixture.store.findEffectUnknownInteraction(runId, 'auto-deny-unknown', interactionId)).toMatchObject({
       phase: 'effect_unknown',
     })
+    await waitFor(() => fixture!.runs.get(runId)?.snapshot().terminal === true)
+    expect(fixture.runs.get(runId)?.snapshot()).toMatchObject({ status: 'error', terminal: true })
+    expect(fixture.store.retainedEventsAfter('auto-deny-unknown').at(-1)?.envelope.event).toMatchObject({
+      type: 'status',
+      status: 'failed',
+      detail: expect.stringContaining('response effect was not proven'),
+    })
     expect(native.effectCount).toBe(1)
     expect(native.responseCalls).toBe(1)
   })
