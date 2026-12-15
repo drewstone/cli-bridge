@@ -4,7 +4,7 @@ import { preparePrivateMcp, type PrivateRunRedactionObserver } from './private-m
 import { captureTerminalNativeFamily } from './executors/native-capture.js'
 import { createHostServiceBindings } from './host-services.js'
 import { hostRequestJail } from './jail/host-request.js'
-import type { NativeSessionBackend } from './backends/types.js'
+import type { NativeSessionBackend, RetainedJournalBinding } from './backends/types.js'
 /**
  * cli-bridge server entry — Hono on Node.
  *
@@ -135,6 +135,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   }
   // An embedded host may redact after job cleanup, so its redactors live until close: one per run, unbounded by design.
   const issuedRedactors = new Set<ReturnType<typeof privateCopyRedactor>>()
+  const observedJournals = new Map<string, RetainedJournalBinding>()
   const nativeRedactionEpoch = randomUUID()
   const jailBackend = config.jailBackend ?? 'bwrap'
   const hostServices = createHostServiceBindings(Boolean(config.bearer), quiet, jailBackend)
@@ -153,7 +154,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   extras.shutdownHooks.push(async () => {
     for (const { redactor, authority } of nativeRedactors.values()) { redactor.close(); authority.clear() }
     for (const redactor of issuedRedactors) redactor.close()
-    nativeRedactors.clear(); latestRunOf.clear(); issuedRedactors.clear()
+    nativeRedactors.clear(); latestRunOf.clear(); issuedRedactors.clear(); observedJournals.clear()
   })
   const durableWriter = config.asyncDurableWrites ? new DurableRunWriter(config.dataDir) : null
   if (durableWriter) {
@@ -242,6 +243,13 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
   const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
     rawCaptureDir: config.rawCaptureDir,
+    observeJournal: onRunRedaction && ((binding, values) => {
+      const redactor = privateCopyRedactor(values)
+      issuedRedactors.add(redactor)
+      const { runId, requestDigest, sessionId, profileDigest, cwd } = binding
+      onRunRedaction(Object.freeze({ runId, requestDigest, sessionId, profileDigest, cwd, redact: redactor.redact }))
+      observedJournals.set(sessionId, binding)
+    }),
     prepareNativeCoordination: (request, backend) => {
       request.jailSpec = hostRequestJail(request, backend, jailEnv)
       return hostServices.prepareCoordination(request, backend, true)
@@ -284,7 +292,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   const models = mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe,
     bins: Object.fromEntries(localHarnesses.map(([name, harness]) => [harness, config[`${name}Bin`]])),
     seats: () => detectLocalSeats({ config, cwd }) })
-  mountSessions(app, { sessions, retained })
+  mountSessions(app, { sessions, retained, observedJournals })
   mountRetainedSessions(app, retained, { includeSessionList: false })
   mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
   mountProfiles(app, { catalog }); mountResponses(app)

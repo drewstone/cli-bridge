@@ -72,7 +72,7 @@ export class ClaudeNativeSession implements NativeSession {
     readonly capabilities: AgentEnvironmentCapabilities,
     private readonly sessionId: string,
     private readonly ackTimeoutMs: number,
-    cleanup: () => void,
+    cleanup: () => void | Promise<void>,
     readonly outputSchemaDigest?: string,
     private readonly backgroundHoldMs = CLAUDE_BACKGROUND_HOLD_MS,
   ) {

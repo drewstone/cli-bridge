@@ -7,7 +7,8 @@ import {
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
 import { CLAUDE_BACKGROUND_HOLD_MS, ClaudeNativeSession } from './claude-native-session.js'
-import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend } from './types.js'
+import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend, RetainedLaunchCapture } from './types.js'
+import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { BackendError } from './types.js'
 import { admitNativeSubscription } from './profile-support.js'
 import { terminateSpawned } from '../executors/process-tree.js'
@@ -54,7 +55,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     }
   }
 
-  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
     const mode = req.mode ?? 'byob'
     assertModeSupported(this.name, mode, this.nativeModes)
     const schema = agentOutputSchema.optional().parse(req.providerOptions?.outputSchema)
@@ -64,20 +65,25 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     const launch = this.retainedLaunch(req, session, cwd, mode, schemaArg)
     let spawned: Awaited<ReturnType<Spawner>> | null = null
+    let capture: ReturnType<typeof retainedNativeCapture> | undefined
+    const cleanup = async () => { try { await capture?.close() } finally { launch.cleanup() } }
     try {
       const { args, env, providerSessionId } = launch
       const invocation = { env, args, flags: args, cwd: cwd ?? process.cwd(), model: req.model,
         executor: this.spawner.executionEnvironment }
       await admitNativeSubscription(req, invocation)
       req.subscriptionAdmission?.require()
-      spawned = await this.spawnRetained(req, args, env, cwd, signal)
+      if (evidence && req.jailSpec && cwd && !session?.internalId && this.name === 'claude-code')
+        capture = retainedNativeCapture(evidence, req, cwd, 'claude-code', this.spawner, [])
+      spawned = await this.spawnRetained(req, args, env, cwd, signal, capture?.spawn)
       const spawnError = spawned.spawnError?.()
       if (spawnError || !spawned.child.stdin || !spawned.child.stdout)
         throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
       const native = new ClaudeNativeSession(spawned, this.nativeCapabilities(), providerSessionId,
         this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : 0,
-        launch.cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema), this.backgroundHoldMs)
+        cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema), this.backgroundHoldMs)
       return Object.assign(native, {
+        ...(capture && { captureTurn: capture.bind(native) }),
         ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
         // A later turn reuses this process, so it re-presents the launch that was admitted.
         async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
@@ -88,7 +94,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     } catch (error) {
       try {
         if (spawned) await terminateSpawned(spawned).finally(() => spawned?.release())
-      } finally { launch.cleanup() }
+      } finally { await cleanup() }
       throw error
     }
   }
@@ -140,8 +146,9 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     }
   }
 
-  private async spawnRetained(req: ChatRequest, args: string[], env: NodeJS.ProcessEnv, cwd: string | undefined, signal?: AbortSignal) {
-    return await this.spawner(this.bin, args, {
+  private async spawnRetained(req: ChatRequest, args: string[], env: NodeJS.ProcessEnv, cwd: string | undefined, signal?: AbortSignal,
+    spawn: (...args: Parameters<Spawner>) => ReturnType<Spawner> = this.spawner) {
+    return await spawn(this.bin, args, {
       ...(this.name === 'claude-code' ? { nativeStore: 'claude-code' as const } : {}),
       signal, stdio: ['pipe', 'pipe', 'pipe'], cwd, env,
       ...(req.session_id ? { sessionId: req.session_id } : {}),
