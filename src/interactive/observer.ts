@@ -11,21 +11,15 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readdir, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { stat } from 'node:fs/promises'
 import { RuntimeEventEnvelopeSchema, type RuntimeEventEnvelope, type StreamEvent, type ToolState } from '@tangle-network/agent-interface'
 import {
-  claudeCodeRefForFile,
-  codexRefForFile,
-  opencodeSessionsInStore,
-  piRefForFile,
   readerFor,
   type HarnessSession,
   type SessionRef,
   type SessionToolCall,
 } from '@tangle-network/harness-sessions'
-import type { InteractiveRunner } from './launch.js'
+import { locateRecord, type RecordIdentity } from './native-record.js'
 
 export const WAITING = 'waiting-for-input'
 const POLL_MS = 500
@@ -35,8 +29,6 @@ const SETTLE_MS = 1_500
 const QUIET_MS = 3_000
 const CONTENT_CHARS = 60_000
 const RETAINED_EVENTS = 20_000
-/** A record made this long before the terminal started can still be this session's (clock and write skew). */
-const START_SLACK_MS = 2_000
 
 type Phase = 'starting' | 'fresh' | 'processing' | 'dialog' | 'idle'
 const PHASE_EVENT: Record<Phase, StreamEvent> = {
@@ -47,14 +39,8 @@ const PHASE_EVENT: Record<Phase, StreamEvent> = {
   idle: { type: 'status', status: 'completed', detail: WAITING },
 }
 
-export interface ObserverInput {
+export interface ObserverInput extends RecordIdentity {
   runId: string
-  runner: InteractiveRunner
-  cwd: string
-  startedAtMs: number
-  /** Set when the runner was told which session id to use. */
-  nativeSessionId?: string
-  env: NodeJS.ProcessEnv
   /** When the terminal last wrote anything. */
   lastOutputAt: () => number
 }
@@ -80,11 +66,16 @@ export class SessionObserver {
   private timer: NodeJS.Timeout | undefined
   private working: Promise<void> = Promise.resolve()
   private ended = false
+  private unavailableRecord = false
 
   constructor(private readonly input: ObserverInput) {}
 
   start(): void {
     this.setPhase('starting')
+    if (!this.input.nativeSessionId) {
+      this.unavailable('The runner did not provide a native session ID.')
+      return
+    }
     this.timer = setInterval(() => { this.working = this.working.then(() => this.poll()).catch(() => {}) }, POLL_MS)
     this.timer.unref()
   }
@@ -146,22 +137,47 @@ export class SessionObserver {
     }
   }
 
+  private unavailable(reason: string): void {
+    this.unavailableRecord = true
+    clearInterval(this.timer)
+    this.record = null
+    this.session = null
+    this.append('observer-unavailable', {
+      type: 'warning', code: 'observer-unavailable',
+      message: `${reason} Follow ${this.input.runner} in the terminal.`,
+    }, undefined)
+  }
+
   private async poll(final = false): Promise<void> {
+    if (this.unavailableRecord) return
     this.polls += 1
-    if (!this.record) this.record = await this.locate()
+    if (!this.record && (final || this.polls % 4 === 1)) {
+      const found = await locateRecord(this.input)
+      if (found === 'ambiguous') {
+        this.unavailable('Multiple records match this native session ID.')
+        return
+      }
+      this.record = found
+    }
     if (this.record) {
       const stamp = await fileStamp(this.record)
       if (stamp !== this.stamp || final) {
         if (stamp !== this.stamp) this.stampChangedAt = Date.now()
         this.stamp = stamp
         try {
-          this.session = await readerFor(this.input.runner).read(this.record)
-          this.emitRecord(this.session, final)
+          const session = await readerFor(this.input.runner).read(this.record)
+          if (session.nativeSessionId !== this.input.nativeSessionId) {
+            this.unavailable('The record belongs to a different native session.')
+            return
+          }
+          this.session = session
+          this.emitRecord(session, final)
         } catch {
           // A record caught between two writes; the next change re-reads it whole.
         }
       }
     }
+    if (final && !this.session) this.unavailable('The runner left no readable record for this native session ID.')
     if (!final) this.setPhase(this.currentPhase())
   }
 
@@ -310,65 +326,6 @@ export class SessionObserver {
   private wake(): void {
     for (const waker of [...this.wakers]) waker()
   }
-
-  /** Find this session's record without walking the user's whole store. */
-  private async locate(): Promise<SessionRef | null> {
-    const { runner, env, startedAtMs, nativeSessionId } = this.input
-    const home = env.HOME ?? homedir()
-    const cwd = await realpath(this.input.cwd).catch(() => this.input.cwd)
-    const since = startedAtMs - START_SLACK_MS
-    if (runner === 'claude-code') {
-      if (!nativeSessionId) return null
-      const projects = join(env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'projects')
-      const direct = join(projects, cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${nativeSessionId}.jsonl`)
-      if (await exists(direct)) return claudeCodeRefForFile(direct)
-      // The project folder name is Claude Code's to choose; look for the file by its exact name now and then.
-      if (this.polls % 10 !== 0) return null
-      for (const project of await recentEntries(projects, since)) {
-        const path = join(project, `${nativeSessionId}.jsonl`)
-        if (await exists(path)) return claudeCodeRefForFile(path)
-      }
-      return null
-    }
-    if (runner === 'opencode') {
-      const store = join(env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'opencode', 'opencode.db')
-      if (!(await exists(store))) return null
-      const sessions = await opencodeSessionsInStore(store, home, { cwd, sinceMs: since }).catch(() => [])
-      return oldest(sessions.filter((ref) => ref.cwd === cwd))
-    }
-    // These runners name their own record. Only a file born after the terminal started can be it, so
-    // other sessions writing to the same store are never opened.
-    if (this.polls % 4 !== 1) return null
-    const candidates: string[] = []
-    if (runner === 'codex') {
-      const root = join(env.CODEX_HOME ?? join(home, '.codex'), 'sessions')
-      for (const day of new Set([localDay(startedAtMs), localDay(Date.now())])) {
-        candidates.push(...await recentEntries(join(root, day), since, { suffix: '.jsonl', born: true }))
-      }
-    } else {
-      const root = join(env.PI_CODING_AGENT_DIR ?? join(home, '.pi', 'agent'), 'sessions')
-      for (const project of await recentEntries(root, since)) {
-        candidates.push(...await recentEntries(project, since, { suffix: '.jsonl', born: true }))
-      }
-    }
-    const refs: SessionRef[] = []
-    for (const path of candidates) {
-      try {
-        const ref = runner === 'codex' ? codexRefForFile(path) : piRefForFile(path)
-        const session = await readerFor(runner).read(ref)
-        const started = session.startedAt ? Date.parse(session.startedAt) : Number.NaN
-        if (session.cwd === cwd && !(started < since)) refs.push({ ...ref, mtimeMs: Number.isNaN(started) ? ref.mtimeMs : started })
-      } catch {
-        // Not a session record yet.
-      }
-    }
-    return oldest(refs)
-  }
-}
-
-/** The first record made after the terminal started is the terminal's own. */
-function oldest(refs: SessionRef[]): SessionRef | null {
-  return [...refs].sort((a, b) => a.mtimeMs - b.mtimeMs)[0] ?? null
 }
 
 function toolState(call: SessionToolCall): ToolState {
@@ -405,39 +362,9 @@ function boundedId(value: string): string {
   return `id:${createHash('sha256').update(value).digest('hex')}`
 }
 
-async function exists(path: string): Promise<boolean> {
-  return stat(path).then(() => true, () => false)
-}
-
 /** Size and time of every file of the record: any write changes it. */
 async function fileStamp(ref: SessionRef): Promise<string> {
   const files = ref.format.startsWith('opencode') ? [ref.path, `${ref.path}-wal`] : ref.files.length > 0 ? ref.files : [ref.path]
   const parts = await Promise.all(files.map((file) => stat(file).then((info) => `${info.size}:${info.mtimeMs}`, () => 'absent')))
   return parts.join('|')
-}
-
-/**
- * Entries of one directory changed since `sinceMs`, oldest first; with `born`, only those created
- * since then. One level, never a walk.
- */
-async function recentEntries(directory: string, sinceMs: number, options: { suffix?: string; born?: boolean } = {}): Promise<string[]> {
-  const names = await readdir(directory).catch(() => [] as string[])
-  const found: Array<{ path: string; at: number }> = []
-  for (const name of names) {
-    if (!name.endsWith(options.suffix ?? '')) continue
-    const path = join(directory, name)
-    const info = await stat(path).catch(() => null)
-    if (!info) continue
-    // A filesystem with no creation time reports zero; the change time then decides.
-    const at = options.born && info.birthtimeMs > 0 ? info.birthtimeMs : info.mtimeMs
-    if (at >= sinceMs) found.push({ path, at })
-  }
-  return found.sort((a, b) => a.at - b.at).map((entry) => entry.path)
-}
-
-/** Codex files a rollout under the local calendar day it started. */
-function localDay(ms: number): string {
-  const date = new Date(ms)
-  const two = (value: number): string => String(value).padStart(2, '0')
-  return join(String(date.getFullYear()), two(date.getMonth() + 1), two(date.getDate()))
 }

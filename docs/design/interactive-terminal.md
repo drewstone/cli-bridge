@@ -55,8 +55,9 @@ Errors use the sidecar's error envelope `{ success:false, error:{ code, message 
 The body is `exactAgentInteractiveSessionStart`-valid: `run` (an `AgentExactRunControlRef` from
 `agentInteractiveSessionRunRef`), `profile` with `harness` set, `requestedProfileDigest`, and optional
 `initialPrompt`, `cwd`, `cols`, `rows`. The Bridge launches the runner's bare binary in a pseudo-terminal the Bridge
-process owns, the way the sidecar launcher does (`interactive-harness-launch.ts`): `claude [prompt]`,
-`codex [prompt]`, `pi [prompt]`, `opencode [--prompt p]`. Harness names are the canonical ones: `claude-code`, `codex`,
+process owns. Claude Code and Pi get a fresh `--session-id <uuid>` per process. Pi requires the
+[exact session ID option](https://github.com/earendil-works/pi/blob/cd32f7725fdbddbaecdff5b1e68491563394e0ca/packages/coding-agent/src/cli/args.ts#L302) included in the Bridge installer.
+Codex and OpenCode start with their usual `codex [prompt]` and `opencode [--prompt p]` commands. Harness names are the canonical ones: `claude-code`, `codex`,
 `pi`, `opencode`.
 
 - The runner starts with the Bridge user's own home, config, login, skills, hooks, MCP servers and memory files. v1
@@ -141,8 +142,13 @@ The runner and its terminal belong to the Bridge process, not to any HTTP connec
 `receivedAt`, `event`), `id: <sequence>`, replay with `since` (inclusive) or `Last-Event-ID`. `event` is a member of
 the existing `StreamEvent` union and nothing else. The Bridge reads them from the runner's own session record with
 `@tangle-network/harness-sessions` (the Claude Code project transcript, the Codex rollout, the Pi session file, the
-OpenCode store), never from terminal bytes. The record is found by the terminal's working directory and start time,
-and bound once (`native.session.observed` is kept out of this public stream, as the contract requires).
+OpenCode store). Terminal bytes are separate. A record requires the runner's own session ID. The Bridge session
+name, cwd and creation time cannot identify that record, even when just one file exists. No native store paths
+or `native.session.observed` events appear in this stream.
+
+Claude Code and Pi accept a launch ID. The current bare Codex and OpenCode starts do not supply a verified
+native ID to the observer. In that case the stream reports `observer-unavailable` once and the process exit
+when it happens. Keep the PTY open for live activity. This preserves normal history and all terminal controls.
 
 | What happened | Event |
 |---|---|
@@ -152,6 +158,7 @@ and bound once (`native.session.observed` is kept out of this public stream, as 
 | a tool call ends | the same part id, state `completed` or `error` with output |
 | one model call's tokens | `raw` with `event: { type:"usage", usage:{ inputTokens, outputTokens, ... }, usageMode:"delta", data }`, the shape the Bridge's retained sessions already emit. A call the provider refused emits none |
 | a model call fails (a usage limit, an expired login) | `warning` with `code: "turn-error"` and the runner's message |
+| no verified native ID, duplicate records, or an ID mismatch | `warning` with `code: "observer-unavailable"` |
 | the runner has started | `status` `started`, then `started` with `detail: "waiting-for-input"` while it idles before its first turn |
 | a turn begins | `status` `processing` |
 | the runner waits for the user between turns | `status` `completed`, `detail: "waiting-for-input"` |
@@ -170,12 +177,18 @@ Usage is per model call and additive (`usageMode: "delta"`).
 
 ## Limits
 
-- The observer binds to the first session record the runner opens. After the runner starts a new record in the same
+- The observer binds to the launch ID. After the runner starts a new record in the same
   terminal (`/clear`, `/new`), the terminal keeps working and the observer stays on the old record.
 - Subagents are not reported as `child-task` events. Their tool calls appear as the parent's tool parts.
 - A slash command the runner handles locally, with no model turn, writes no user message to most records, so the
   observer does not report it.
 - Sessions live in the Bridge's memory. A Bridge restart ends them.
 - The observer finds the runner's record through the Bridge's own environment (`HOME`, `CODEX_HOME`,
-  `PI_CODING_AGENT_DIR`, `XDG_DATA_HOME`). A launcher that moves the runner's store without the Bridge knowing leaves
-  the terminal working and the observer with status events only.
+  `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `XDG_DATA_HOME`, `OPENCODE_DB`). A launcher
+  that moves a record elsewhere can leave the terminal working without transcript updates.
+
+Replay actual CLI records against the observer with
+`pnpm exec tsx scripts/verify-interactive-records.ts`. The verifier checks the captured file digests, including
+two Pi sessions from the same directory. Pass a local copy of the SDK's `packages/harness-sessions/test/fixtures`
+directory as its first argument for offline use. The proof exercises exact record lookup, replay, missing and
+contradictory evidence. It makes no model calls.
