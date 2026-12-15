@@ -146,6 +146,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     maxLifetimeMs: parseEnvNonNegativeInt('BRIDGE_RUN_MAX_LIFETIME_MS', 0),
   })
   extras.shutdownHooks.push(async () => await runs.shutdown())
+  extras.shutdownHooks.push(async () => { for (const backend of registry.all()) await backend.close?.() })
   extras.shutdownHooks.push(async () => hostServices.close())
   extras.shutdownHooks.push(async () => {
     for (const { redactor, authority } of nativeRedactors.values()) { redactor.close(); authority.clear() }
