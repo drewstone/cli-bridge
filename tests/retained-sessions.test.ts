@@ -1843,7 +1843,7 @@ describe('retained Agent Interface sessions', () => {
     expect(fixture.store.getRetained('oversized-body')).toBeNull()
   })
 
-  it('admits the full analyst message when its JSON envelope exceeds the ordinary text field bound', async () => {
+  it('admits the full analyst message and identifies an oversized copy in the profile', async () => {
     const backend = new FakeNativeBackend()
     fixture = setup(backend)
     const emptyEnvelope = JSON.stringify({ messages: [{ role: 'user', content: '' }] })
@@ -1852,6 +1852,23 @@ describe('retained Agent Interface sessions', () => {
     })
     expect(message.length).toBe(20_321)
     expect(message.length).toBeGreaterThan(RETAINED_MAX_TEXT_LENGTH)
+    const refused = await fixture.app.request('/v1/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: 'long-analyst-message',
+        model: 'pi/test',
+        agent_profile: { prompt: { instructions: [message] } },
+      }),
+    })
+    expect(refused.status).toBe(400)
+    expect(await json(refused)).toMatchObject({
+      error: {
+        type: 'invalid_request_error',
+        message: `"agent_profile.prompt.instructions[0]" exceeds ${RETAINED_MAX_TEXT_LENGTH} characters. Send task text in the turn's message field.`,
+      },
+    })
+    expect(backend.requests).toHaveLength(0)
+    expect(fixture.store.getRetained('long-analyst-message')).toBeNull()
     const created = await fixture.app.request('/v1/sessions', {
       method: 'POST',
       body: JSON.stringify({ id: 'long-analyst-message', model: 'pi/test' }),

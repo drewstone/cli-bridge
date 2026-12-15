@@ -273,40 +273,52 @@ export function snapshotRetainedAgentProfile(value: unknown): AgentProfile {
 }
 
 export function isBoundedJsonValue(value: unknown): boolean {
-  const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }]
+  return retainedJsonProblem(value) === undefined
+}
+
+/** Only callers reporting a field name need the traversal path. Never echo the rejected value. */
+export function retainedJsonProblem(value: unknown, path?: KeyPath): string | undefined {
+  const invalid = 'value exceeds retained request bounds'
+  const pending: Array<{ value: unknown; depth: number; path?: KeyPath }> = [{ value, depth: 0, path }]
   const seen = new Set<object>()
   let nodes = 0
   while (pending.length > 0) {
     const item = pending.pop()!
     nodes += 1
-    if (nodes > RETAINED_MAX_JSON_NODES || item.depth > RETAINED_MAX_JSON_DEPTH) return false
+    if (nodes > RETAINED_MAX_JSON_NODES || item.depth > RETAINED_MAX_JSON_DEPTH) return invalid
     if (item.value === null || typeof item.value === 'boolean' || typeof item.value === 'number') {
-      if (typeof item.value === 'number' && !Number.isFinite(item.value)) return false
+      if (typeof item.value === 'number' && !Number.isFinite(item.value)) return invalid
       continue
     }
     if (typeof item.value === 'string') {
-      if (item.value.length > RETAINED_MAX_TEXT_LENGTH) return false
+      if (item.value.length > RETAINED_MAX_TEXT_LENGTH) {
+        return item.path
+          ? `${keyPathText(item.path)} exceeds ${RETAINED_MAX_TEXT_LENGTH} characters. Send task text in the turn's message field.`
+          : invalid
+      }
       continue
     }
-    if (typeof item.value !== 'object' || seen.has(item.value)) return false
+    if (typeof item.value !== 'object' || seen.has(item.value)) return invalid
     seen.add(item.value)
     if (Array.isArray(item.value)) {
-      if (item.value.length > RETAINED_MAX_JSON_ARRAY_LENGTH) return false
-      for (const child of item.value) pending.push({ value: child, depth: item.depth + 1 })
+      if (item.value.length > RETAINED_MAX_JSON_ARRAY_LENGTH) return invalid
+      for (const [index, child] of item.value.entries()) {
+        pending.push({ value: child, depth: item.depth + 1, path: item.path && [...item.path, index] })
+      }
       continue
     }
     const entries = Object.entries(item.value)
-    if (entries.length > RETAINED_MAX_JSON_MAP_ENTRIES) return false
+    if (entries.length > RETAINED_MAX_JSON_MAP_ENTRIES) return invalid
     for (const [key, child] of entries) {
-      if (key.length > 512) return false
-      pending.push({ value: child, depth: item.depth + 1 })
+      if (key.length > 512) return invalid
+      pending.push({ value: child, depth: item.depth + 1, path: item.path && [...item.path, key] })
     }
   }
   try {
     const serialized = JSON.stringify(value)
-    return serialized !== undefined && new TextEncoder().encode(serialized).byteLength <= 1_048_576
+    return serialized !== undefined && new TextEncoder().encode(serialized).byteLength <= 1_048_576 ? undefined : invalid
   } catch {
-    return false
+    return invalid
   }
 }
 
