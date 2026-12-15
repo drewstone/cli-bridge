@@ -241,12 +241,13 @@ export class OpencodeBackend implements NativeSessionBackend {
    * session whose launch matches a server started before it (`prestartSession`) takes that server, so its first
    * prompt does not wait for OpenCode to start and load.
    */
-  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal,
+    capture?: import('./types.js').RetainedLaunchCapture): Promise<NativeSession> {
     const launch = this.newSessionLaunch(req, session)
     const prestarted = launch === undefined ? undefined : await this.claimSessionServer(launch, req, signal)
     // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
     const native = prestarted ?? await startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner,
-      jailEnv: this.opts.jailEnv, version: this.installedVersion }, req, session, signal)
+      jailEnv: this.opts.jailEnv, version: this.installedVersion, capture }, req, session, signal)
     if (launch !== undefined) {
       // A caller that opened one session of this launch opens the next one the same way (Braid opens one per task).
       // Started now, after this session's server has opened OpenCode's database, the next session's server is

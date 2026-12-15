@@ -134,6 +134,8 @@ export class OpencodeNativeSession implements NativeSession {
   }
 
   providerSessionId(): string | null { return this.sessionID }
+  /** Only a fully consumed turn can name its committed native message boundary. */
+  get capturedMessageId(): string | null { return this.turnState ? null : this.lastMessageId }
   isClosed(): boolean { return this.life.closed }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }

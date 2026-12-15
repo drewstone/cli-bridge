@@ -79,7 +79,7 @@ export async function openCodeCodingPlanLaunch(req: ChatRequest, model: string |
         vendorHosts: spec.vendorHosts?.filter((host) => !providerHost(host)),
         passThroughHosts: spec.passThroughHosts?.filter((host) => !providerHost(host)),
         hostLoopbackPorts: [...(spec.hostLoopbackPorts ?? []), Number(new URL(proxy.localBaseUrl).port)] },
-      close: proxy.close,
+      scopedApiKey: proxy.scopedApiKey, close: proxy.close,
     }
   } catch (error) {
     await proxy.close()

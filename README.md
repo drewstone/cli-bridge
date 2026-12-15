@@ -1531,13 +1531,18 @@ Known admitted custom-MCP values, Hub grants and runtime coordination bearers
 are filtered before parsing or retaining process bytes. Other output can still
 be sensitive. The bridge exposes no download endpoint for these private files.
 
-For Linux host-jailed Claude Code and Codex one-shot runs, the same producer
+For Linux host-jailed Claude Code, Codex and OpenCode one-shot runs, the same producer
 captures the exact native family after its child closes and before releasing
 private grants. `RunSnapshot.nativeCapture` identifies the committed private
 manifest by path, digest and byte length, or explicitly names an unavailable
 capture. The existing durable run snapshot retains this reference across reader
 disconnect and Bridge restart. This does not reconstruct a native child after
 Bridge death.
+
+A retained, jailed OpenCode server stays alive between turns. Each turn commits
+a `snapshot` of its session family through the last observed native message.
+The process record has an observation time and a null exit time. The matching
+frame stream and process manifest record the actual exit when the server closes.
 
 The existing session row checkpoints nonsecret redaction history before a new
 native launch. When this Bridge cannot name every protected value a native

@@ -15,6 +15,7 @@
  */
 
 import type { SessionRecord } from '../sessions/store.js'
+import type { NativeRunCapture, RunSnapshot } from '../runs/types.js'
 import type { BridgeMode } from '../modes.js'
 import type { JailSpec } from '../jail/index.js'
 import type { EffectiveNativeStore } from '../jail/types.js'
@@ -786,6 +787,8 @@ export interface NativeSession {
   onClose(listener: (reason: Error) => void): () => void
   whenClosed(): Promise<void>
   providerSessionId(): string | null
+  /** Capture this turn before its terminal event, without closing the shared runner. */
+  captureTurn?(snapshot: RunSnapshot): Promise<NativeRunCapture>
   admitSubscription?(admission: NativeSubscriptionAdmission): Promise<void>
   turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown>
   /**
@@ -853,8 +856,12 @@ export interface NativeSessionBackend extends Backend {
     req: ChatRequest,
     session: SessionRecord | null,
     signal?: AbortSignal,
+    capture?: RetainedLaunchCapture,
   ): Promise<NativeSession>
 }
+
+/** Issued by the host after an exact retained admission. Never part of the request body. */
+export interface RetainedLaunchCapture { root: string; snapshot: RunSnapshot }
 
 /**
  * Prompt-side directive emitted when the caller requests

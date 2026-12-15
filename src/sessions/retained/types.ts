@@ -85,6 +85,7 @@ export interface RetainedSessionView {
 }
 
 export interface RetainedSessionServiceOptions {
+  rawCaptureDir?: string | null
   admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
   prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string) => Promise<() => void>
   /** The host jail a request runs under, for a runner read that takes no turn (the command list). */

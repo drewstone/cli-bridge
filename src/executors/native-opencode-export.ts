@@ -14,6 +14,7 @@ export async function exportBoundOpenCodeFamily(input: {
   relativeStore: string
   database: string
   nativeSessionId: string
+  messageId?: string
   nativeExecutable: string
   cwd: string
 }) {
@@ -40,7 +41,7 @@ export async function exportBoundOpenCodeFamily(input: {
     const sessions = await nativeStoreSessions(db, { harness: 'opencode' })
     const root = sessions.find((session) => session.nativeSessionId === nativeSessionId)
     if (!root || root.cwd !== cwd || root.parentNativeSessionId || sessions.length > bounds.maxFiles)
-      throw new Error('The OpenCode database does not match the closed native execution')
+      throw new Error('The OpenCode database does not match the native execution')
     const children = new Map<string, typeof sessions>()
     for (const session of sessions) {
       if (!/^[a-zA-Z0-9_-]+$/u.test(session.nativeSessionId)) throw new Error('Invalid OpenCode session identity')
@@ -76,6 +77,12 @@ export async function exportBoundOpenCodeFamily(input: {
         const [exitCode] = await once(childProcess, 'close')
         if (exitCode !== 0) throw new Error('The bounded OpenCode export did not complete')
         bytes = await readHeldSessionFile(handle, limit, signal)
+        // A live database and WAL can change between held reads. Refuse an export from an older turn.
+        if (id === nativeSessionId && input.messageId) {
+          const exported = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes))
+          if (exported.messages?.at(-1)?.info?.id !== input.messageId)
+            throw new Error('The OpenCode export does not reach the observed native message')
+        }
       } finally {
         try { await handle.close() }
         finally { await unlink(output) }

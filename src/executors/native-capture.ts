@@ -27,6 +27,16 @@ export interface NativeProcessTerminal {
   closedAt: string
 }
 
+/** A retained server is still running when it commits a turn. Only its owner records the later exit. */
+type LiveOpenCodeProcess = {
+  captureId: string
+  pid: number
+  exitCode: null
+  signal: null
+  closedAt: null
+  observedAt: string
+}
+
 export interface NativeCaptureInput {
   snapshot: RunSnapshot
   backend: string
@@ -35,8 +45,9 @@ export interface NativeCaptureInput {
   store?: EffectiveNativeStore
   nativeSessionIds: readonly string[]
   processIds: readonly string[]
-  processes: readonly NativeProcessTerminal[]
-  /** Existing process wrapper invokes this only after every spawned child has closed. */
+  processes: readonly NativeProcessTerminal[] | readonly [LiveOpenCodeProcess]
+  /** The last message observed on this turn's native stream. */
+  messageId?: string
   root: string
   opencodeExecutable?: string
   redact(bytes: Uint8Array): Uint8Array
@@ -72,6 +83,9 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
   if (harness !== 'codex' && harness !== 'claude-code' && harness !== 'opencode') return unavailable('unsupported-native-harness')
   if (process.platform !== 'linux') return unavailable('unsupported-descriptor-relative-host')
   const { store, snapshot } = input
+  const live = input.processes.some(process => process.closedAt === null)
+  if (live && (harness !== 'opencode' || !input.messageId || input.processes.length !== 1 ||
+    input.processes[0]?.captureId !== input.processIds[0])) return unavailable('native-execution-binding-unavailable')
   if (!input.cwd || !input.profileDigest || !snapshot.sessionId || input.nativeSessionIds.length !== 1 ||
     !input.processIds.length || input.processIds.length !== input.processes.length || !store || store.harness !== harness || store.basis !== 'host-jail') {
     return unavailable('native-execution-binding-unavailable')
@@ -102,7 +116,8 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     if (harness === 'opencode') {
       if (store.harness !== 'opencode' || !input.opencodeExecutable) return unavailable('native-execution-binding-unavailable')
       const exports = await exportBoundOpenCodeFamily({ home, uid, relativeStore, database: store.database,
-        nativeSessionId: input.nativeSessionIds[0]!, nativeExecutable: input.opencodeExecutable, cwd })
+        nativeSessionId: input.nativeSessionIds[0]!, nativeExecutable: input.opencodeExecutable, cwd,
+        messageId: input.messageId })
       for (const { bytes, ...entry } of exports) inventory.push({ ...entry, read: async () => bytes })
     } else {
       const directories = harness === 'codex' ? CODEX_HOME_RULE.sessionDirs : ['projects']
@@ -165,7 +180,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     const copy: NativeSessionCopy = {
       harness, format,
       executionId: snapshot.executionId ?? snapshot.id, attempt: 1, nativeSessionId: input.nativeSessionIds[0]!,
-      copy: 'settled', capturedAt: new Date().toISOString(),
+      copy: live ? 'snapshot' : 'settled', capturedAt: new Date().toISOString(),
       // Preserve an actual single-child receipt; multiple children have individual receipts below.
       process: input.processes.length === 1 ? { pid: input.processes[0]!.pid, exitedAt: input.processes[0]!.closedAt,
         exitCode: input.processes[0]!.exitCode, signal: input.processes[0]!.signal } : { pid: null, exitedAt: null, exitCode: null, signal: null },
@@ -178,6 +193,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
       bridge: { schema: 'cli-bridge.native-capture.v1', runId: snapshot.id, requestDigest: snapshot.requestDigest, sessionId: snapshot.sessionId,
         executionId: snapshot.executionId, provider: snapshot.provider, environmentId: snapshot.environmentId,
         profileDigest: input.profileDigest, cwd, nativeStore: store, processIds: input.processIds, processes: input.processes,
+        ...(input.messageId && { messageId: input.messageId }),
         familyVerified, files: provenance,
         family: family?.files.map((file) => ({ path: file.path, nativeSessionId: file.nativeSessionId, sha256: file.sha256, byteLength: file.byteLength })) ?? [] } }
     const bytes = Buffer.from(JSON.stringify(manifest) + '\n')

@@ -173,8 +173,7 @@ export class Run {
   }
 
   /**
-   * Producer commitment precedes the existing terminal snapshot transaction. The run's one raw-capture scope
-   * calls this once, after its children close; the terminal check is the only fence a second caller would need.
+   * Commit the turn's snapshot or the stopped process's copy before the terminal transaction.
    */
   setNativeCapture(capture: NativeRunCapture): void {
     if (this.isTerminal()) throw new Error('Native producer commitment is already closed')
