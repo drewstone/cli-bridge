@@ -89,6 +89,9 @@ export interface OpencodeBackendOptions {
   stateDir?: string
 }
 
+/** How long a standby turn whose server stopped waits to read how its process ended, once its scope is stopped. */
+const STANDBY_EXIT_WAIT_MS = 2_000
+
 /** The operator's proxy and trust roots, kept through the host sanitizer; these names are not request-controlled. */
 export const OPENCODE_ENV_PASSTHROUGH_KEYS: readonly string[] = ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']
 
@@ -659,8 +662,19 @@ export class OpencodeBackend implements NativeSessionBackend {
           for (const ev of shapes(event)) if (yield* reader.read(ev)) return
         }
       } catch (error) {
-        if (!signal.aborted) throw error instanceof BackendError ? error : new BackendError(
-          `opencode server stopped during the turn: ${error instanceof Error ? error.message : String(error)}`, 'upstream', error)
+        if (!signal.aborted) {
+          // A server that died before the turn's last step is an interrupted runner, as an `opencode run` killed
+          // mid-turn is: what it showed goes on `watch`, and `chatContinuing` continues the turn once in the same
+          // OpenCode session (`opencode run -s`, which reads the store this server wrote) when it ended by a signal
+          // and its scope was proven empty.
+          if (standby.isClosed() && !reader.sawTerminal) {
+            watch.drained = await standby.close().then(() => true, () => false) && standby.runner.scope !== undefined
+            const killed = await standby.killedBy(STANDBY_EXIT_WAIT_MS)
+            if (killed) watch.exit = killed
+          }
+          throw error instanceof BackendError ? error : new BackendError(
+            `opencode server stopped during the turn: ${error instanceof Error ? error.message : String(error)}`, 'upstream', error)
+        }
       }
       // Each step's usage already went out as its own model call; a turn with no step receipt reports its total.
       if (!reader.sawStepUsage && reader.fallbackUsage) yield { usage: reader.fallbackUsage }

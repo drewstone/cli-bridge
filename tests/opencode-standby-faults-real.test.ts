@@ -231,4 +231,27 @@ describe.skipIf(!ENABLED)('an opencode server started for the next stateless tur
     while (leftovers().length > 0 && Date.now() < gone) await pause(100)
     expect(leftovers()).toEqual([])
   }, 240_000)
+
+  it('continues a turn whose server died mid-turn, as an interrupted opencode run does', async () => {
+    const { bridge, turn } = await bridgeWith('death', 'key-death', 4)
+    try {
+      // An uncapped launch: a capped turn's continuation is refused for its unknown remaining budget, on either runner.
+      const first = await turn('Reply with exactly OK.')
+      expect(first.status, first.text).toBe(200)
+      await pause(Math.max(4_000, first.reachMs * 2))
+
+      const before = calls.length
+      const interrupted = await turn('KILL-HERE')
+      expect(killed, 'the scripted model found the runner that asked it').toBeDefined()
+      expect(interrupted.reachMs, `the turn reached the model after ${interrupted.reachMs} ms, so it ran on the waiting server; a turn that started OpenCode, after ${first.reachMs} ms`)
+        .toBeLessThan(first.reachMs / 2)
+      expect(interrupted.status, interrupted.text).toBe(200)
+      expect(JSON.parse(interrupted.text).choices[0].message.content).toContain('Resumed.')
+      // The continuation resumed the same OpenCode session: the history it sent carries the interrupted prompt.
+      const resumed = calls.slice(before + 1).find((entry) => entry.body.includes('CLI Bridge resumed your session'))
+      expect(resumed?.body).toContain('KILL-HERE')
+    } finally {
+      await bridge.close()
+    }
+  }, 240_000)
 })

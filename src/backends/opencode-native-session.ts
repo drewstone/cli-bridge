@@ -138,6 +138,27 @@ export class OpencodeNativeSession implements NativeSession {
   /** The runner process, for the record a turn publishes of it. */
   get pid(): number | undefined { return this.life.child.pid }
 
+  /**
+   * The signal that ended the server process, or `exit <n>` for an exit status above 128 (a shell's report of one);
+   * null after a plain exit, or while it still runs `waitMs` from now. Its event stream can break a moment before
+   * the process is reaped, so this waits that long for the exit.
+   */
+  async killedBy(waitMs: number): Promise<string | null> {
+    const child = this.life.child
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer)
+          child.off('exit', done)
+          resolve()
+        }
+        const timer = setTimeout(done, waitMs)
+        child.once('exit', done)
+      })
+    }
+    return child.signalCode ?? (child.exitCode !== null && child.exitCode > 128 ? `exit ${child.exitCode}` : null)
+  }
+
   /** Wait for the server and subscribe to its events; `openSession` then makes it ready for a turn. */
   async connect(signal?: AbortSignal): Promise<void> {
     await this.bounded('opencode serve readiness', READY_TIMEOUT_MS, signal, (waiter) => {
