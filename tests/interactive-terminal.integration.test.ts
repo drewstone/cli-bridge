@@ -45,7 +45,13 @@ const submit = (text) => {
   if (text === 'quit') process.exit(0)
   if (text === 'hold-input') {
     process.stdin.pause()
-    process.stdout.once('resize', () => process.stdin.resume())
+    // With stdin paused the resize listener alone doesn't keep Node alive.
+    // Stay attached until the terminal is resized. Bound the wait if the client leaves.
+    const abandoned = setTimeout(() => process.exit(2), 30_000)
+    process.stdout.once('resize', () => {
+      clearTimeout(abandoned)
+      process.stdin.resume()
+    })
     process.stdout.write('\x1b[6n')
     return say('input paused')
   }
