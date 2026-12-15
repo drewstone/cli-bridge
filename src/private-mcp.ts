@@ -47,6 +47,7 @@ export async function preparePrivateMcp(
   provider: AgentProfileSecretProvider | undefined,
   backend: string,
   signal: AbortSignal,
+  retainedEndpoint?: (url: string) => boolean,
 ): Promise<(() => void) | undefined> {
   const references = new Map<string, { header: boolean }>()
   // Runtime attachments resolve through the same host port; their coordination token is the request bearer.
@@ -59,6 +60,11 @@ export async function preparePrivateMcp(
     for (const [kind, values] of [['env', server.env], ['headers', server.headers]] as const) {
       for (const value of Object.values(values ?? {})) {
         if (value.kind !== 'secret-ref' || (value.key === RUNTIME_COORDINATION_ENV_NAME && attached.includes(server))) continue
+        // A retained process can outlive the turn. Only the registered relay can own its credentials.
+        if (retainedEndpoint && (kind !== 'headers' || !attached.includes(server) ||
+          !server.url || !retainedEndpoint(server.url))) {
+          throw new BackendError('Retained MCP credentials require a registered private HTTP attachment', 'not_configured')
+        }
         if (value.format !== undefined && value.format !== 'raw' && value.format !== 'bearer')
           throw new BackendError('MCP secret reference format must be raw or bearer', 'parse_error')
         references.set(value.key, { header: kind === 'headers' || references.get(value.key)?.header === true })
