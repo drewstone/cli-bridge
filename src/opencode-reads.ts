@@ -33,7 +33,7 @@ export const OPENCODE_LISTING_READS: ReadonlyArray<readonly string[]> = [['model
  * others). On a Tangle Sandbox's 8 cores, beside the probes, a new machine's listing was ready 1.9 s after `/health`;
  * behind the probes on 4 of those cores 3.2 s, and on 2 of them 3.9 s (2026-12-15).
  */
-export const LISTING_READS_AHEAD_CORES = 8
+export const LISTING_READS_AHEAD_CORES = Number(process.env.FA_LISTING_READS_AHEAD_CORES ?? 8)
 
 /**
  * Reads are shared for ten seconds between callers with the same binary, arguments, directory and environment, and
