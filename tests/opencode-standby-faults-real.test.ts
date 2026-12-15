@@ -6,7 +6,8 @@
  *    retained session, or another backend's turn, waited its acquire deadline and was refused while the server sat
  *    idle. Now a waiting server holds no slot, and the turn that claims it takes one before its prompt goes out.
  * 2. A server that died mid-turn ended the turn with an error, where an `opencode run` killed mid-turn continues once
- *    in the same OpenCode session (runner-continuation.ts). Now both continue.
+ *    in the same OpenCode session (runner-continuation.ts) when its scope proves the tree is gone. Now both end the
+ *    same way: on a host with systemd scopes both continue; on one without, neither does.
  *
  * Real Bridge, real OpenCode, a local scripted model, so every time here is the runner's. Skipped when the binary is
  * absent, and by `CLI_BRIDGE_SKIP_REAL_OPENCODE=1`. Measured against opencode 1.19.6.
@@ -19,6 +20,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
 import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
+import { scopedHostExecutorSnapshot } from '../src/executors/scoped-host.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -69,9 +71,8 @@ describe.skipIf(!ENABLED)('an opencode server started for the next stateless tur
   const calls: ModelCall[] = []
   /** Model connections held open, closed when the test ends. */
   const held = new Set<{ end(): void }>()
-  /** The process the KILL-HERE prompt came from, once it is killed; the prompt is acted on once. */
-  let killed: number | undefined
-  let killAttempted = false
+  /** The runner each KILL- prompt came from, once it is killed; each marker is acted on once. */
+  const killed = new Map<string, number | undefined>()
   const scratch = mkdtempSync(join(tmpdir(), 'ocsf-'))
   const saved = { ...process.env }
 
@@ -88,14 +89,12 @@ describe.skipIf(!ENABLED)('an opencode server started for the next stateless tur
           held.add(res)
           return
         }
-        if (body.includes('KILL-HERE') && !killAttempted) {
-          killAttempted = true
+        const marker = ['KILL-RUN', 'KILL-HERE'].find((name) => body.includes(name) && !killed.has(name))
+        if (marker !== undefined) {
           // The runner dies mid-turn, as when the kernel stops it for memory, while its model call is open.
           const owner = connectionOwner(req.socket.remotePort!, modelPort)
-          if (owner !== undefined) {
-            killed = owner
-            process.kill(owner, 'SIGKILL')
-          }
+          killed.set(marker, owner)
+          if (owner !== undefined) process.kill(owner, 'SIGKILL')
           res.destroy()
           return
         }
@@ -156,10 +155,11 @@ describe.skipIf(!ENABLED)('an opencode server started for the next stateless tur
     expect(pluginPackageReady(global)).toBe(true)
     const profile = { name: 'standby faults', harness: 'opencode', model: { default: `${provider}/m`, provider } }
     /** One stateless turn, as Braid's setup sends: its status, answer, and how long its prompt took to reach the model. */
-    const turn = async (content: string): Promise<{ status: number; text: string; reachMs: number }> => {
+    const turn = async (content: string, override: Record<string, unknown> = {}): Promise<{ status: number; text: string; reachMs: number }> => {
       const before = calls.length
       const sent = Date.now()
-      const response = await call('/v1/chat/completions', { model: `opencode/${provider}/m`, cwd, messages: [{ role: 'user', content }], agent_profile: profile })
+      const response = await call('/v1/chat/completions', { model: `opencode/${provider}/m`, cwd, messages: [{ role: 'user', content }],
+        agent_profile: { ...profile, ...override } })
       const text = await response.text()
       const reached = calls[before]
       return { status: response.status, text, reachMs: reached ? reached.at - sent : Number.POSITIVE_INFINITY }
@@ -232,24 +232,34 @@ describe.skipIf(!ENABLED)('an opencode server started for the next stateless tur
     expect(leftovers()).toEqual([])
   }, 240_000)
 
-  it('continues a turn whose server died mid-turn, as an interrupted opencode run does', async () => {
+  it('recovers a turn whose server died mid-turn as an interrupted opencode run recovers', async () => {
     const { bridge, turn } = await bridgeWith('death', 'key-death', 4)
+    // A continuation needs proof that the dead runner's whole tree is gone, which only a systemd scope gives.
+    const scopes = scopedHostExecutorSnapshot().memory_max !== null
     try {
-      // An uncapped launch: a capped turn's continuation is refused for its unknown remaining budget, on either runner.
+      // Uncapped launches: a capped turn's continuation is refused for its unknown remaining budget, on either runner.
       const first = await turn('Reply with exactly OK.')
       expect(first.status, first.text).toBe(200)
+      // A turn of another launch runs on its own `opencode run`; its runner is killed while its model call is open.
+      const run = await turn('KILL-RUN', { name: 'standby faults, another launch' })
+      expect(killed.get('KILL-RUN'), 'the scripted model found the opencode run that asked it').toBeDefined()
       await pause(Math.max(4_000, first.reachMs * 2))
 
       const before = calls.length
       const interrupted = await turn('KILL-HERE')
-      expect(killed, 'the scripted model found the runner that asked it').toBeDefined()
+      expect(killed.get('KILL-HERE'), 'the scripted model found the server that asked it').toBeDefined()
       expect(interrupted.reachMs, `the turn reached the model after ${interrupted.reachMs} ms, so it ran on the waiting server; a turn that started OpenCode, after ${first.reachMs} ms`)
         .toBeLessThan(first.reachMs / 2)
-      expect(interrupted.status, interrupted.text).toBe(200)
-      expect(JSON.parse(interrupted.text).choices[0].message.content).toContain('Resumed.')
-      // The continuation resumed the same OpenCode session: the history it sent carries the interrupted prompt.
-      const resumed = calls.slice(before + 1).find((entry) => entry.body.includes('CLI Bridge resumed your session'))
-      expect(resumed?.body).toContain('KILL-HERE')
+      const outcome = (result: { status: number; text: string }): string => result.status !== 200 ? `failed ${result.status}`
+        : String((JSON.parse(result.text) as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).includes('Resumed.') ? 'continued' : 'answered'
+      console.info(`[standby-faults] scopes=${scopes} opencode run: ${outcome(run)}; standby server: ${outcome(interrupted)}`)
+      expect(outcome(interrupted), `the standby turn: ${interrupted.text}; the opencode run turn: ${run.text}`).toBe(outcome(run))
+      if (scopes) {
+        expect(outcome(interrupted), interrupted.text).toBe('continued')
+        // The continuation resumed the same OpenCode session: the history it sent carries the interrupted prompt.
+        const resumed = calls.slice(before + 1).find((entry) => entry.body.includes('CLI Bridge resumed your session'))
+        expect(resumed?.body).toContain('KILL-HERE')
+      }
     } finally {
       await bridge.close()
     }
