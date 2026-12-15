@@ -36,6 +36,7 @@ STATUS_FD = 4
 SIGNALS = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL, "HUP": signal.SIGHUP}
 # The same grace the owner gives a runner it stops (STOP_GRACE_MS in sessions.ts).
 ORPHAN_GRACE_SECONDS = 30.0
+MAX_PENDING_INPUT = 1 << 20
 
 
 def set_size(fd, cols, rows):
@@ -104,7 +105,7 @@ def main():
 
     while True:
         readers = [master]
-        if stdin_open and len(pending_input) < 1 << 20:
+        if stdin_open and status is None and len(pending_input) < MAX_PENDING_INPUT:
             readers.append(0)
         if control_open:
             readers.append(CONTROL_FD)
@@ -159,7 +160,7 @@ def main():
                         owner_gone()
 
         if 0 in readable:
-            data = os.read(0, 65536)
+            data = os.read(0, min(65536, MAX_PENDING_INPUT - len(pending_input)))
             if data:
                 pending_input += data
             else:
@@ -170,6 +171,8 @@ def main():
             data = os.read(CONTROL_FD, 65536)
             if not data:
                 control_open = False
+                # With input backpressured we may never read EOF from fd 0.
+                owner_gone()
             control_buffer += data
             while b"\n" in control_buffer:
                 line, control_buffer = control_buffer.split(b"\n", 1)

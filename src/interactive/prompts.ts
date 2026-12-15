@@ -26,6 +26,8 @@ export class TerminalPrompts {
   private pendingBytes = 0
   private uncertain = false
 
+  get busy(): boolean { return this.pending > 0 }
+
   digest(operationId: string): string | undefined {
     return this.submissions.get(canonicalCandidateDigest(operationId))?.digest
   }
@@ -44,31 +46,42 @@ export class TerminalPrompts {
         ...base, status: 'conflict', existingRequestDigest: prior.digest,
       })
     }
-    let submission = prior
-    if (!submission) {
+    if (!prior) {
       authorize()
       if (this.uncertain) throw new InteractiveError('A previous paste may remain on screen. Continue in the terminal.', 409, 'prompt_uncertain')
       if (this.submissions.size >= MAX_PROMPTS) {
         throw new InteractiveError('Prompt history is full for this process. Continue in the terminal.', 409, 'prompt_limit')
       }
-      const bytes = Buffer.byteLength(command.prompt)
-      if (this.pending >= MAX_PENDING || this.pendingBytes + bytes > MAX_PENDING_BYTES) {
-        throw new InteractiveError('Too many prompts are waiting for this terminal.', 409, 'prompt_queue_full')
-      }
-      this.pending++
-      this.pendingBytes += bytes
+    }
+    const waiting = typeof prior?.written !== 'boolean'
+    const bytes = waiting ? Buffer.byteLength(command.prompt) : 0
+    // Bound HTTP waiters too. Replaying a settled result needs no place in this queue.
+    if (waiting && (this.pending >= MAX_PENDING || this.pendingBytes + bytes > MAX_PENDING_BYTES)) {
+      throw new InteractiveError('The terminal queue is full. Retry only this exact operation.', 409, 'prompt_queue_full')
+    }
+    let submission = prior
+    if (!submission) {
       // Reserve before the first write. Duplicate requests wait on this very promise.
       const delivery = this.typing.then(() => this.deliver(command.prompt, pty, authorize))
       submission = { digest: requestDigest, written: delivery }
       this.submissions.set(key, submission)
       const record = submission
-      this.typing = delivery.then((written) => {
-        record.written = written
+      this.typing = delivery.then((written) => { record.written = written })
+    }
+    if (waiting) {
+      this.pending++
+      this.pendingBytes += bytes
+    }
+    let confirmed: boolean
+    try {
+      confirmed = await submission.written
+    } finally {
+      if (waiting) {
         this.pending--
         this.pendingBytes -= bytes
-      })
+      }
     }
-    if (!(await submission.written)) {
+    if (!confirmed) {
       // The SDK allows only an exact same-operation retry. It polls this outcome, never retypes.
       return AgentInteractiveSessionPromptAcknowledgementSchema.parse({
         ...base, status: 'unknown', retryable: true, message: 'Terminal submission unconfirmed. Check the terminal before continuing.',

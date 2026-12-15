@@ -47,7 +47,7 @@ import { InteractiveLaunchRefused, interactiveEnvironment, resolveInteractiveLau
 import { ObserverCursorEvicted, SessionObserver } from './observer.js'
 import { TerminalPrompts } from './prompts.js'
 import { resolveExecutable, spawnPty, type Pty } from './pty.js'
-import { TerminalCursorEvicted, TerminalLog } from './terminal-log.js'
+import { TerminalCursorEvicted, TerminalLog, terminalReportsOnly } from './terminal-log.js'
 
 const DEFAULT_COLS = 120
 const DEFAULT_ROWS = 36
@@ -289,7 +289,13 @@ export class InteractiveSessions {
 
   input(sessionId: string, input: { connectionId: string; control: AgentInteractiveSessionControlClaim; data: string }): void {
     const session = this.writable(sessionId, input.connectionId, input.control)
-    session.pty.write(input.data)
+    // Otherwise a paste's delayed Enter could submit the operator's draft too.
+    if (session.prompts.busy && input.data && !terminalReportsOnly(input.data)) {
+      throw new InteractiveError('A prompt is being submitted. Try typing again when it finishes.', 409, 'prompt_in_progress')
+    }
+    if (!session.pty.write(input.data)) {
+      throw new InteractiveError('The terminal is not accepting input. Check its status before continuing.', 409, 'terminal_input_unavailable')
+    }
     session.lastActivityAt = new Date()
   }
 

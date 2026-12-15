@@ -16,6 +16,9 @@ import { fileURLToPath } from 'node:url'
 
 const HOST = fileURLToPath(new URL('./pty-host.py', import.meta.url))
 const WRITE_RECEIPT_MS = 10_000
+// Bound both large pastes and one-byte keypresses while the helper is backpressured.
+const MAX_BUFFER_BYTES = 5 * 1024 * 1024
+const MAX_BUFFER_WRITES = 4096
 
 export interface PtyExit {
   exitCode?: number
@@ -23,8 +26,8 @@ export interface PtyExit {
 }
 
 export interface Pty {
-  /** Bytes for the terminal, in call order. */
-  write(data: string): void
+  /** Queue bytes in call order. False means no bytes were queued. */
+  write(data: string): boolean
   /** True only once the helper has written through these bytes to the PTY master. */
   writeConfirmed(data: string): Promise<boolean>
   resize(cols: number, rows: number): void
@@ -72,6 +75,7 @@ export function spawnPty(options: PtyOptions): Pty {
   // Manual keystrokes, terminal query answers and prompts all share one ordered byte stream.
   // Only prompts wait for a receipt, and they serialize writes, so one waiter suffices.
   let submitted = 0
+  let bufferedWrites = 0
   let open = true
   let canConfirm = true
   let waiter: { through: number; resolve: (ok: boolean) => void } | undefined
@@ -79,10 +83,18 @@ export function spawnPty(options: PtyOptions): Pty {
     canConfirm = false
     waiter?.resolve(false)
   }
-  function write(data: string): void {
-    if (!open) return
-    submitted += Buffer.byteLength(data)
-    child.stdin!.write(data)
+  function write(data: string): boolean {
+    const input = child.stdin!
+    const bytes = Buffer.byteLength(data)
+    if (!open || !input.writable || bufferedWrites >= MAX_BUFFER_WRITES || input.writableLength + bytes > MAX_BUFFER_BYTES) return false
+    if (bytes === 0) return true
+    submitted += bytes
+    bufferedWrites++
+    input.write(data, (error) => {
+      bufferedWrites--
+      if (error) loseReceipts()
+    })
+    return true
   }
   child.stdout!.on('data', (chunk: Buffer) => options.onData(chunk))
   child.stderr!.on('data', (chunk: Buffer) => { helperError = (helperError + chunk.toString('utf8')).slice(-2000) })
@@ -129,10 +141,11 @@ export function spawnPty(options: PtyOptions): Pty {
           waiter = undefined
           resolve(ok)
         }
-        const timer = setTimeout(() => complete(false), WRITE_RECEIPT_MS)
+        // No later operation may rely on receipts once we have lost track of a write.
+        const timer = setTimeout(loseReceipts, WRITE_RECEIPT_MS)
         timer.unref()
         waiter = { through: submitted + Buffer.byteLength(data), resolve: complete }
-        try { write(data) } catch { loseReceipts() }
+        try { if (!write(data)) complete(false) } catch { loseReceipts() }
       })
     },
     resize: (cols, rows) => send({ resize: [cols, rows] }),
