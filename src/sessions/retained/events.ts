@@ -80,13 +80,15 @@ export class RetainedEvents {
   }): AsyncGenerator<RetainedEventRecord> {
     let cursor = input.afterCursor
     const seen = new Set<string>()
-    const live: Array<{ seq: number; envelope: RetainedEventRecord['envelope'] }> = []
+    // A notification only wakes the reader, so it keeps no event: an event carries its part's whole text, and a
+    // reader held by a slow client would otherwise keep one copy per event committed meanwhile.
+    let notified = false
     let wake: (() => void) | null = null
     let unsubscribe: (() => void) | null = null
     const control = input.runId ? this.runs.get(input.runId) : this.runs.nativeSession(input.sessionId)?.run
     if (control && (!input.runId || control.id === input.runId)) {
-      unsubscribe = control.subscribeCanonical((event) => {
-        live.push({ seq: event.seq, envelope: event.envelope })
+      unsubscribe = control.subscribeCanonical(() => {
+        notified = true
         wake?.()
       })
     }
@@ -116,8 +118,8 @@ export class RetainedEvents {
         // A live notification is only a wake-up. Re-read SQLite by cursor and
         // dedupe by event id; the notification cannot expose an uncommitted or
         // duplicate event and a commit between reads cannot create a gap.
-        if (live.length > 0) {
-          live.length = 0
+        if (notified) {
+          notified = false
           continue
         }
         if (page.length > 0) continue
@@ -142,7 +144,7 @@ export class RetainedEvents {
         await waitForEventNotification(
           input.signal,
           () => {
-            if (live.length > 0) return true
+            if (notified) return true
             wake = null
             return false
           },

@@ -1,10 +1,13 @@
 /**
  * The bounded, sequence-numbered output window of one durable run.
  *
- * Two parallel logs share one cursor space per kind: OpenAI-shaped deltas and
- * canonical runtime events. Both are ring-bounded, both wake every attached
- * reader on append, and both fail closed when a reader asks for a cursor the
- * window can no longer serve exactly.
+ * OpenAI-shaped deltas are kept in a ring bounded by count and bytes; a reader
+ * that asks for a cursor the window can no longer serve exactly fails closed.
+ * Canonical runtime events are numbered, committed and published to their
+ * subscribers, and not kept here: their store replays them. Each one carries
+ * its part's whole text, so keeping them would cost the events times the text: a
+ * 156 KB reasoning part ran a Bridge out of its 2 GB heap (Tangle Sandbox,
+ * 2026-12-15, 15,654 events).
  */
 
 import {
@@ -22,9 +25,14 @@ import type {
   RunReplayWindow,
   RunRetention,
   RunSnapshot,
-  SeqCanonicalEvent,
   SeqDelta,
 } from './types.js'
+
+/**
+ * A committed envelope's own fields. Its event was checked before the commit and by the store as it wrote it; each
+ * check walks the event's whole text, which for a long part costs as much as the rest of the commit together.
+ */
+const EnvelopeFieldsSchema = RuntimeEventEnvelopeSchema.omit({ event: true })
 
 interface Waiter {
   resolve: () => void
@@ -52,7 +60,6 @@ export class RunReplayLog {
   private deltaCommit: Promise<void> = Promise.resolve()
   private readonly deltas: SeqDelta[] = []
   private deltaBytes = 0
-  private readonly canonical: SeqCanonicalEvent[] = []
   private seq: number
   private canonicalSeq = 0
   private attachedReaders = 0
@@ -196,7 +203,9 @@ export class RunReplayLog {
         receivedAt,
         event,
       }
-      const parsedEnvelope = RuntimeEventEnvelopeSchema.parse(envelope)
+      const { event: committedEvent, ...fields } = envelope
+      // A store that answered with another copy of the event (a sequence it already held) gets the whole check.
+      const parsedEnvelope = committedEvent === event ? EnvelopeFieldsSchema.parse(fields) : RuntimeEventEnvelopeSchema.parse(envelope)
       if (
         parsedEnvelope.runId !== this.options.runId
         || parsedEnvelope.eventId !== eventId
@@ -212,8 +221,6 @@ export class RunReplayLog {
       throw error
     }
     this.canonicalSeq = sequence
-    this.canonical.push({ seq: sequence, envelope })
-    while (this.canonical.length > this.options.retention.maxReplayDeltas) this.canonical.shift()
     const committed = { seq: sequence, envelope }
     for (const listener of this.canonicalSubscribers) {
       try {
@@ -239,16 +246,6 @@ export class RunReplayLog {
     }
     if (this.replayExpired || afterSeq < firstAvailableSeq - 1) {
       throw new RunReplayCursorError(this.options.runId, afterSeq, firstAvailableSeq, this.seq, 'expired')
-    }
-  }
-
-  assertCanonicalReplayCursor(afterSeq: number): void {
-    const first = this.canonical[0]?.seq ?? this.canonicalSeq + 1
-    if (afterSeq > this.canonicalSeq) {
-      throw new RunReplayCursorError(this.options.runId, afterSeq, first, this.canonicalSeq, 'ahead')
-    }
-    if (this.replayExpired || afterSeq < first - 1) {
-      throw new RunReplayCursorError(this.options.runId, afterSeq, first, this.canonicalSeq, 'expired')
     }
   }
 
@@ -278,29 +275,6 @@ export class RunReplayLog {
         // the waiter is registered. Loop immediately when the sequence moved
         // so that wake-up cannot be lost in that check/subscribe gap.
         if (cursor < this.seq) continue
-        if (this.options.isClosed()) return
-        await this.waitForChange(readerSignal)
-      }
-    } finally {
-      this.attachedReaders = Math.max(0, this.attachedReaders - 1)
-      this.wakeAll()
-    }
-  }
-
-  async *attachCanonical(afterSeq = 0, readerSignal?: AbortSignal): AsyncGenerator<SeqCanonicalEvent> {
-    this.attachedReaders += 1
-    this.wakeAll()
-    let cursor = afterSeq
-    try {
-      while (!readerSignal?.aborted) {
-        this.assertCanonicalReplayCursor(cursor)
-        const available = this.canonical.filter((item) => item.seq > cursor)
-        for (const item of available) {
-          if (readerSignal?.aborted) return
-          cursor = item.seq
-          yield item
-        }
-        if (cursor < this.canonicalSeq) continue
         if (this.options.isClosed()) return
         await this.waitForChange(readerSignal)
       }
@@ -386,7 +360,6 @@ export class RunReplayLog {
 
   private clearReplayBuffers(): void {
     this.deltas.length = 0
-    this.canonical.length = 0
     this.deltaBytes = 0
   }
 }

@@ -541,7 +541,7 @@ export class OpencodeNativeSession implements NativeSession {
   }
 
   private next(signal: AbortSignal): Promise<Record<string, unknown>> {
-    const queued = this.queue.shift()
+    const queued = this.takeQueued()
     if (queued) return Promise.resolve(queued)
     if (this.life.closed) return Promise.reject(this.life.error ?? new Error('opencode serve closed'))
     if (signal.aborted) return Promise.reject(new Error('opencode native turn aborted'))
@@ -559,6 +559,37 @@ export class OpencodeNativeSession implements NativeSession {
       signal.addEventListener('abort', onAbort, { once: true })
     })
   }
+
+  /**
+   * The next queued event, with the text deltas queued right behind it for the same part joined into it.
+   *
+   * Each delta becomes a canonical event that carries the part's whole text, and the Bridge checks and stores that
+   * text per event, so an event costs more as the part grows. A turn that reasons at length outruns it: one 145,738
+   * character part (Tangle Sandbox, 2026-12-15) cost about 33 ms an event against OpenCode's 10 to 25 ms a delta. Deltas
+   * queue only while the Bridge is behind, so joining them keeps it level with OpenCode and costs a turn that keeps up
+   * nothing: the joined event's text and delta are what the separate ones would have ended with.
+   */
+  private takeQueued(): Record<string, unknown> | undefined {
+    const first = this.queue.shift()
+    const target = first?.type === 'message.part.delta' ? deltaTarget(record(first.properties)) : undefined
+    if (!first || target === undefined) return first
+    const deltas: string[] = []
+    while (this.queue[0]?.type === 'message.part.delta' && deltaTarget(record(this.queue[0].properties)) === target) {
+      deltas.push(record(this.queue.shift()!.properties)!.delta as string)
+    }
+    if (deltas.length === 0) return first
+    const properties = record(first.properties)!
+    return { ...first, properties: { ...properties, delta: `${properties.delta as string}${deltas.join('')}` } }
+  }
+}
+
+/** Which part and field a text delta appends to, or undefined for an event that is not one. */
+function deltaTarget(props: Record<string, unknown> | undefined): string | undefined {
+  if (!props || typeof props.delta !== 'string') return undefined
+  const { sessionID, messageID, partID, field } = props
+  return [sessionID, messageID, partID, field].every((value) => typeof value === 'string')
+    ? JSON.stringify([sessionID, messageID, partID, field])
+    : undefined
 }
 
 /** The opencode session an event belongs to, wherever its shape puts it. */
