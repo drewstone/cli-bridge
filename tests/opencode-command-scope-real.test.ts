@@ -69,10 +69,13 @@ it.skipIf(!enabled)('offline OpenCode releases detached children on timeout whil
     const path = dirname(process.execPath) + ':/usr/bin:/bin'
     const wrap = await jail.wrap(bin, ['run', '--format', 'json', '-m', 'test-shell/m', '--title', 'Local proof', 'Check tools'], spec)
     try {
-      const { stdout } = await promisify(execFile)(wrap.bin, wrap.args, { cwd, timeout: 90_000, killSignal: 'SIGKILL',
+      const run = promisify(execFile)(wrap.bin, wrap.args, { cwd, timeout: 90_000, killSignal: 'SIGKILL',
         env: { PATH: path, LANG: 'C.UTF-8', OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
           OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_LSP_DOWNLOAD: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
           OPENCODE_DISABLE_AUTOUPDATE: '1' } })
+      // OpenCode reads piped input to EOF before using the prompt supplied on argv.
+      run.child.stdin?.end()
+      const { stdout } = await run
       const events = stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line).part)
       const result = (id: number) => events.find(part => part?.type === 'tool' && part.callID === 'call_' + id)?.state
       expect(result(0)?.metadata.exit, stdout).toBeNull()
