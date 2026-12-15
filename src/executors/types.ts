@@ -141,7 +141,7 @@ export interface ExecutorSlot {
 
 export interface SpawnResult {
   child: SpawnedChild
-  /** Present on the host executor for a workload spawn; absent for a probe and on executors that pool. */
+  /** Present on the host and scoped-host executors for a workload spawn; absent for a probe and on executors that pool. */
   readonly slot?: ExecutorSlot
   readonly effectiveNativeStore?: EffectiveNativeStore
   /**

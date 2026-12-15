@@ -61,7 +61,7 @@ import { withLineageEnv } from '../trace/lineage.js'
 import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughKeys } from './host.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
-import type { Spawner, SpawnResult } from './types.js'
+import type { ExecutorSlot, Spawner, SpawnResult } from './types.js'
 import { assertScopedLimits, scopeLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
 
 const SLICE = 'cli-bridge-llm.slice'
@@ -507,11 +507,38 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   const admissionClass = opts.admissionClass ?? 'bulk'
   // A health probe takes no workload slot; see `SpawnOpts.probe`.
   if (!opts.probe) await scopedSemaphore().acquire(admissionClass, opts.acquireDeadlineMs, opts.signal)
-  let semaphoreReleased = opts.probe === true
-  const releaseSemaphore = (): void => {
-    if (semaphoreReleased) return
-    semaphoreReleased = true
+  // The place is given back once the process is gone, and while it is parked (`ExecutorSlot`), as on the host executor.
+  let held = opts.probe !== true
+  let ended = false
+  let resuming: Promise<boolean> | null = null
+  const giveBack = (): void => {
+    if (!held) return
+    held = false
     scopedSemaphore().release(admissionClass)
+  }
+  const releaseSemaphore = (): void => {
+    ended = true
+    giveBack()
+  }
+  const slot: ExecutorSlot | undefined = opts.probe ? undefined : {
+    park: () => { if (!resuming) giveBack() },
+    resume: (deadlineMs, signal) => {
+      if (ended) return Promise.reject(new Error('the scoped process has exited and holds no executor slot'))
+      if (held) return Promise.resolve(false)
+      // One wait per parked place: a second caller joins it instead of taking a second place.
+      return resuming ??= scopedSemaphore().acquire(admissionClass, deadlineMs, signal).then(() => {
+        resuming = null
+        if (ended) {
+          scopedSemaphore().release(admissionClass)
+          throw new Error('the scoped process exited while its turn waited for an executor slot')
+        }
+        held = true
+        return true
+      }, (error: unknown) => {
+        resuming = null
+        throw error
+      })
+    },
   }
 
   // Unit name MUST be unique per spawn; collisions would refuse to
@@ -621,6 +648,7 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
     release,
     spawnError: () => spawnError,
     scope: unitName,
+    ...(slot ? { slot } : {}),
     ...(jailed.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
   }
   return result

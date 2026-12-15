@@ -49,7 +49,7 @@ import { contentToText, toolResult } from './content.js'
 import { scopedHostExecutorSnapshot, scopedHostSpawner } from '../executors/scoped-host.js'
 import { outsideRunCapture } from '../executors/raw-capture.js'
 import { hostExecutorSnapshot } from '../executors/host.js'
-import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
+import { ExecutorSaturatedError, resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
@@ -260,14 +260,13 @@ export class OpencodeBackend implements NativeSessionBackend {
     // turn's server. Only the real host runner: a test's spawner answers as `opencode run`, not as a server.
     const launch = this.spawner === scopedHostSpawner && opencodeStandbyEnabled()
       ? opencodeStandbyKey(req, cwd, session !== null) : undefined
-    // A waiting server holds an executor slot. Once every slot is taken, turns come first: this turn may still use
-    // the server that waited for it, and the others stop.
+    // A waiting server holds no executor slot (opencode-native-start.ts parks it). Once every slot is taken the
+    // waiting servers stop all the same, so a busy host does not also keep idle OpenCode processes: this turn may
+    // still use the server that waited for it.
     const free = freeRunnerSlots()
     const standby = launch === undefined ? undefined : await this.standbys.claim(launch, signal)
     if (free < 1) void this.standbys.close()
-    // A server that stopped while it waited cannot open a session; the turn then starts its own runner below.
-    const claimed = standby !== undefined
-      && await standby.openSession().then(() => true, () => standby.close().then(() => false, () => false))
+    const claimed = standby !== undefined && await this.readyStandby(standby, req, signal)
     // The next turn's server, which needs an executor slot of its own. A turn on a server starts it at once. A turn on
     // its own `opencode run` starts it once that runner has printed its first event: two OpenCode processes opening
     // a new database together can fail with "database is locked" (Sandbox gate sandbox-c9085d0ce9b085a4e270f225951c8ebd).
@@ -595,6 +594,23 @@ export class OpencodeBackend implements NativeSessionBackend {
         },
       },
     }, copy, null, signal))))
+  }
+
+  /**
+   * Make a claimed server this turn's runner, or stop it and answer false so the turn starts `opencode run`. The turn
+   * first takes the executor slot `opencode run` would take (the server waited without one): it waits its deadline
+   * and is refused as a spawn is, and it never shares a slot with another turn. A server that stopped while it waited
+   * cannot take a slot or open a session.
+   */
+  private async readyStandby(standby: OpencodeStandbySession, req: ChatRequest, signal: AbortSignal): Promise<boolean> {
+    try {
+      await standby.executorSlot?.resume(req.acquireDeadlineMs, signal)
+    } catch (error) {
+      await standby.close().catch(() => {})
+      if (signal.aborted || error instanceof ExecutorSaturatedError) throw error
+      return false
+    }
+    return await standby.openSession().then(() => true, async () => await standby.close().then(() => false, () => false))
   }
 
   /**

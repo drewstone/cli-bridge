@@ -14,7 +14,7 @@ import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
+import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
@@ -49,6 +49,8 @@ export interface OpencodeStandbyLaunch {
 /** A started server with its process and profile receipt, as the turn that claims it publishes them. */
 export type OpencodeStandbySession = OpencodeNativeSession & {
   readonly runner: { readonly pid: number | undefined; readonly scope?: string }
+  /** Parked while the server waits; absent on an executor that has no slots to park. */
+  readonly executorSlot?: ExecutorSlot
   readonly receipt?: ChatRequest['profile_materialization_receipt']
 }
 
@@ -153,6 +155,10 @@ export async function startOpencodeNativeSession(
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
     })
+    // A server waiting for its turn holds no executor slot: it never keeps one from another backend's turn or a
+    // retained session. The turn that claims it takes a slot again before its prompt goes out (`executorSlot.resume`).
+    const executorSlot = options.standby ? spawned.slot : undefined
+    executorSlot?.park()
     const spawnError = spawned.spawnError?.()
     if (spawnError || !spawned.child.stdout)
       throw new BackendError('opencode serve failed to start with a stdout pipe', 'upstream', spawnError)
@@ -182,6 +188,7 @@ export async function startOpencodeNativeSession(
     }
     return Object.assign(native, {
       runner,
+      ...(executorSlot ? { executorSlot } : {}),
       ...(provisioned.receipt ? { receipt: provisioned.receipt } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
