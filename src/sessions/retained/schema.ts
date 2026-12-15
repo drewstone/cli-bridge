@@ -24,6 +24,7 @@ import { RetainedSessionError } from './types.js'
 import { wireIdentifierSchema } from '../../runs/identifiers.js'
 import {
   isBoundedJsonValue,
+  retainedJsonProblem,
   retainedEnvSchema,
   retainedExecutionSchema,
   retainedInputPartSchema,
@@ -69,7 +70,10 @@ const createSchema = z.strictObject({
   interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
   /** Whose runner setup the session loads; absent means the Bridge's own mode. `user` needs a Bridge in that mode. */
   host_configuration: z.enum(['isolated', 'user']).optional(),
-  agent_profile: boundedJsonSchema.optional(),
+  agent_profile: z.unknown().superRefine((value, ctx) => {
+    const message = retainedJsonProblem(value, ['agent_profile'])
+    if (message) ctx.addIssue({ code: 'custom', message })
+  }).optional(),
   mcp: boundedJsonRecordSchema.optional(),
   runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),
   metadata: boundedJsonRecordSchema.optional(),
@@ -119,8 +123,11 @@ export function parseCreate(value: unknown): RetainedCreateInput {
     }
   }
   const parsed = createSchema.safeParse(value)
-  if (!parsed.success)
-    throw new RetainedSessionError('invalid retained-session creation request', 400, 'invalid_request_error')
+  if (!parsed.success) {
+    const profile = parsed.error.issues.find(issue => issue.code === 'custom' && issue.path[0] === 'agent_profile')
+    const message = profile?.message ?? 'invalid retained-session creation request'
+    throw new RetainedSessionError(message, 400, 'invalid_request_error')
+  }
   if (parsed.data.id && parsed.data.session_id && parsed.data.id !== parsed.data.session_id) {
     throw new RetainedSessionError('id and session_id must match when both are supplied', 400, 'invalid_request_error')
   }
