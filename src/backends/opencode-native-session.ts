@@ -33,8 +33,12 @@ const CONTROL_TIMEOUT_MS = 30_000
 const ABORT_GRACE_MS = 1_000
 /** After idle, how long an admitted steer the loop did not answer may take to start the next loop. */
 const STEER_IDLE_GRACE_MS = 2_000
-/** Reads with no side effect that load what a new server's first prompt would load (`warm`). */
-const FIRST_PROMPT_READS = ['/agent', '/command', '/experimental/tool/ids', '/mcp', '/lsp', '/formatter', '/project/current',
+/**
+ * Reads with no side effect that load what a new server's first prompt would load (`warm`). Not `/mcp`: it connects
+ * the configured MCP servers, which can start their processes or refresh their logins (`mcp-auth.json`) for a server
+ * no turn may claim; it took 2 to 17 ms in the probe below.
+ */
+const FIRST_PROMPT_READS = ['/agent', '/command', '/experimental/tool/ids', '/lsp', '/formatter', '/project/current',
   '/vcs', '/file/status', '/find/file?query=a&dirs=false', '/config']
 /** How long `warm` waits for each of those reads. */
 const WARM_READ_TIMEOUT_MS = 5_000
@@ -181,7 +185,7 @@ export class OpencodeNativeSession implements NativeSession {
    * writes anything or calls a model.
    * - The instance (config, plugins) and the provider catalog: Sandbox gate sandbox-8a2d66c804c3c6cdf6ec0c9dd512979a
    *   took a new server's first prompt from 1146 ms to the model down to 299 to 351 ms.
-   * - The reads in `FIRST_PROMPT_READS` (agents, commands, tools for the model, MCP, LSP and formatter status, the
+   * - The reads in `FIRST_PROMPT_READS` (agents, commands, tools for the model, LSP and formatter status, the
    *   project, its VCS and file status, a file search, the config) load the rest. Sandbox gate
    *   sandbox-ba419a91b1f85fa4b381784c390a004f (opencode 1.19.6, model answering at once): first prompt 512 to
    *   1032 ms without them, 66 to 110 ms with them, and 21 to 90 ms for a later prompt.
