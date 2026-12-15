@@ -4,7 +4,8 @@ import { killTree, killTreeSync } from '../executors/process-tree.js'
 export interface NativeStatus { code: number | string; stdout: string; stderr: string }
 
 /** Bounded native status/list process; never invokes a model or returns credentials publicly. `maxOutputBytes` is 64 KiB unless given. */
-export function probeNativeStatus(bin: string, args: readonly string[], options: { timeoutMs: number; signal?: AbortSignal; cwd?: string; env?: NodeJS.ProcessEnv; maxOutputBytes?: number }): Promise<NativeStatus> {
+export function probeNativeStatus(bin: string, args: readonly string[],
+  options: { timeoutMs: number; signal?: AbortSignal; cwd?: string; env?: NodeJS.ProcessEnv; maxOutputBytes?: number }): Promise<NativeStatus> {
   return new Promise<NativeStatus>((resolve, reject) => {
     if (Object.entries(options.env ?? {}).some(([key, value]) => key.includes('\0') || value !== undefined && (typeof value !== 'string' || value.includes('\0')))) { resolve({ code: 'INVALID_NATIVE_ENV', stdout: '', stderr: '' }); return }
     if (options.signal?.aborted) { resolve({ code: 'ABORT_ERR', stdout: '', stderr: '' }); return }

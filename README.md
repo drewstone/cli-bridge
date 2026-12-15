@@ -593,7 +593,9 @@ read in the background; after 10 minutes it waits for one. Reads are shared, so 
 read on retry. A runner's first run writes its own files (OpenCode creates its config directory), so a listing whose
 read changed that state is read once more in the background the first time it is reused.
 The `cli-bridge` command starts the first read as it starts listening, and a first request joins it; a host that
-embeds the server with its own config starts no native process before a request.
+embeds the server with its own config starts no native process before a request. When `BRIDGE_BACKENDS` names
+`opencode` and the host has eight or more logical cores, the command starts OpenCode's four reads before it loads
+its server, so that first read finds them answered or running.
 Admission still checks native authentication at every invocation.
 
 Set `BRIDGE_SUBSCRIPTIONS_ONLY=1` (or captured `Config.subscriptionsOnly`) to require authenticated

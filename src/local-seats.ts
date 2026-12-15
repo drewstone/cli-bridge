@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { cursorEnvironment, cursorPlanHasRoom } from './lib/cursor-auth.js'
 import { join, resolve } from 'node:path'
 import { findGitDir } from './jail/types.js'
 import { loadConfig, localHarnesses, type Config } from './config.js'
 import { backendHome } from './jail/auth-preserve.js'
 import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
+import { OPENCODE_CATALOG_READ, OPENCODE_CONFIG_READ, openCodeReader, type OpenCodeProbe } from './opencode-reads.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
@@ -231,53 +231,6 @@ async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<Open
   return ids.includes(OPENCODE_FREE_START_MODEL) && ids.every((id) => id.startsWith('opencode/')) ? OPENCODE_FREE_START_MODEL : undefined
 }
 
-/**
- * OpenCode's read-only answers (credential list, catalog, resolved configuration), shared for ten seconds between reads
- * with the same binary, arguments, directory and environment, and joined while one runs. `/v1/models` describes each
- * OpenCode route with the same reads, one route at a time: unshared, a Sandbox's 13 routes took 33.7 s, past a first-run
- * client's 10 s discovery bound. A read that timed out, was aborted or did not start is not kept.
- */
-const openCodeReads = new Map<string, { at: number; result: Promise<NativeStatus> }>()
-const OPENCODE_READ_SHARE_MS = 10_000
-
-/** OpenCode's resolved configuration, read without external plugins. */
-export const OPENCODE_CONFIG_READ = ['debug', 'config', '--pure'] as const
-
-/**
- * OpenCode's whole catalog as it loads without external plugins: every listed `<provider>/<model>` id, each followed by
- * its row (price, endpoint, status). Its ids say which providers OpenCode would start a turn on, and a provider's rows
- * say which of its models are free, so one process answers what `models <provider> --verbose --pure` and
- * `models --pure` answered in two. Each costs 1.5 s and 2.9 CPU-seconds whatever it prints (OpenCode 1.19.6, Tangle
- * Sandbox, 2026-12-15), and the second started only after the first had answered.
- */
-export const OPENCODE_CATALOG_READ = ['models', '--verbose', '--pure'] as const
-
-/** A row is about 1.1 KiB, and provider keys in the environment list hundreds of them; every provider OpenCode knows is 8 MiB. */
-const OPENCODE_READ_MAX_BYTES = 16 * 1024 * 1024
-
-/** A bounded OpenCode read with the sharing above; seat inventory and the model route use the same identity. */
-export function openCodeReader(bin: string, options: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }): OpenCodeProbe {
-  // OpenCode opens SQLite even for auth and model inventory; keep that transient state out of any real session.
-  const env = { ...options.env, OPENCODE_DB: ':memory:' }
-  const cwd = options.cwd ?? process.cwd()
-  return (args) => {
-    const key = createHash('sha256').update(JSON.stringify([bin, args, cwd, Object.entries(env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)])).digest('hex')
-    const now = Date.now()
-    for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
-    const shared = openCodeReads.get(key)
-    if (shared) return shared.result
-    const result = probeNativeStatus(bin, args, { timeoutMs: options.timeoutMs, signal: options.signal, cwd: options.cwd, env, maxOutputBytes: OPENCODE_READ_MAX_BYTES })
-    const entry = { at: now, result }
-    openCodeReads.set(key, entry)
-    void result.then((read) => {
-      if (typeof read.code !== 'number' && openCodeReads.get(key) === entry) openCodeReads.delete(key)
-      else entry.at = Date.now()
-    }, () => { if (openCodeReads.get(key) === entry) openCodeReads.delete(key) })
-    return result
-  }
-}
-
-type OpenCodeProbe = (args: readonly string[]) => Promise<NativeStatus>
 type SeatRow = Omit<LocalSeat, 'harness'>
 
 /** The providers OpenCode's own resolved configuration declares, and its configured default model. */
