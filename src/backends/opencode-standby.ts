@@ -32,8 +32,12 @@ const UNCLAIMED_LIMIT = 3
 /** Launch digests remembered for that. */
 const SEEN_LAUNCHES = 64
 
+/**
+ * Off by `OPENCODE_STANDBY=off`, and while the operator keeps each run's process bytes (`BRIDGE_RAW_CAPTURE_DIR`):
+ * a server started before its turn is no run's process, so only a turn's own `opencode run` is captured with it.
+ */
 export function opencodeStandbyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.OPENCODE_STANDBY?.trim().toLowerCase() !== 'off'
+  return env.OPENCODE_STANDBY?.trim().toLowerCase() !== 'off' && !env.BRIDGE_RAW_CAPTURE_DIR?.trim()
 }
 
 /**

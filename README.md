@@ -342,6 +342,19 @@ Behavior:
   after refused attempts and lost streams refused before the wire, reasoning tokens counted,
   duplicate and cross-session notifications replayed, concurrent-turn isolation, and uncapped
   turns unchanged (title call included, 32000 default bound).
+- A stateless OpenCode turn that carries a profile also starts the `opencode serve` that the next turn of the same
+  launch will use: the same model, profile, working directory and every other request field except the messages.
+  That next turn sends its prompt to the running server instead of starting `opencode run`, so it does not wait
+  for OpenCode to start (STANDBY_NUMBERS). Each server is one turn's own runner: it has its own private config
+  directory, signals and output-cap plugins, MCP config, cap flag and environment, it is recorded and cancelled as
+  the run's process, and it stops when its turn ends. Its session is named when it is created, so OpenCode makes no
+  title call for it. A turn that continues a session, runs in a jail, or carries a per-request trace, lineage,
+  credential, admission or MCP endpoint starts `opencode run` as before; so does the first turn of a launch, and any
+  turn whose server is missing, failed to start, or started before the user's OpenCode config or logins changed.
+  At most two servers wait at once, each for `OPENCODE_STANDBY_TTL_MS` (default 300000) and each holding one
+  executor slot; when every slot is taken the waiting servers stop so that turns run first.
+  `OPENCODE_STANDBY=off` turns this off, and so does `BRIDGE_RAW_CAPTURE_DIR`, so that every captured run has its own
+  process (`tests/opencode-standby-turn-real.test.ts`).
 - the dollar channel has two lanes and they never merge. `cost` travels only with `cost_known: true` and `cost_provenance: provider-receipt` or `billing-receipt`; a consumer may debit a dollar budget with it. Every other case reports `cost_known: false`, plus an optional `estimated_cost` tagged `catalog-estimate` that is never billed spend. A backend that reports no dollars sends no dollar amount, because a zero would read as a measured free turn
 - Claude Code computes `total_cost_usd` locally from token prices. It is an estimate, including when the amount is zero, and is not subscription billing or an invoice. Bridge retains it as `estimated_cost`, with `catalog-estimate` provenance and `cost_scope: total`; actual billed cost remains unknown. An absent amount stays absent. See [Claude Code's cost documentation](https://code.claude.com/docs/en/costs#using-the-usage-command).
 - Pi requires `pi/<provider>/<model>`. The provider and model must have an explicit `baseUrl` and API mode in Pi's `models.json`; the bridge refuses missing or ambiguous selections before Pi starts

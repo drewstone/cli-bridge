@@ -121,14 +121,22 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       body: JSON.stringify({ model: `opencode/${provider}/m`, cwd, max_tokens: cap, messages: [{ role: 'user', content }],
         agent_profile: { name: 'standby turn', harness: 'opencode', model: { default: `${provider}/m`, provider, maxTotalOutputTokens: cap } }, ...extra }),
     })
-    /** One turn: its answer, how long the prompt took to reach the model, and that model call. */
-    const turn = async (content: string, cap = 256): Promise<{ status: number; text: string; reachMs: number; call: ModelCall | undefined }> => {
+    /**
+     * One turn: its answer, how long the prompt took to reach the model and the answer to arrive after that, and that
+     * model call. A turn with no answer within 30 s ends with status 0.
+     */
+    const turn = async (content: string, cap = 256): Promise<{ status: number; text: string; reachMs: number; answeredMs: number; call: ModelCall | undefined }> => {
       const before = calls.length
       const sent = Date.now()
-      const response = await fetch(`${bridge.url}/v1/chat/completions`, request(content, cap))
-      const text = await response.text()
+      let status = 0
+      let text = 'no answer within 30 s'
+      try {
+        const response = await fetch(`${bridge.url}/v1/chat/completions`, { ...request(content, cap), signal: AbortSignal.timeout(30_000) })
+        text = await response.text()
+        status = response.status
+      } catch {}
       const call = calls[before]
-      return { status: response.status, text, reachMs: call ? call.at - sent : Number.POSITIVE_INFINITY, call }
+      return { status, text, reachMs: call ? call.at - sent : Number.POSITIVE_INFINITY, answeredMs: call ? Date.now() - call.at : Number.POSITIVE_INFINITY, call }
     }
     const leftovers = (): string[] => readdirSync(process.env.TMPDIR!).filter((name) => /^\.cli-bridge-(opencode-profile|ocs)-/u.test(name))
     try {
@@ -140,12 +148,19 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       while (!pluginPackageReady(global) && Date.now() < deadline) await pause(250)
       expect(pluginPackageReady(global)).toBe(true)
 
-      // The first turn of a launch starts OpenCode; the time it takes to reach the model is OpenCode's start.
+      // The first turn of a launch starts OpenCode, and the server the next turn will use. It answers when its own
+      // runner is done, not when that server stops: started as the turn's process, it held the answer for 300 s.
       const first = await turn('Reply with exactly OK.')
       expect(first.status, first.text).toBe(200)
       expect(JSON.parse(first.text).choices[0].message.content).toBe('OK')
+      expect(first.answeredMs, `the first turn answered ${first.answeredMs} ms after its model call`).toBeLessThan(5_000)
+      // A different cap is a different launch: it never runs on the 256-token server that is waiting, so it starts
+      // OpenCode too. The time it takes to reach the model is OpenCode's start on this host, with every cache warm.
+      const fresh = await turn('Reply with exactly OK.', 128)
+      expect(fresh.status, fresh.text).toBe(200)
+      expect(fresh.call?.maxTokens).toBe(128)
       // A person reads the answer; the next turn's server starts meanwhile.
-      const think = Math.max(4_000, first.reachMs * 2)
+      const think = Math.max(4_000, fresh.reachMs * 2)
       await pause(think)
 
       const second = await turn('Reply with exactly OK.')
@@ -155,8 +170,8 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       // The model's own receipt is this turn's usage, and the turn's cap is on its model request.
       expect(answer.usage?.completion_tokens).toBe(2)
       expect(second.call?.maxTokens).toBe(256)
-      expect(second.reachMs, `the second turn reached the model after ${second.reachMs} ms; the first, which started OpenCode, after ${first.reachMs} ms`)
-        .toBeLessThan(first.reachMs / 2)
+      expect(second.reachMs, `the second turn of a launch reached the model after ${second.reachMs} ms; a turn that started OpenCode, after ${fresh.reachMs} ms`)
+        .toBeLessThan(fresh.reachMs / 2)
       await pause(think)
 
       // A tool call and its outcome arrive through the same server, in a streamed answer.
@@ -167,10 +182,6 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       expect(stream).toContain('standby-tool')
       expect(stream).toContain('finished')
 
-      // A different cap is a different launch: it never runs on the 256-token server that is waiting.
-      const other = await turn('Reply with exactly OK.', 128)
-      expect(other.status, other.text).toBe(200)
-      expect(other.call?.maxTokens).toBe(128)
       await pause(think)
 
       // A provider's long retry wait ends the turn as it does under `opencode run`.
@@ -180,7 +191,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       expect(refused.text).toContain('upstream_unavailable')
       expect(refused.text).toMatch(/wait \d+ s before retrying/u)
       expect(Date.now() - started).toBeLessThan(60_000)
-      expect(refused.reachMs).toBeLessThan(first.reachMs / 2)
+      expect(refused.reachMs).toBeLessThan(fresh.reachMs / 2)
       await pause(think)
 
       // Cancelling the run stops the server: its open model call drops.
@@ -191,7 +202,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       const arrive = Date.now() + 60_000
       while (calls.length === before && Date.now() < arrive) await pause(20)
       expect(calls.length, 'the hanging turn never reached the model').toBeGreaterThan(before)
-      expect(calls[before]!.at - (arrive - 60_000), 'the hanging turn started OpenCode itself').toBeLessThan(first.reachMs / 2)
+      expect(calls[before]!.at - (arrive - 60_000), 'the hanging turn started OpenCode itself').toBeLessThan(fresh.reachMs / 2)
       const cancel = await fetch(`${bridge.url}/v1/runs/standby-hang/cancel?wait_ms=15000`, { method: 'POST', headers: { authorization: `Bearer ${key}` } })
       expect(cancel.status, await cancel.text()).toBe(200)
       await expect(Promise.race([hangClosed.then(() => 'closed'), pause(20_000).then(() => 'still open')])).resolves.toBe('closed')

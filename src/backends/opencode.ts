@@ -47,6 +47,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { contentToText, toolResult } from './content.js'
 import { scopedHostExecutorSnapshot, scopedHostSpawner } from '../executors/scoped-host.js'
+import { outsideRunCapture } from '../executors/raw-capture.js'
 import { hostExecutorSnapshot } from '../executors/host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
@@ -566,7 +567,10 @@ export class OpencodeBackend implements NativeSessionBackend {
     // Copied now, before this turn's own launch writes to the request; started after this turn's runner is. It
     // takes a free executor slot or none: it never queues ahead of a turn.
     const copy: ChatRequest = { ...opencodeStandbyRequest(req), acquireDeadlineMs: 1 }
-    this.standbys.arm(launch, async (signal) => await new Promise<void>((resolve) => setImmediate(resolve)).then(() => startOpencodeNativeSession({
+    // The server outlives this turn, so it is not this turn's process: started inside the turn's run capture, the
+    // turn's answer waited until the unclaimed server was stopped (300 s, Sandbox gate
+    // sandbox-d19ecba13f3aa62ccdaeedde377a50ce). The turn that claims it publishes it as its runner.
+    this.standbys.arm(launch, (signal) => outsideRunCapture(async () => await new Promise<void>((resolve) => setImmediate(resolve)).then(() => startOpencodeNativeSession({
       bin: this.opts.bin,
       spawner: this.spawner,
       jailEnv: this.opts.jailEnv,
@@ -581,7 +585,7 @@ export class OpencodeBackend implements NativeSessionBackend {
           if (outputCap && configDir !== undefined) installOutputCapPlugin(configDir, outputCap.cap)
         },
       },
-    }, copy, null, signal)))
+    }, copy, null, signal))))
   }
 
   /**
