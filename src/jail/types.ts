@@ -8,6 +8,8 @@ import type { JailNetwork } from './egress.js'
 import type { LinuxJailBackend } from '../config.js'
 import type { TrustedHostServiceRegistration } from './egress-relay.js'
 
+export const OFFLINE_SHELL = '/run/cli-bridge/bash'
+
 export interface JailSpec {
   /** Writable scratch root; becomes HOME inside the jail. Must resolve
    * inside `projectDir` (enforced by {@link resolveJailRoot}). */
@@ -23,6 +25,8 @@ export interface JailSpec {
   readConfine?: boolean
   /** Egress (see egress.ts). Omitted means `none`. */
   network?: JailNetwork
+  /** Worker-only package and shell policy. The operator owns this independently of model access. */
+  offlineTools?: { isolateShell: boolean }
   /** Trusted admission only, never decoded from request JSON. Each claim is adopted by one spawn. */
   trustedHostServices?: readonly TrustedHostServiceRegistration[]
   /** Trusted admission only: host loopback ports this spawn reaches at the same address in its netns. */
