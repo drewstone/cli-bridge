@@ -47,7 +47,7 @@ export function opencodeStandbyEnabled(env: NodeJS.ProcessEnv = process.env): bo
  * Bridge itself fills in. Every other field is part of the launch, so a field this list does not know keeps two
  * requests apart.
  */
-const NOT_LAUNCH = new Set(['messages', 'stream', 'acquireDeadlineMs', 'profile_materialization_receipt', 'jailSpec', 'childLineage', 'childTrace'])
+const NOT_LAUNCH = new Set(['messages', 'stream', 'responseFormat', 'acquireDeadlineMs', 'profile_materialization_receipt', 'jailSpec', 'childLineage', 'childTrace'])
 
 function canonical(value: unknown): string | undefined {
   if (value === null) return 'null'
