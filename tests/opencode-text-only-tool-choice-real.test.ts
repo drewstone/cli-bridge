@@ -414,7 +414,7 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
       const cfg = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT!)
       cfg.provider[provider].options = { baseURL: local.localBaseUrl, apiKey: local.scopedApiKey }
       process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify(cfg)
-      const resumed = turn({ projectConfig: {}, request: {
+      const resumed = turn({ projectConfig: { autoupdate: false }, request: {
         model: `opencode/${provider}/m`, session_id: 'after-pressure',
         messages: [{ role: 'user', content: 'Continue after the other process exits.' }],
       } })
