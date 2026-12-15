@@ -4,10 +4,11 @@
  * `wake`, starts one more turn on its own (`system` `init`, an answer, a `result`) outside any Bridge turn, as
  * Claude Code does when a background task ends after the turn was settled. No model is called.
  *
- * That turn moves the native session past the boundary the Bridge recorded. A continuation that expects the
- * recorded boundary is refused `boundary_mismatch` with the boundary the session is at. A new operation that names
- * that boundary is the caller's acknowledgement of the move: the Bridge admits it, because the live session is
- * there. A boundary that is neither recorded nor live is still refused, and nothing reaches the runner.
+ * That turn moves the native session past the boundary the Bridge recorded. An ordinary turn is refused 409
+ * `context_boundary_mismatch` with both boundaries bound to the session's source run; a continuation that expects
+ * the recorded boundary is refused `boundary_mismatch` with the boundary the session is at. A new operation that
+ * names that boundary is the caller's acknowledgement of the move: the Bridge admits it, because the live session
+ * is there. A boundary that is neither recorded nor live is still refused, and nothing reaches the runner.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
@@ -120,26 +121,63 @@ describe('retained Claude session: a continuation that names the boundary the ru
     expect(document.capabilities.nativeContinuation).toBe(CAPABILITY)
   })
 
-  it('admits a new operation that names the live boundary, and refuses one that names neither', async () => {
-    const id = 'observed-boundary'
+  /**
+   * A session whose first turn was `wake`, after the runner's self-started turn: its recorded boundary (the durable
+   * proof of its source run) and what the runner has received.
+   */
+  const wokenSession = async (id: string) => {
     const cwd = await mkdtemp(join(root, 'work-'))
     const runnerLog = () => existsSync(join(cwd, 'runner.log')) ? readFileSync(join(cwd, 'runner.log'), 'utf8') : ''
     const turnsReceived = () => runnerLog().split('\n').filter((line) => line.startsWith('turn '))
+    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: 'unattended-allow' })
+    expect(created.status, await created.clone().text()).toBeLessThan(300)
+    const started = await call(`/v1/sessions/${id}/turns`, { message: 'wake', turn_id: `${id}-turn-1`, run_id: `${id}-run-1`, execution_id: `${id}-execution-1` })
+    expect(started.status, await started.clone().text()).toBe(202)
+    await until(() => runnerLog().includes('self-started turn'), 'the self-started turn')
+    let recorded: NativeContextBoundaryProof | undefined
+    for (let attempt = 0; attempt < 100 && recorded === undefined; attempt++) {
+      const session = await (await call(`/v1/sessions/${id}`)).json() as { turns?: number; context_boundary?: NativeContextBoundaryProof | null }
+      if (session.turns === 1 && session.context_boundary && 'boundary' in session.context_boundary) recorded = session.context_boundary
+      else await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    if (!recorded) throw new Error('the first turn recorded no boundary')
+    // Give the Bridge a moment to read the self-started turn's output.
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    return { recorded, turnsReceived }
+  }
+
+  it('refuses an ordinary turn with both boundaries, and admits a continuation from the live one', async () => {
+    const id = 'observed-boundary-turn'
     try {
-      const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: 'unattended-allow' })
-      expect(created.status, await created.clone().text()).toBeLessThan(300)
-      const started = await call(`/v1/sessions/${id}/turns`, { message: 'wake', turn_id: `${id}-turn-1`, run_id: `${id}-run-1`, execution_id: `${id}-execution-1` })
-      expect(started.status, await started.clone().text()).toBe(202)
-      await until(() => runnerLog().includes('self-started turn'), 'the self-started turn')
-      let recorded: NativeContextBoundaryProof | undefined
-      for (let attempt = 0; attempt < 100 && recorded === undefined; attempt++) {
-        const session = await (await call(`/v1/sessions/${id}`)).json() as { turns?: number; context_boundary?: NativeContextBoundaryProof | null }
-        if (session.turns === 1 && session.context_boundary && 'boundary' in session.context_boundary) recorded = session.context_boundary
-        else await new Promise((resolve) => setTimeout(resolve, 100))
-      }
-      if (!recorded) throw new Error('the first turn recorded no boundary')
-      // Give the Bridge a moment to read the self-started turn's output.
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      const { recorded, turnsReceived } = await wokenSession(id)
+      const refused = await call(`/v1/sessions/${id}/turns`, { message: 'next', turn_id: `${id}-turn-2`, run_id: `${id}-run-2`, execution_id: `${id}-execution-2` })
+      const refusal = await refused.json() as { error: { type: string; message: string; expected_boundary?: NativeContextBoundaryProof; actual_boundary?: NativeContextBoundaryProof } }
+      expect(refused.status, JSON.stringify(refusal)).toBe(409)
+      expect(refusal.error.type).toBe('context_boundary_mismatch')
+      expect(refusal.error.expected_boundary).toEqual(recorded)
+      const actual = refusal.error.actual_boundary
+      if (!actual) throw new Error(`the refusal named no actual boundary: ${JSON.stringify(refusal)}`)
+      // Bound to the session's source run, not to the refused turn's run.
+      expect(actual).toMatchObject({ runId: recorded.runId, provider: recorded.provider, environmentId: recorded.environmentId,
+        sessionId: recorded.sessionId, executionId: recorded.executionId, requestDigest: recorded.requestDigest })
+      expect(actual.boundary).not.toEqual(recorded.boundary)
+      expect(turnsReceived()).toEqual(['turn "wake"'])
+
+      const named = await call(`/v1/sessions/${id}/continue`, continuation('operation-after-turn', 'second', recorded, actual))
+      const namedBody = await named.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
+      expect(named.status, JSON.stringify(namedBody)).toBe(200)
+      expect(namedBody.acknowledgement.status).toBe('accepted')
+      expect(namedBody.result?.text).toContain('RAN second')
+      expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
+    } finally {
+      await call(`/v1/sessions/${id}/close`, {})
+    }
+  }, 90_000)
+
+  it('admits a new operation that names the live boundary, and refuses one that names neither', async () => {
+    const id = 'observed-boundary'
+    try {
+      const { recorded, turnsReceived } = await wokenSession(id)
 
       // 1. The recorded boundary is stale: refused, with where the session is now.
       const stale = await call(`/v1/sessions/${id}/continue`, continuation('operation-stale', 'first', recorded, recorded))

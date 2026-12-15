@@ -29,9 +29,28 @@ export class RetainedBoundaryError extends RetainedSessionError {
     code: string,
     readonly failure: RetainedBoundaryFailure,
     readonly actualBoundary?: NativeContextBoundaryProof,
+    /** The durable proof of the session's source run that the refused request was held to. */
+    readonly durableBoundary?: NativeContextBoundaryProof,
   ) {
     super(message, status, code)
     this.name = 'RetainedBoundaryError'
+  }
+
+  /**
+   * What a refused turn's error body says about the session: the durable boundary of its source run, and the
+   * live boundary bound to that same run. A caller continues from `actual_boundary` through the native
+   * continuation endpoint, naming the source run, without parsing the message.
+   */
+  boundaries(): { expected_boundary: NativeContextBoundaryProof; actual_boundary: NativeContextBoundaryProof } | undefined {
+    if (this.failure !== 'boundary_mismatch' || !this.durableBoundary || !this.actualBoundary) return undefined
+    return {
+      expected_boundary: this.durableBoundary,
+      actual_boundary: NativeContextBoundaryProofSchema.parse({
+        ...this.durableBoundary,
+        boundary: this.actualBoundary.boundary,
+        observedAt: this.actualBoundary.observedAt,
+      }),
+    }
   }
 }
 
@@ -117,6 +136,7 @@ export async function verifyRetainedBoundary(
       'context_boundary_mismatch',
       parsedObserved?.success ? 'boundary_mismatch' : 'unverified',
       parsedObserved?.success ? parsedObserved.data : undefined,
+      parsedExpected.data,
     )
   }
   return parsedObserved.data
@@ -175,6 +195,7 @@ export function staleBoundaryExpectation(durable: NativeContextBoundaryProof): R
     409,
     'context_boundary_mismatch',
     'boundary_mismatch',
+    durable,
     durable,
   )
 }
