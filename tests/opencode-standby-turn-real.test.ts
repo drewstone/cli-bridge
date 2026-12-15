@@ -178,8 +178,10 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       const tooled = await fetch(`${bridge.url}/v1/chat/completions`, request('RUN-TOOL then say finished.', 256, { stream: true }))
       const stream = await tooled.text()
       expect(tooled.status, stream).toBe(200)
-      expect(stream).toContain('call_echo')
-      expect(stream).toContain('standby-tool')
+      // The call carries OpenCode's part id, as under `opencode run` (extractToolUse), with the model's arguments.
+      expect(stream).toContain('"name":"bash"')
+      expect(stream).toContain('echo standby-tool')
+      expect(stream).toContain('"output":"standby-tool\\n"')
       expect(stream).toContain('finished')
 
       await pause(think)
