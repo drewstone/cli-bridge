@@ -183,35 +183,30 @@ class FakeNative implements NativeSession {
         type: 'plan',
         plan: { id: 'plan-1', revision: 1, title: 'Inspect', body: 'Read the file', submittedAt: '2026-08-02T00:00:00.000Z' },
       }
-      yield {
-        type: 'extension_ui_request',
-        id: 'permission-rich',
-        method: 'select',
-        title: 'Permission: read_file [cli-bridge-marker:fake-rich]',
-        options: ['allow_once', 'deny'],
-      }
-      await new Promise<void>((resolve, reject) => {
-        this.response = resolve
-        const onAbort = (): void => reject(new Error('aborted'))
-        signal.addEventListener('abort', onAbort, { once: true })
-      })
     }
     if (prompt === 'uninstrumented') {
       yield { type: 'extension_ui_request', id: 'native-input', method: 'input', title: 'Question', message: 'Which file?' }
     }
-    if (prompt === 'ask') {
-      yield {
-        type: 'extension_ui_request',
-        id: 'ui-1',
-        method: 'select',
-        title: 'Permission: bash [cli-bridge-marker:fake-ask]',
-        options: ['allow_once', 'deny'],
+    if (prompt === 'ask' || prompt === 'rich') {
+      // Pi registers the interaction before publishing it. The Bridge may answer before the next pull.
+      const answered = new Promise<void>(resolve => { this.response = resolve })
+      const wake = (): void => this.response?.()
+      signal.addEventListener('abort', wake, { once: true })
+      try {
+        yield {
+          type: 'extension_ui_request',
+          id: prompt === 'rich' ? 'permission-rich' : 'ui-1',
+          method: 'select',
+          title: prompt === 'rich'
+            ? 'Permission: read_file [cli-bridge-marker:fake-rich]'
+            : 'Permission: bash [cli-bridge-marker:fake-ask]',
+          options: ['allow_once', 'deny'],
+        }
+        if (!signal.aborted) await answered
+      } finally {
+        signal.removeEventListener('abort', wake)
+        this.response = null
       }
-      await new Promise<void>((resolve, reject) => {
-        this.response = resolve
-        const onAbort = (): void => reject(new Error('aborted'))
-        signal.addEventListener('abort', onAbort, { once: true })
-      })
     }
     if (prompt === 'end-with-ask') {
       yield {
