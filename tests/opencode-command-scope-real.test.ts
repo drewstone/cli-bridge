@@ -33,15 +33,17 @@ it.skipIf(!enabled)('offline OpenCode releases detached children on timeout whil
     { command: `setsid flock -n server.lock node -e '${service}' </dev/null >server.log 2>&1 & while ! test -s port; do sleep .05; done`,
       timeout: 10_000 },
   ]
-  const unlocked = (name: string) => spawnSync('flock', ['-n', join(cwd, name), 'true'], { timeout: 3_000 }).status === 0
+  const held = 42
+  const lockStatus = (name: string, waitSeconds = 0) => spawnSync('flock',
+    ['-E', String(held), '-w', String(waitSeconds), join(cwd, name), 'true'], { timeout: 3_000 }).status
   const peer = createServer(async (req, res) => {
     let buf = ''
     for await (const chunk of req) buf += chunk
     if (req.url !== '/v1/chat/completions' || ++requests > 3) { res.writeHead(400).end(); return }
     const answered = JSON.parse(buf).messages.filter((m: { role: string }) => m.role === 'tool')
     if (answered.length === commands.length && existsSync(join(cwd, 'started'))) {
-      lockFree = unlocked('lock')
-      running = existsSync(join(cwd, 'port')) && !unlocked('server.lock')
+      lockFree = lockStatus('lock') === 0
+      running = existsSync(join(cwd, 'port')) && lockStatus('server.lock') === held
     }
     const next = requests === 1 ? commands : [{ command: `node -e '${readService}'`, timeout: 12_000 }]
     const tools = next.map(({ command, timeout }, index) => ({ index, id: 'call_' + (index + answered.length), type: 'function',
@@ -88,7 +90,9 @@ it.skipIf(!enabled)('offline OpenCode releases detached children on timeout whil
       expect(result(3)?.metadata.exit).toBe(0)
       expect(running).toBe(true)
       expect(result(4)?.output).toContain('still-serving')
-      expect(unlocked('server.lock')).toBe(true)
+      // bwrap reports OpenCode's exit before Linux finishes closing the background server's files.
+      // Wait for that lock only. The timed-out command had to release its own before the next turn.
+      expect(lockStatus('server.lock', 2)).toBe(0)
     } finally { await wrap.cleanup?.() }
     const connected = hostRequestJail(req, 'opencode', { ...env, BRIDGE_JAIL_NETWORK: 'relay', BRIDGE_JAIL_RELAY_ALLOW: 'registry.npmjs.org' })!
     connected.authSources = []
