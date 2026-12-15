@@ -1,6 +1,7 @@
 /** Codex native execution and retained context import; cli-bridge owns the JSONL and app-server transports. */
 
 import { withResolvedResources } from '../profile-resources.js'
+import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { basename, dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -8,7 +9,7 @@ import { homedir, tmpdir } from 'node:os'
 import { registerJailReadable } from '../jail/index.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
 import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeRunnerCommand, NativeSession, NativeSessionBackend,
-  NativeSubscriptionInvocation, PreparedContextTransfer } from './types.js'
+  NativeSubscriptionInvocation, PreparedContextTransfer, RetainedLaunchCapture } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, BRIDGE_RESERVED_FAILURE_CODES, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
@@ -230,11 +231,11 @@ export class CodexBackend implements NativeSessionBackend {
    * one-shot turn does: the same jail, profile workspace, per-session CODEX_HOME with the turn's MCP servers, Router
    * route and subscription admission.
    */
-  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig } = await this.launch(req, session, signal ?? new AbortController().signal, {
-      head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
+    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture } = await this.launch(req, session, signal ?? new AbortController().signal, {
+      head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
     const native = new CodexNativeSession(spawned, {
       capabilities: this.nativeCapabilities(),
       cwd: cwd ?? process.cwd(),
@@ -242,7 +243,7 @@ export class CodexBackend implements NativeSessionBackend {
       readOnly,
       ...(threadConfig ? { threadConfig } : {}),
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
-      cleanup: releaseState,
+      cleanup: capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState,
     })
     try {
       req.subscriptionAdmission?.require()
@@ -254,6 +255,7 @@ export class CodexBackend implements NativeSessionBackend {
       throw error
     }
     return Object.assign(native, {
+      ...(capture && { captureTurn: capture.bind(native) }),
       ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
@@ -512,9 +514,9 @@ export class CodexBackend implements NativeSessionBackend {
     req: ChatRequest,
     session: SessionRecord | null,
     signal: AbortSignal,
-    command: { head: string[]; resume?: string; tail?: () => string[]; stdio: ['ignore' | 'pipe', 'pipe', 'pipe'] },
+    command: { head: string[]; resume?: string; tail?: () => string[]; stdio: ['ignore' | 'pipe', 'pipe', 'pipe']; evidence?: RetainedLaunchCapture },
   ): Promise<{ cwd: string | undefined; spawned: Awaited<ReturnType<Spawner>>; releaseState: () => void;
-    invocation: NativeSubscriptionInvocation; readOnly: boolean
+    invocation: NativeSubscriptionInvocation; readOnly: boolean; capture?: ReturnType<typeof retainedNativeCapture>
     /** `thread/start` config overrides: the request's MCP servers when the thread runs on the user's own Codex home. */
     threadConfig?: Record<string, unknown> }> {
     // The host user's configuration is the user's own Codex home: its config.toml with their MCP servers, AGENTS.md,
@@ -681,6 +683,7 @@ export class CodexBackend implements NativeSessionBackend {
 
     let spawned: Awaited<ReturnType<Spawner>>
     let invocation: NativeSubscriptionInvocation
+    let capture: ReturnType<typeof retainedNativeCapture> | undefined
     try {
       signal.throwIfAborted()
       // RPC and exec JSONL name reroutes only. Request Codex core's matching
@@ -702,7 +705,9 @@ export class CodexBackend implements NativeSessionBackend {
       invocation = { env: finalEnv, cwd: cwd ?? process.cwd(), model: req.model, args, flags: nativeConfigFlags,
         executor: this.spawner.executionEnvironment }
       await admitNativeSubscription(req, invocation)
-      spawned = await this.spawner(this.opts.bin, args, {
+      if (command.evidence && req.jailSpec && cwd && !session?.internalId)
+        capture = retainedNativeCapture(command.evidence, req, cwd, 'codex', this.spawner, [])
+      spawned = await (capture?.spawn ?? this.spawner)(this.opts.bin, args, {
         nativeStore: 'codex',
         signal,
         stdio: command.stdio,
@@ -723,11 +728,11 @@ export class CodexBackend implements NativeSessionBackend {
         throw new BackendError(`Codex launch aborted during spawn; termination ${outcome}`, 'aborted')
       }
     } catch (error) {
-      releaseState()
+      try { await capture?.close() } finally { releaseState() }
       throw error
     }
     const threadConfig = userSetup ? codexMcpThreadConfig(mcpServers) : undefined
-    return { cwd, spawned, releaseState, invocation, readOnly, ...(threadConfig ? { threadConfig } : {}) }
+    return { cwd, spawned, releaseState, invocation, readOnly, capture, ...(threadConfig ? { threadConfig } : {}) }
   }
 
   private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {

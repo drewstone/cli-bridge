@@ -1,22 +1,24 @@
-import type { ChatRequest, RetainedLaunchCapture } from '../backends/types.js'
+import type { ChatRequest, NativeSession, RetainedLaunchCapture } from '../backends/types.js'
 import { privateExecutionRedaction } from '../private-mcp.js'
 import type { NativeRunCapture, RunSnapshot } from '../runs/types.js'
-import { captureTerminalNativeFamily } from './native-capture.js'
+import { captureTerminalNativeFamily, type NativeJournalCursor } from './native-capture.js'
 import { privateCopyRedactor, retainedProcessCapture } from './raw-capture.js'
 import type { Spawner, SpawnResult } from './types.js'
 
 /**
- * A server's one child and redactor survive turn handoffs together. Per-turn snapshots name the
- * observed message in that exact server's private database. Its actual exit seals the frame stream.
+ * The same child and redactor survive handoffs. Each turn commits either an observed database
+ * message or a strict extension of the last journal snapshot. Only child exit seals the frame stream.
  */
-export function retainedOpenCodeCapture(
-  { root, snapshot: first }: RetainedLaunchCapture,
-  request: ChatRequest, cwd: string, bin: string, spawner: Spawner, launchSecrets: string[],
+export function retainedNativeCapture(
+  { root, snapshot: first, observe }: RetainedLaunchCapture,
+  request: ChatRequest, cwd: string, backend: 'codex' | 'claude-code' | 'opencode',
+  spawner: Spawner, launchSecrets: string[], bin?: string,
 ) {
   const profileDigest = request.profile_materialization_receipt?.effectiveProfileDigest ?? null
   const values = [...privateExecutionRedaction(request, first, profileDigest).values, ...launchSecrets]
   const redactor = privateCopyRedactor(values)
-  const raw = retainedProcessCapture(first, 'opencode', cwd, root, values)
+  const raw = root && retainedProcessCapture(first, backend, cwd, root, values)
+  const journal: NativeJournalCursor | undefined = backend === 'opencode' ? undefined : {}
   let store: SpawnResult['effectiveNativeStore']
   let closing = false
   let pending: Promise<NativeRunCapture> | undefined
@@ -24,21 +26,29 @@ export function retainedOpenCodeCapture(
   let latest: { runId: string; requestDigest: string; capture: NativeRunCapture } | undefined
   const unavailable = (reason: string): NativeRunCapture => ({ status: 'unavailable', reason })
   return {
+    bind(native: NativeSession) {
+      return (snapshot: RunSnapshot) => this.turn(snapshot, native.providerSessionId())
+    },
     async spawn(...args: Parameters<Spawner>) {
-      const spawned = await raw.start(() => spawner(...args))
+      const spawned = await (raw ? raw.start(() => spawner(...args)) : spawner(...args))
       store = spawned.effectiveNativeStore
       return spawned
     },
-    async turn(snapshot: RunSnapshot, sessionId: string | null, messageId: string | null): Promise<NativeRunCapture> {
-      if (closing || pending || !sessionId || !messageId || messageId === lastMessageId ||
+    async turn(snapshot: RunSnapshot, sessionId: string | null, messageId?: string | null): Promise<NativeRunCapture> {
+      if (closing || pending || !sessionId || (!journal && (!messageId || messageId === lastMessageId)) ||
         snapshot.sessionId !== first.sessionId || snapshot.sessionId !== request.session_id)
         return unavailable('native-execution-binding-unavailable')
-      lastMessageId = messageId
+      lastMessageId = messageId ?? undefined
       try {
+        if (observe && snapshot.sessionId && profileDigest && store?.basis === 'host-jail' && store.harness === backend) {
+          observe({ runId: snapshot.id, requestDigest: snapshot.requestDigest, sessionId: snapshot.sessionId,
+            profileDigest, cwd, nativeSessionId: sessionId, store }, values)
+        }
+        if (!raw || !root) return unavailable('native-capture-not-configured')
         const process = raw.observe(sessionId)
         if (!process) return unavailable('native-live-process-unavailable')
         pending = captureTerminalNativeFamily({
-          snapshot, backend: 'opencode', cwd, profileDigest, store, root, messageId, opencodeExecutable: bin,
+          snapshot, backend, cwd, profileDigest, store, root, messageId: messageId ?? undefined, journal, opencodeExecutable: bin,
           nativeSessionIds: [sessionId], processIds: [process.captureId], processes: [process],
           redact: redactor.redact,
         })
@@ -53,7 +63,7 @@ export function retainedOpenCodeCapture(
       closing = true
       try {
         await pending?.catch(() => {})
-        await raw.close({ latestSnapshot: latest })
+        if (raw) await raw.close({ latestSnapshot: latest })
       } finally { redactor.close() }
     },
   }

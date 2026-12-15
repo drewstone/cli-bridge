@@ -14,7 +14,7 @@ import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { retainedOpenCodeCapture } from '../executors/retained-opencode-capture.js'
+import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { assertModeSupported } from '../modes.js'
@@ -151,11 +151,11 @@ export async function startOpencodeNativeSession(
     await prepareOpencodePluginPackage(options.version, codingPlan?.env ?? env)
     // A resumed database can contain values this process has never admitted. Never copy it on trust.
     const capture = options.capture && req.jailSpec && cwd && !session?.internalId
-      ? retainedOpenCodeCapture(options.capture, req, cwd, options.bin, options.spawner, [
+      ? retainedNativeCapture(options.capture, req, cwd, 'opencode', options.spawner, [
           password, Buffer.from(`opencode:${password}`).toString('base64'),
           ...(codingPlan ? [codingPlan.scopedApiKey] : []),
           ...(req.protectedModelCredential ? [req.protectedModelCredential.token] : []),
-        ])
+        ], options.bin)
       : undefined
     if (capture) cleanups.push(capture.close)
     spawned = await (capture?.spawn ?? options.spawner)(process.execPath, args, {
