@@ -930,8 +930,10 @@ class OpencodeTurnReader {
   private readonly startedTools = new Set<string>()
   private toolSession: string | null = null
   private billedOutputTokens = 0
-  /** The turn's last step receipt so far: why it ended and what it spent. */
-  private lastStep: { reason: unknown; tokens: unknown } | undefined
+  /** The turn's last step receipt so far: why it ended, what it spent, and whether it wrote answer text or called a tool. */
+  private lastStep: { reason: unknown; tokens: unknown; wrote: boolean } | undefined
+  /** The current step wrote answer text or called a tool. */
+  private stepWrote = false
 
   constructor(
     private readonly watch: RunnerWatch,
@@ -942,11 +944,11 @@ class OpencodeTurnReader {
 
   /**
    * The delta that ends a turn the runner reported failed, or null: the error it reported, else the output cap when
-   * the turn's last model call stopped there before the turn wrote an answer or called a tool. A turn that wrote
-   * something first still ends `length`.
+   * the turn's last model call stopped there before it wrote answer text or called a tool, whatever earlier calls did.
+   * A last call that wrote part of an answer first still ends `length`.
    */
   failedOutcome(): ChatDelta | null {
-    const capped = this.lastStep?.reason === 'length' && !this.emittedContent && !this.emittedToolCall
+    const capped = this.lastStep?.reason === 'length' && !this.lastStep.wrote
       ? { message: opencodeOutputCapMessage(this.outputTokenFlag, this.lastStep.tokens), type: OUTPUT_CAP_FAILURE }
       : null
     const failure = this.sawError ?? capped
@@ -993,6 +995,7 @@ class OpencodeTurnReader {
         this.watch.openTools.set(started.id, started.name)
         yield { tool_calls: [started] }
         this.emittedToolCall = true
+        this.stepWrote = true
       }
       return false
     }
@@ -1002,7 +1005,8 @@ class OpencodeTurnReader {
       const model = this.modelObservations.observe(ev, this.internalSessionId)
       if (model) yield { provider_models: [model] }
       stepReason = (ev.part as { reason?: unknown } | undefined)?.reason
-      this.lastStep = { reason: stepReason, tokens: (ev.part as { tokens?: unknown } | undefined)?.tokens }
+      this.lastStep = { reason: stepReason, tokens: (ev.part as { tokens?: unknown } | undefined)?.tokens, wrote: this.stepWrote }
+      this.stepWrote = false
       if (stepReason !== 'tool-calls') this.sawTerminal = true
       // The provider stopped the completion at the request's output cap.
       if (stepReason === 'length') this.sawNativeLength = true
@@ -1078,11 +1082,12 @@ class OpencodeTurnReader {
         (['message', 'message.completed'].includes(type) && ev.role === 'assistant')
       yield { content: text, ...(assistant ? { final_text: text } : {}) }
       this.emittedContent = true
+      this.stepWrote = true
     }
     const toolCall = extractToolUse(ev)
     // `run` prints a tool part only once it has finished. A call the plugin reported at its
     // start gets only its outcome here; one it missed is reported whole, call and outcome.
-    if (toolCall && !this.startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; this.emittedToolCall = true }
+    if (toolCall && !this.startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; this.emittedToolCall = this.stepWrote = true }
     const toolResult = extractToolResult(ev)
     if (toolResult) { this.watch.openTools.delete(toolResult.id); yield { tool_results: [toolResult] } }
     return false

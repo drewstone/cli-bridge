@@ -999,10 +999,10 @@ function opencodeStep(
   let nextContentIndex = 0
   let processing = false
   let failure: string | null = null
-  /** The turn wrote answer text or called a tool. */
+  /** The current model call wrote answer text or called a tool. */
   let wrote = false
-  /** The turn's last step receipt so far: why it ended and what it spent. */
-  let lastStep: { reason: unknown; tokens: unknown } | undefined
+  /** The turn's last step receipt so far: why it ended, what it spent, and whether that call wrote anything. */
+  let lastStep: { reason: unknown; tokens: unknown; wrote: boolean } | undefined
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const modelEvents = (match: ReturnType<OpencodeModelObservations['observeRetained']>): StreamEvent[] =>
     match?.first ? [raw({ type: 'raw', data: { model: match.model, provider_models: [match.model] } })] : []
@@ -1027,8 +1027,9 @@ function opencodeStep(
     const type = String(event.type ?? '')
     const props = recordValue(event.properties) ?? {}
     if (type === OPENCODE_TURN_SETTLED) {
-      // A turn whose last model call stopped at the output cap before it wrote anything has no answer to complete.
-      if (!failure && !wrote && lastStep?.reason === 'length')
+      // A turn whose last model call stopped at the output cap before it wrote anything has no answer to complete,
+      // whatever its earlier calls did.
+      if (!failure && lastStep?.reason === 'length' && !lastStep.wrote)
         failure = `${OUTPUT_CAP_FAILURE}: ${opencodeOutputCapMessage(native.outputTokenCap, lastStep.tokens)}`
       if (!native.outputSchemaDigest || failure) return [settledStatus(failure)]
       const receipt = agentStructuredOutputReceiptSchema.safeParse({
@@ -1079,8 +1080,9 @@ function opencodeStep(
         const shell = opencodeShellOutcome(name, state)
         const status = shell?.error ? 'error' : state.status
         if ((status !== 'pending' && status !== 'running' && status !== 'completed' && status !== 'error') || tools.get(id) === status) return []
+        // A call's first part arrives during the model call that made it; later ones may arrive after it ended.
+        if (!tools.has(id)) wrote = true
         tools.set(id, status)
-        wrote = true
         const outcome = status === 'completed' ? { output: state.output }
           : shell?.error ? { error: state.error ?? shell.error, result: state.output }
           : status === 'error' ? { error: state.error } : undefined
@@ -1095,7 +1097,8 @@ function opencodeStep(
       if (kind === 'step-finish') {
         if (steps.has(partId)) return []
         steps.add(partId)
-        lastStep = { reason: part.reason, tokens: part.tokens }
+        lastStep = { reason: part.reason, tokens: part.tokens, wrote }
+        wrote = false
         const match = models.observeRetained(event, native.providerSessionId())
         const events = modelEvents(match)
         const usage = opencodeStepUsage(part)

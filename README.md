@@ -357,13 +357,14 @@ Behavior:
   budget plugin and no pinned title. A lower operator flag still wins by `min`, and a value that
   is not a positive safe integer is refused before spawn. Without it each call runs at OpenCode's
   32000 default, which a reasoning model can spend on hidden reasoning alone.
-- An OpenCode turn whose last model call ended `finish_reason: "length"` before the turn wrote any
-  answer text or called a tool fails with type `output_cap` and a message naming the cap in effect
-  and the call's reasoning and output tokens, instead of "no stream output" or an empty success.
+- An OpenCode turn whose last model call ended `finish_reason: "length"` before that call wrote any
+  answer text or called a tool fails with type `output_cap`, whatever earlier calls did. Its message
+  names the cap in effect and the call's reasoning and output tokens. Before, such a turn ended as
+  "no stream output", an empty success, or a `length` finish after its tool calls.
   An OpenCode error that names Tangle Router's `reasoning_budget_exhausted` code or a
   `finish_reason=length` truncation fails the same way with the provider's own message. A
   retained session's canonical status has no type field, so its failed status detail starts with
-  `output_cap: `. A turn that wrote part of an answer first still ends `length`
+  `output_cap: `. A last call that wrote part of an answer first still ends `length`
   (`tests/opencode-profile-call-cap-real.test.ts`).
 - A stateless OpenCode turn that carries a profile also starts the `opencode serve` that the next turn of the same
   launch will use: the same model, profile, working directory and every other request field except the messages.

@@ -11,8 +11,9 @@
  *   `opencode serve` (Braid's), the next session's server started before it existed, `opencode run`, and the standby
  *   server a stateless turn starts for the next one. A waiting server started with another cap never serves a turn,
  *   and a lower operator flag still wins;
- * - a turn whose model call ended `length` with reasoning only fails `output_cap`, naming the cap, on a retained
- *   session and on `opencode run`; one that wrote part of an answer first still ends `length`;
+ * - a turn whose last model call ended `length` with reasoning only fails `output_cap`, naming the cap, on a retained
+ *   session and on `opencode run`, also after earlier calls ran a tool; one that wrote part of an answer first still
+ *   ends `length`;
  * - the Router's `reasoning_budget_exhausted` error frame fails `output_cap` with the Router's own message.
  *
  * Real Bridge, real OpenCode, a local scripted model that records each request's `max_tokens`. Skipped when the
@@ -50,11 +51,16 @@ function chunk(delta: Record<string, unknown>, finish: string | null = null, usa
     ...(usage ? { usage } : {}) })
 }
 
-/** The scripted model: what it answers depends on a marker in the prompt. */
-function answer(body: string): string {
+/** The scripted model: what it answers depends on a marker in the prompt and whether a tool already answered. */
+function answer(body: string, toolAnswered: boolean): string {
   const thinking = chunk({ role: 'assistant', reasoning_content: 'Weighing the tide tables against the harbor charts. ' })
   const spent = { prompt_tokens: 30, completion_tokens: 40, total_tokens: 70, completion_tokens_details: { reasoning_tokens: 40 } }
-  if (body.includes('REASON-ONLY')) return `${thinking}${chunk({}, 'length', spent)}data: [DONE]\n\n`
+  if (body.includes('TOOL-THEN-CAP') && !toolAnswered) {
+    return `${chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_tide', type: 'function',
+      function: { name: 'bash', arguments: JSON.stringify({ command: 'echo tide', description: 'Read the tide' }) } }] })}`
+      + `${chunk({}, 'tool_calls', { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 })}data: [DONE]\n\n`
+  }
+  if (body.includes('REASON-ONLY') || body.includes('TOOL-THEN-CAP')) return `${thinking}${chunk({}, 'length', spent)}data: [DONE]\n\n`
   if (body.includes('PARTIAL-THEN-CAP')) {
     return `${chunk({ role: 'assistant', content: 'The harbor porpoise swims' })}${chunk({}, 'length', { prompt_tokens: 30, completion_tokens: 40, total_tokens: 70 })}data: [DONE]\n\n`
   }
@@ -85,9 +91,9 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
   const wire = (marker: string): unknown[] => [...new Set(calls.filter((entry) => entry.body.includes(marker)).map((entry) => entry.maxTokens))]
 
   /** A retained session's first turn, as Braid sends it: the run's status and its canonical events. */
-  const retained = async (id: string, message: string, waitMs = 60_000): Promise<{ status: string; events: string }> => {
+  const retained = async (id: string, message: string, waitMs = 60_000, policy = 'interactive'): Promise<{ status: string; events: string }> => {
     const created = await call('/v1/sessions', { id, model: `opencode/${PROVIDER}/m`, cwd, agent_profile: profile(PROFILE_CAP),
-      interaction_policy: 'interactive', metadata: { retainedIdempotencyKey: `environment-braid-${id}` } })
+      interaction_policy: policy, metadata: { retainedIdempotencyKey: `environment-braid-${id}` } })
     expect(created.status, await created.text()).toBe(201)
     const runId = `${id}-run`
     const posted = await call(`/v1/sessions/${id}/turns`, { run_id: runId, execution_id: runId, turn_id: `${runId}-turn`,
@@ -145,10 +151,10 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
       let body = ''
       req.on('data', (data: Buffer) => { body += data.toString('utf8') })
       req.on('end', () => {
-        const request = JSON.parse(body) as { max_tokens?: unknown; max_completion_tokens?: unknown }
+        const request = JSON.parse(body) as { max_tokens?: unknown; max_completion_tokens?: unknown; messages?: Array<{ role?: string }> }
         calls.push({ maxTokens: request.max_tokens ?? request.max_completion_tokens, body })
         res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.end(answer(body))
+        res.end(answer(body, request.messages?.some((message) => message.role === 'tool') === true))
       })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -235,8 +241,14 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
     const session = await retained('capped-session', 'Think it over. REASON-ONLY')
     const run = await stateless('capped-run', 'Think it over. REASON-ONLY', null)
     const partial = await stateless('partial-run', 'Start the passage. PARTIAL-THEN-CAP', null)
+    // A coding turn runs tools first; the call that reached the cap is a later one.
+    const afterTool = await retained('tool-capped-session', 'Check the tide, then think. TOOL-THEN-CAP', 60_000, 'unattended-allow')
+    const afterToolRun = await stateless('tool-capped-run', 'Check the tide, then think. TOOL-THEN-CAP', null)
     console.info(`[profile-call-cap] reasoning-only length: retained ${session.status} detail ${JSON.stringify(detail(session.events))}; `
-      + `opencode run ${run.status} ${run.text.slice(0, 600)}; partial answer ${partial.status} ${partial.text.slice(0, 300)}`)
+      + `opencode run ${run.status} ${run.text.slice(0, 600)}; partial answer ${partial.status} ${partial.text.slice(0, 300)}; `
+      + `after a tool: retained ${afterTool.status} detail ${JSON.stringify(detail(afterTool.events))}, opencode run ${afterToolRun.status} `
+      + `${afterToolRun.text.slice(0, 600)}; model calls after a tool: retained ${calls.filter((entry) => entry.body.includes('[tool-capped-session]')).length}, `
+      + `opencode run ${calls.filter((entry) => entry.body.includes('[tool-capped-run]')).length}`)
     // Braid's retained session: the canonical status carries no type, so its detail starts with it.
     expect(detail(session.events)).toMatch(
       /^output_cap: the model reached its 131072-token output cap \(finish_reason=length\) before writing an answer; its last call spent \d+ tokens on reasoning/u)
@@ -251,6 +263,13 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
     const truncated = JSON.parse(partial.text) as { choices: Array<{ finish_reason: string; message: { content: string } }> }
     expect(truncated.choices[0]!.finish_reason).toBe('length')
     expect(truncated.choices[0]!.message.content).toContain('The harbor porpoise swims')
+    // A tool call in an earlier model call does not make the capped last one an answer.
+    expect(detail(afterTool.events)).toMatch(/^output_cap: the model reached its 131072-token output cap \(finish_reason=length\)/u)
+    expect(afterTool.status).toBe('error')
+    expect(afterToolRun.status).toBe(502)
+    const afterToolFailure = (JSON.parse(afterToolRun.text) as { error: { type: string; message: string } }).error
+    expect(afterToolFailure.type).toBe('output_cap')
+    expect(afterToolFailure.message).toMatch(/^opencode: the model reached its 32000-token output cap \(finish_reason=length\)/u)
   }, 300_000)
 
   it('fails a turn the Router refused for a spent reasoning budget as output_cap, with the Router\'s message', async () => {
