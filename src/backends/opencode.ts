@@ -19,7 +19,7 @@
 
 import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
 import { versionHealth } from './health.js'
-import { BackendError, terminalOutcome } from './types.js'
+import { BackendError, JSON_MODE_DIRECTIVE, terminalOutcome, wantsJsonObject } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
@@ -370,7 +370,10 @@ export class OpencodeBackend implements NativeSessionBackend {
     const outputCap = resolveOpencodeOutputTokenCap(req, profileForControls)
     const outputTokenFlag = opencodeOutputTokenFlag(outputCap, profileForControls)
 
-    const prompt = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
+    // OpenCode's --format json frames runner events. The answer format belongs to this turn,
+    // whether the prompt goes to stdin, a waiting server or a resumed session.
+    const task = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
+    const prompt = wantsJsonObject(req) ? `${JSON_MODE_DIRECTIVE}\n\n${task}` : task
     const model = opencodeModelSpec(req.model)
 
     // Reject unsupported profile plans before writing a request-scoped

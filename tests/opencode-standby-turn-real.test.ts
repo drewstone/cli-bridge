@@ -19,6 +19,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { observeWarmServers } from './opencode-warm-servers.js'
 import { loadConfig, startServer } from '../src/server.js'
 import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
+import { JSON_MODE_DIRECTIVE } from '../src/backends/types.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -77,7 +78,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
           ]))
           return
         }
-        res.end(sse([chunk({ role: 'assistant', content: toolAnswered ? 'finished' : 'OK' }), chunk({}, 'stop', { prompt_tokens: 11, completion_tokens: 2 })]))
+        res.end(sse([chunk({ role: 'assistant', content: toolAnswered ? '{"state":"finished"}' : 'OK' }), chunk({}, 'stop', { prompt_tokens: 11, completion_tokens: 2 })]))
       })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -180,7 +181,10 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
 
       // A tool call and its outcome arrive through the same server, in a streamed answer.
       const toolServer = servers.beforeSend()
-      const tooled = await fetch(`${bridge.url}/v1/chat/completions`, request('RUN-TOOL then say finished.', 256, { stream: true }))
+      const toolIndex = calls.length
+      const tooled = await fetch(`${bridge.url}/v1/chat/completions`, request('RUN-TOOL then report state finished.', 256, {
+        stream: true, response_format: { type: 'json_object' },
+      }))
       const stream = await tooled.text()
       expect(tooled.status, stream).toBe(200)
       runners.add(toolServer())
@@ -189,6 +193,9 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       expect(stream).toContain('echo standby-tool')
       expect(stream).toContain('"output":"standby-tool\\n"')
       expect(stream).toContain('finished')
+      // A server launched by plain chat must apply the new turn's format, including after a tool call.
+      expect(second.call?.body).not.toContain(JSON_MODE_DIRECTIVE)
+      expect(calls.slice(toolIndex).map(call => call.body.split(JSON_MODE_DIRECTIVE).length - 1)).toEqual([1, 1])
 
       await pause(think)
 
@@ -197,6 +204,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       const started = Date.now()
       const refused = await turn('RETRY-LATER')
       expect(refused.status, refused.text).toBe(502)
+      expect(refused.call?.body).not.toContain(JSON_MODE_DIRECTIVE)
       runners.add(refusedServer())
       expect(refused.text).toContain('upstream_unavailable')
       expect(refused.text).toMatch(/wait \d+ s before retrying/u)
