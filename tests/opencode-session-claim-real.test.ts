@@ -18,6 +18,7 @@ import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { observeWarmServers } from './opencode-warm-servers.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -121,6 +122,7 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       return { reachMs: reached ? reached.at - sent : Number.POSITIVE_INFINITY, status, body }
     }
     const leftovers = (): string[] => readdirSync(process.env.TMPDIR!).filter((name) => /^\.cli-bridge-(opencode-profile|ocs)-/u.test(name))
+    const servers = observeWarmServers()
     try {
       // Braid lists the models at launch; that probe reads OpenCode's version and installs its plugin package.
       const models = await call('/v1/models')
@@ -146,13 +148,17 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
 
       // The next task's session claims the waiting server.
       await create('task-2')
+      const firstServer = servers.beforeSend()
       const claimed = await turn('task-2', 'task-2-run')
       expect(claimed.status, claimed.body).toBe('done')
+      const claimedSocket = firstServer()
       expect(claimed.reachMs, `the first prompt on a new session reached the model after ${claimed.reachMs} ms; on one that started its own server, after ${cold.reachMs} ms`)
         .toBeLessThan(cold.reachMs / 2)
       // The session goes on on the same server.
+      const secondServer = servers.beforeSend()
       const again = await turn('task-2', 'task-2-run-2')
       expect(again.status, again.body).toBe('done')
+      expect(secondServer()).toBe(claimedSocket)
       expect(again.reachMs).toBeLessThan(cold.reachMs / 2)
       await call('/v1/sessions/task-2/close', {})
 
@@ -169,18 +175,27 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       expect(relisted.ok).toBe(true)
       await pause(5_000)
       await create('task-3')
+      const nextServer = servers.beforeSend()
       const relaunched = await turn('task-3', 'task-3-run')
       expect(relaunched.status, relaunched.body).toBe('done')
+      const relistedSocket = nextServer()
+      expect(relistedSocket).not.toBe(claimedSocket)
       expect(relaunched.reachMs, `after the models were listed again, the first prompt reached the model after ${relaunched.reachMs} ms`)
         .toBeLessThan(cold.reachMs / 2)
-      console.info(`[session-claim] first prompt to model: own server ${cold.reachMs} ms; claimed ${claimed.reachMs} ms; claimed after a relisting ${relaunched.reachMs} ms; a later prompt on a claimed server ${again.reachMs} ms`)
+      const nextAgain = servers.beforeSend()
+      const repeated = await turn('task-3', 'task-3-run-2')
+      expect(repeated.status, repeated.body).toBe('done')
+      expect(repeated.reachMs).toBeLessThan(cold.reachMs / 2)
+      expect(nextAgain()).toBe(relistedSocket)
+      console.info(`[session-claim] ms to model: own ${cold.reachMs}, claimed ${claimed.reachMs}/${again.reachMs}, relisted ${relaunched.reachMs}/${repeated.reachMs}`)
       // A claimed server is loaded for its first prompt (`warm`): that prompt costs little more than a later one on
       // the same server. Without the warm-up reads it cost 0.3 to 0.6 s more here.
-      const extra = { claimed: claimed.reachMs - again.reachMs, relaunched: relaunched.reachMs - again.reachMs }
+      const extra = { claimed: claimed.reachMs - again.reachMs, relaunched: relaunched.reachMs - repeated.reachMs }
       expect(Math.max(extra.claimed, extra.relaunched),
         `ms a claimed server's first prompt took to the model beyond a later prompt on it: ${JSON.stringify(extra)}`)
         .toBeLessThan(FIRST_PROMPT_EXTRA_MS)
     } finally {
+      servers.close()
       for (const id of ['task-1', 'other', 'task-2', 'task-3']) await call(`/v1/sessions/${id}/close`, {}).catch(() => {})
       await bridge.close()
     }
