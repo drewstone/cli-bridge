@@ -18,6 +18,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { Session } from 'node:inspector/promises'
+import { basename } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
 import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
@@ -212,11 +214,47 @@ describe.skipIf(!ENABLED)('a retained opencode turn with a long reasoning part',
     const posted = await call(`/v1/sessions/${id}/turns`, { run_id: runId, execution_id: runId, turn_id: `${runId}-turn`,
       message: 'Plan the harbor survey. LONG-REASONING', interactions: { permission: true } })
     expect(posted.ok, await posted.text()).toBe(true)
+    const session = new Session()
+    session.connect()
+    await session.post('Profiler.enable')
+    await session.post('Profiler.setSamplingInterval', { interval: 500 })
+    await session.post('Profiler.start')
     const report = next('report') as Promise<unknown> as Promise<Report>
     worker.postMessage({ type: 'probe', bridge: bridge.url, key: KEY, runId })
     const result = await report
     await call(`/v1/sessions/${id}/close`, {})
     console.info(`[long-reasoning] ${JSON.stringify(result)}`)
+    type Node = { id: number; callFrame: { functionName: string; url: string; lineNumber: number }; children?: number[] }
+    const { profile } = await session.post('Profiler.stop') as unknown as { profile: { nodes: Node[]; samples: number[]; timeDeltas: number[] } }
+    const byId = new Map(profile.nodes.map((node) => [node.id, node]))
+    const parent = new Map<number, number>()
+    for (const node of profile.nodes) for (const child of node.children ?? []) parent.set(child, node.id)
+    const key = (node: Node): string => `${node.callFrame.functionName || '(anon)'} ${basename(node.callFrame.url || '?')}:${node.callFrame.lineNumber + 1}`
+    const self = new Map<string, number>()
+    const total = new Map<string, number>()
+    let all = 0
+    profile.samples.forEach((id, index) => {
+      const ms = (profile.timeDeltas[index + 1] ?? 0) / 1000
+      const node = byId.get(id)!
+      if (['(idle)', '(program)', '(garbage collector)'].includes(node.callFrame.functionName)) {
+        self.set(node.callFrame.functionName, (self.get(node.callFrame.functionName) ?? 0) + ms)
+        all += ms
+        return
+      }
+      all += ms
+      self.set(key(node), (self.get(key(node)) ?? 0) + ms)
+      const seen = new Set<string>()
+      for (let at: number | undefined = id; at !== undefined; at = parent.get(at)) {
+        const k = key(byId.get(at)!)
+        if (seen.has(k)) continue
+        seen.add(k)
+        total.set(k, (total.get(k) ?? 0) + ms)
+      }
+    })
+    const top = (map: Map<string, number>, n: number): string => [...map].sort((a, b) => b[1] - a[1]).slice(0, n)
+      .map(([name, ms]) => `  ${ms.toFixed(0).padStart(7)} ms ${(100 * ms / all).toFixed(1).padStart(5)}%  ${name}`).join('\n')
+    console.info(`[long-reasoning-profile] sampled ${all.toFixed(0)} ms\nSELF\n${top(self, 40)}\nTOTAL\n${top(total, 60)}`)
+    session.disconnect()
     expect(result.stream.terminal).toBe('completed')
     // OpenCode may trim the finished part's trailing space.
     expect(result.stream.lastLength).toBeGreaterThanOrEqual(STREAM.total - STREAM.piece)
