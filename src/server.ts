@@ -4,6 +4,7 @@ import { preparePrivateMcp, type PrivateRunRedactionObserver } from './private-m
 import { captureTerminalNativeFamily } from './executors/native-capture.js'
 import { createHostServiceBindings } from './host-services.js'
 import { hostRequestJail } from './jail/host-request.js'
+import type { NativeSessionBackend } from './backends/types.js'
 /**
  * cli-bridge server entry — Hono on Node.
  *
@@ -269,6 +270,15 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   }
 
   mountHealth(app, { registry, admission, runs })
+  // A client that lists the models is about to open sessions (Braid lists them at every launch, seconds before its
+  // first task): a backend that keeps a runner ready for a launch it has seen starts it now.
+  app.use('/v1/models', async (c, next) => {
+    await next()
+    if (c.req.method !== 'GET' || c.res.status >= 400) return
+    for (const backend of registry.all()) {
+      try { (backend as Partial<NativeSessionBackend>).expectSessions?.() } catch {}
+    }
+  })
   const models = mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe,
     bins: Object.fromEntries(localHarnesses.map(([name, harness]) => [harness, config[`${name}Bin`]])),
     seats: () => detectLocalSeats({ config, cwd }) })

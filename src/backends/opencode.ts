@@ -17,7 +17,7 @@
  * right headers so Moonshot's backend accepts the call.
  */
 
-import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSessionBackend } from './types.js'
+import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
@@ -63,7 +63,9 @@ export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession, type OpencodeStandbySession } from './opencode-native-start.js'
 import { OPENCODE_TURN_SETTLED } from './opencode-native-session.js'
-import { OpencodeStandbyPool, opencodeStandbyEnabled, opencodeStandbyKey, opencodeStandbyRequest } from './opencode-standby.js'
+import { OpencodeStandbyPool, opencodeSessionLaunchKey, opencodeSessionLaunchRequest, opencodeStandbyEnabled, opencodeStandbyKey,
+  opencodeStandbyRequest } from './opencode-standby.js'
+import { hostRequestJail } from '../jail/host-request.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv, RETRY_WAIT_LIMIT_MS } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
@@ -88,6 +90,15 @@ export interface OpencodeBackendOptions {
   /** Retained host state. Native import and its later resume share a store under here. */
   stateDir?: string
 }
+
+/** Launches of new retained sessions remembered for `expectSessions`. */
+const REMEMBERED_SESSION_LAUNCHES = 2
+
+/**
+ * How long after a new retained session starts the server for the next session of its launch starts: after that
+ * session's first prompt has gone out, so OpenCode's start does not compete with its first answer for the CPU.
+ */
+const NEXT_SESSION_SERVER_DELAY_MS = 2_000
 
 /** How long a standby turn whose server stopped waits to read how its process ended, once its scope is stopped. */
 const STANDBY_EXIT_WAIT_MS = 2_000
@@ -138,6 +149,12 @@ export class OpencodeBackend implements NativeSessionBackend {
   private nativeImportProtocolQualified = false
   /** Servers started for the next stateless turn of a launch already seen (opencode-standby.ts). */
   private readonly standbys = new OpencodeStandbyPool()
+  /** Servers started for the next new retained session of a launch already seen (`prestartSession`). */
+  private readonly sessionServers = new OpencodeStandbyPool()
+  /** The launches of the latest new retained sessions, by launch digest, newest last (`expectSessions`). */
+  private readonly sessionLaunches = new Map<string, ChatRequest>()
+  /** Set by `close`: no server starts after it. */
+  private closed = false
   constructor(private readonly opts: OpencodeBackendOptions) {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.spawner = opts.spawner ?? scopedHostSpawner
@@ -213,16 +230,118 @@ export class OpencodeBackend implements NativeSessionBackend {
     return opencodeNativeCapabilities()
   }
 
-  /** Stops the standby servers no turn claimed. */
+  /** Stops the servers no turn or session claimed. */
   async close(): Promise<void> {
-    await this.standbys.close()
+    this.closed = true
+    await Promise.all([this.standbys.close(), this.sessionServers.close()])
   }
 
-  /** One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. */
-  startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
+  /**
+   * One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. A new
+   * session whose launch matches a server started before it (`prestartSession`) takes that server, so its first
+   * prompt does not wait for OpenCode to start and load.
+   */
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
+    const launch = this.newSessionLaunch(req, session)
+    const prestarted = launch === undefined ? undefined : await this.claimSessionServer(launch, req, signal)
     // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
-    return startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv,
-      version: this.installedVersion }, req, session, signal)
+    const native = prestarted ?? await startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner,
+      jailEnv: this.opts.jailEnv, version: this.installedVersion }, req, session, signal)
+    if (launch !== undefined) {
+      // A caller that opened one session of this launch opens the next one the same way (Braid opens one per task).
+      // Started now, after this session's server has opened OpenCode's database, the next session's server is
+      // ready by then; and a client that lists the models again (Braid, at every launch) starts it again.
+      try {
+        // The server starts with no session to read a cwd from.
+        const next = opencodeSessionLaunchRequest({ ...req, cwd: req.cwd ?? session?.cwd ?? undefined })
+        this.sessionLaunches.delete(launch)
+        this.sessionLaunches.set(launch, next)
+        while (this.sessionLaunches.size > REMEMBERED_SESSION_LAUNCHES) this.sessionLaunches.delete(this.sessionLaunches.keys().next().value as string)
+        setTimeout(() => {
+          try { this.prestartSession(next) } catch { /* the next session starts its own server */ }
+        }, NEXT_SESSION_SERVER_DELAY_MS).unref()
+      } catch {
+        // The next session starts its own server.
+      }
+    }
+    return native
+  }
+
+  /**
+   * Start the servers the next new sessions of the launches seen last will run on, unless they are running: the
+   * Bridge calls this when a client lists the models, which Braid does at every launch, seconds before its first
+   * session. A server that stopped unclaimed after `OPENCODE_STANDBY_TTL_MS` starts again only on such a request.
+   */
+  expectSessions(): void {
+    for (const req of this.sessionLaunches.values()) {
+      try { this.prestartSession(req) } catch { /* the next session starts its own server */ }
+    }
+  }
+
+  /**
+   * Start the server the next new retained session of this launch will run on, before that session exists. A caller
+   * creates its session only with its first prompt (Braid does, at the first send), so a server started then makes
+   * that prompt wait for OpenCode to start, load its instance and catalog, and create its session: 1.15 to 1.3 s to
+   * the model on the Sandbox gate host, against 23 to 41 ms on a running server (sandbox-938af1fa9f978674d38d09a52f4207f0).
+   * `req` is a request of that launch, the first turn of an earlier session of it; only the fields that shape the
+   * server are kept (`opencodeSessionLaunchRequest`). The server holds no executor slot while it waits, stops
+   * unclaimed after `OPENCODE_STANDBY_TTL_MS`, and is never shared: one session claims it. Never throws: a server
+   * that does not start leaves the session to start its own.
+   */
+  private prestartSession(req: ChatRequest): void {
+    const version = this.installedVersion
+    if (this.closed || version === undefined || this.spawner !== scopedHostSpawner || !opencodeStandbyEnabled()) return
+    let copy: ChatRequest
+    try {
+      // It takes a free executor slot or none, so it never queues ahead of a turn, and gives it back once spawned.
+      copy = { ...opencodeSessionLaunchRequest(req), acquireDeadlineMs: 1 }
+      if (hostRequestJail(copy, 'opencode', this.opts.jailEnv ?? process.env)) return
+    } catch {
+      return
+    }
+    const launch = opencodeSessionLaunchKey(this.opts.bin, copy, resolveSpawnerCwd(this.spawner, copy.cwd))
+    if (launch === undefined || this.sessionServers.has(launch) || freeRunnerSlots() < 1) return
+    // Outside any run's capture: the server outlives the request that asked for it (see `standbyStarter`).
+    this.sessionServers.arm(launch, (signal) => outsideRunCapture(async () => await startOpencodeNativeSession({
+      bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv, version, prestart: true,
+    }, copy, null, signal)))
+  }
+
+  /**
+   * The launch digest of a new session's first turn (`opencodeSessionLaunchKey`), or undefined when the session
+   * resumes a native session, runs in a jail, or carries anything issued to it alone.
+   */
+  private newSessionLaunch(req: ChatRequest, session: SessionRecord | null): string | undefined {
+    if (session === null || session.internalId || req.session_id !== session.externalId) return undefined
+    if (this.spawner !== scopedHostSpawner || !opencodeStandbyEnabled()) return undefined
+    try {
+      if (req.jailSpec ?? hostRequestJail(req, 'opencode', this.opts.jailEnv ?? process.env)) return undefined
+    } catch {
+      return undefined
+    }
+    return opencodeSessionLaunchKey(this.opts.bin, { ...req, jailSpec: null }, resolveSpawnerCwd(this.spawner, req.cwd ?? session.cwd ?? undefined))
+  }
+
+  /**
+   * The server started for this new session's launch, made ready for its first turn: it takes the executor slot the
+   * session's own server would take (waiting its deadline and refused as a spawn is) and opens its OpenCode session.
+   * Undefined when the session resumes a native session, or its launch differs in anything that shapes the server.
+   */
+  private async claimSessionServer(launch: string, req: ChatRequest, signal?: AbortSignal): Promise<OpencodeStandbySession | undefined> {
+    const stop = signal ?? new AbortController().signal
+    const server = await this.sessionServers.claim(launch, stop)
+    if (!server) return undefined
+    try {
+      await server.executorSlot?.resume(req.acquireDeadlineMs, signal)
+      await server.openSession()
+    } catch (error) {
+      await server.close().catch(() => {})
+      if (stop.aborted || error instanceof ExecutorSaturatedError) throw error
+      return undefined
+    }
+    // The profile this server was started with, which is this request's own: the launch digests agree.
+    if (server.receipt) req.profile_materialization_receipt = server.receipt
+    return server
   }
 
   /** One turn; it continues once in the same native session when its runner dies (see `chatContinuing`). */
