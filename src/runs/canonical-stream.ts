@@ -7,6 +7,7 @@
  * the durability flag lives here, next to the only code that can set it.
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 import type { RunReplayLog } from './replay-log.js'
 import type { CanonicalEventInput, CanonicalEventListener, RunStatus, SeqCanonicalEvent } from './types.js'
@@ -23,6 +24,14 @@ export interface CanonicalStreamHost {
   setFailure(error: unknown): void
   finish(status: Exclude<RunStatus, 'running'>): Promise<void>
 }
+
+/**
+ * The longest the pump commits events before it lets the event loop run. A source that is behind resolves each next
+ * event at once, so without a turn the whole backlog runs as microtasks while no socket is read or written: status
+ * reads, this run's own event stream, and the provider's next frames all wait. On Tangle Sandbox (2026-12-15) a long
+ * OpenCode reasoning part kept Braid's event stream silent for 45 s and its status reads unanswered for 61 s.
+ */
+const PUMP_SLICE_MS = 20
 
 export class CanonicalRunStream {
   private durabilityFailed = false
@@ -62,7 +71,12 @@ export class CanonicalRunStream {
     let terminal: 'done' | 'error' | 'cancelled' = 'done'
     let terminalEvent: CanonicalEventInput | null = null
     try {
+      let turn = performance.now()
       for await (const input of source) {
+        if (performance.now() - turn >= PUMP_SLICE_MS) {
+          await nextTurn()
+          turn = performance.now()
+        }
         if (input.event.type === 'status' && (input.event.status === 'completed' || input.event.status === 'failed')) {
           terminalEvent = input
           if (input.event.status === 'failed') terminal = 'error'

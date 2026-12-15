@@ -26,6 +26,12 @@ import type {
   SeqDelta,
 } from './types.js'
 
+/**
+ * A committed envelope's own fields. Its event was checked before the commit and by the store as it wrote it; each
+ * check walks the event's whole text, which for a long part costs as much as the rest of the commit together.
+ */
+const EnvelopeFieldsSchema = RuntimeEventEnvelopeSchema.omit({ event: true })
+
 interface Waiter {
   resolve: () => void
 }
@@ -196,7 +202,9 @@ export class RunReplayLog {
         receivedAt,
         event,
       }
-      const parsedEnvelope = RuntimeEventEnvelopeSchema.parse(envelope)
+      const { event: committedEvent, ...fields } = envelope
+      // A store that answered with another copy of the event (a sequence it already held) gets the whole check.
+      const parsedEnvelope = committedEvent === event ? EnvelopeFieldsSchema.parse(fields) : RuntimeEventEnvelopeSchema.parse(envelope)
       if (
         parsedEnvelope.runId !== this.options.runId
         || parsedEnvelope.eventId !== eventId
