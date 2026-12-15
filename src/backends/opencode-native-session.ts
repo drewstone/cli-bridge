@@ -62,6 +62,8 @@ export interface OpencodeNativeSessionOptions {
   variant?: string
   /** opencode session to continue; a new one is created when absent. */
   resumeSessionId?: string | null
+  /** The per-call output cap the server was started with, when the Bridge set one. */
+  outputTokenCap?: number
   cleanup(): void | Promise<void>
 }
 
@@ -134,6 +136,8 @@ export class OpencodeNativeSession implements NativeSession {
   }
 
   providerSessionId(): string | null { return this.sessionID }
+  /** The per-call output cap the server was started with, when the Bridge set one. */
+  get outputTokenCap(): number | undefined { return this.options.outputTokenCap }
   /** Only a fully consumed turn can name its committed native message boundary. */
   get capturedMessageId(): string | null { return this.turnState ? null : this.lastMessageId }
   isClosed(): boolean { return this.life.closed }

@@ -368,6 +368,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       model?: AgentProfileModelHints
     } | null
     const outputCap = resolveOpencodeOutputTokenCap(req, profileForControls)
+    const outputTokenFlag = opencodeOutputTokenFlag(outputCap, profileForControls)
 
     const prompt = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
     const model = opencodeModelSpec(req.model)
@@ -382,7 +383,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     // A stateless turn sends its prompt to the server a turn of the same launch started for it, and starts the next
     // turn's server. Only the real host runner: a test's spawner answers as `opencode run`, not as a server.
     const launch = this.spawner === scopedHostSpawner && opencodeStandbyEnabled()
-      ? opencodeStandbyKey(req, cwd, session !== null) : undefined
+      ? opencodeStandbyKey(req, cwd, session !== null, outputTokenFlag) : undefined
     // A waiting server holds no executor slot (opencode-native-start.ts parks it). Once every slot is taken the
     // waiting servers stop all the same, so a busy host does not also keep idle OpenCode processes: this turn may
     // still use the server that waited for it.
@@ -393,10 +394,10 @@ export class OpencodeBackend implements NativeSessionBackend {
     // The next turn's server, which needs an executor slot of its own. A turn on a server starts it at once. A turn on
     // its own `opencode run` starts it once that runner has printed its first event: two OpenCode processes opening
     // a new database together can fail with "database is locked" (Sandbox gate sandbox-c9085d0ce9b085a4e270f225951c8ebd).
-    let armNext = launch === undefined ? undefined : this.standbyStarter(launch, req, outputCap)
+    let armNext = launch === undefined ? undefined : this.standbyStarter(launch, req, outputCap, outputTokenFlag)
     if (standby !== undefined && claimed) {
       if (free >= 1) armNext?.()
-      yield* this.runStandbyTurn(standby, req, prompt, cwd, outputCap, signal, watch)
+      yield* this.runStandbyTurn(standby, req, prompt, cwd, outputCap, outputTokenFlag, signal, watch)
       return
     }
 
@@ -520,7 +521,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         ...provisioned.env,
         ...database,
         ...(mcpMaterialized ? { OPENCODE_CONFIG: mcpMaterialized.configPath } : {}),
-        ...(outputCap ? { [OUTPUT_TOKEN_FLAG_ENV]: String(outputCap.cap) } : {}),
+        ...opencodeOutputTokenEnv(outputTokenFlag),
         ...(plainCapConfigDir !== undefined ? { OPENCODE_CONFIG_DIR: plainCapConfigDir } : {}),
       }
       pinProtectedOpenCodeTurn(req, model, childEnv)
@@ -608,7 +609,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       if (!stdinResult.ok) {
         throw new BackendError(`opencode stdin write failed: ${stdinResult.error}`, 'upstream')
       }
-      const reader = new OpencodeTurnReader(watch, outputCap)
+      const reader = new OpencodeTurnReader(watch, outputCap, outputTokenFlag)
       const progressIntervalMs = Math.max(10, Number(process.env.OPENCODE_PROGRESS_MS ?? 30_000))
 
       for await (const next of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
@@ -652,10 +653,8 @@ export class OpencodeBackend implements NativeSessionBackend {
         return
       }
       // Ended through the delta envelope, not a throw, so the provider's status reaches the caller.
-      if (reader.sawError) {
-        yield { ...terminalOutcome('opencode', reader.sawError, reader.emittedToolCall), internal_session_id: reader.internalSessionId }
-        return
-      }
+      const failed = reader.failedOutcome()
+      if (failed) { yield failed; return }
       await assertSuccessfulHarnessExit(spawned, 'opencode', () => stderr.render())
       if (!reader.emittedContent && !reader.emittedToolCall) {
         throw new BackendError(`opencode produced no stream output: ${stderr.render(300)}`, 'upstream')
@@ -689,7 +688,8 @@ export class OpencodeBackend implements NativeSessionBackend {
    * gets what `runRunner` gives a fresh `opencode run`: the signals plugin, the output-cap plugin and flag, the run
    * timeout, and (in `startOpencodeNativeSession`) its own private config directory, MCP config and plugin package.
    */
-  private standbyStarter(launch: string, req: ChatRequest, outputCap: OpencodeOutputTokenCap | null): (() => void) | undefined {
+  private standbyStarter(launch: string, req: ChatRequest, outputCap: OpencodeOutputTokenCap | null,
+    outputTokenFlag: number | undefined): (() => void) | undefined {
     // Before the health probe has read OpenCode's version its plugin package may not be installed, and a server
     // would wait on OpenCode's own install of it (opencode-plugin-deps.ts).
     const version = this.installedVersion
@@ -709,7 +709,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       standby: {
         env: {
           OPENCODE_RUN_TIMEOUT_SECONDS: timeoutSeconds,
-          ...(outputCap ? { [OUTPUT_TOKEN_FLAG_ENV]: String(outputCap.cap) } : {}),
+          ...opencodeOutputTokenEnv(outputTokenFlag),
         },
         prepareConfigDir: (configDir) => {
           installSignals(configDir)
@@ -746,10 +746,11 @@ export class OpencodeBackend implements NativeSessionBackend {
     prompt: string,
     cwd: string | undefined,
     outputCap: OpencodeOutputTokenCap | null,
+    outputTokenFlag: number | undefined,
     signal: AbortSignal,
     watch: RunnerWatch,
   ): AsyncIterable<ChatDelta> {
-    const reader = new OpencodeTurnReader(watch, outputCap)
+    const reader = new OpencodeTurnReader(watch, outputCap, outputTokenFlag)
     const sessionID = standby.providerSessionId()
     try {
       // The receipt of the profile this server was started with, which is this request's own.
@@ -802,10 +803,8 @@ export class OpencodeBackend implements NativeSessionBackend {
         yield { finish_reason: 'error', internal_session_id: reader.internalSessionId }
         return
       }
-      if (reader.sawError) {
-        yield { ...terminalOutcome('opencode', reader.sawError, reader.emittedToolCall), internal_session_id: reader.internalSessionId }
-        return
-      }
+      const failed = reader.failedOutcome()
+      if (failed) { yield failed; return }
       if (!reader.emittedContent && !reader.emittedToolCall) throw new BackendError('opencode produced no stream output', 'upstream')
       yield {
         finish_reason: reader.sawNativeLength ? 'length' : reader.emittedToolCall ? 'tool_calls' : 'stop',
@@ -931,8 +930,30 @@ class OpencodeTurnReader {
   private readonly startedTools = new Set<string>()
   private toolSession: string | null = null
   private billedOutputTokens = 0
+  /** The turn's last step receipt so far: why it ended, what it spent, and whether it wrote answer text or called a tool. */
+  private lastStep: { reason: unknown; tokens: unknown; wrote: boolean } | undefined
+  /** The current step wrote answer text or called a tool. */
+  private stepWrote = false
 
-  constructor(private readonly watch: RunnerWatch, private readonly outputCap: OpencodeOutputTokenCap | null) {}
+  constructor(
+    private readonly watch: RunnerWatch,
+    private readonly outputCap: OpencodeOutputTokenCap | null,
+    /** The per-call cap the runner was started with (`opencodeOutputTokenFlag`), for the output-cap failure. */
+    private readonly outputTokenFlag: number | undefined,
+  ) {}
+
+  /**
+   * The delta that ends a turn the runner reported failed, or null: the error it reported, else the output cap when
+   * the turn's last model call stopped there before it wrote answer text or called a tool, whatever earlier calls did.
+   * A last call that wrote part of an answer first still ends `length`.
+   */
+  failedOutcome(): ChatDelta | null {
+    const capped = this.lastStep?.reason === 'length' && !this.lastStep.wrote
+      ? { message: opencodeOutputCapMessage(this.outputTokenFlag, this.lastStep.tokens), type: OUTPUT_CAP_FAILURE }
+      : null
+    const failure = this.sawError ?? capped
+    return failure ? { ...terminalOutcome('opencode', failure, this.emittedToolCall), internal_session_id: this.internalSessionId } : null
+  }
 
   /** One event's deltas. Returns true when the turn ends at this event; the caller then stops the runner. */
   *read(ev: Record<string, unknown>): Generator<ChatDelta, boolean> {
@@ -974,6 +995,7 @@ class OpencodeTurnReader {
         this.watch.openTools.set(started.id, started.name)
         yield { tool_calls: [started] }
         this.emittedToolCall = true
+        this.stepWrote = true
       }
       return false
     }
@@ -983,6 +1005,8 @@ class OpencodeTurnReader {
       const model = this.modelObservations.observe(ev, this.internalSessionId)
       if (model) yield { provider_models: [model] }
       stepReason = (ev.part as { reason?: unknown } | undefined)?.reason
+      this.lastStep = { reason: stepReason, tokens: (ev.part as { tokens?: unknown } | undefined)?.tokens, wrote: this.stepWrote }
+      this.stepWrote = false
       if (stepReason !== 'tool-calls') this.sawTerminal = true
       // The provider stopped the completion at the request's output cap.
       if (stepReason === 'length') this.sawNativeLength = true
@@ -1030,17 +1054,18 @@ class OpencodeTurnReader {
       // agent-runtime as bare prose, was classed a transient fault, and was retried every few
       // seconds instead of paused: magnetar-rust-20261017c ended 636 driver attempts that way.
       const status = providerStatus(errorObject?.data?.statusCode)
-      this.sawError = {
-        message: String(
-          ev.message ??
-            errorObject?.data?.message ??
-            errorObject?.message ??
-            errorObject?.name ??
-            `opencode error event without a message: ${JSON.stringify(ev).slice(0, 400)}`,
-        ),
-        type: 'upstream',
-        ...(status === undefined ? {} : { status }),
-      }
+      const message = String(
+        ev.message ??
+          errorObject?.data?.message ??
+          errorObject?.message ??
+          errorObject?.name ??
+          `opencode error event without a message: ${JSON.stringify(ev).slice(0, 400)}`,
+      )
+      // A completion the provider stopped at the output cap keeps the provider's words and says so in its type.
+      const capped = opencodeOutputCapError(message, ev)
+      this.sawError = capped === undefined
+        ? { message, type: 'upstream', ...(status === undefined ? {} : { status }) }
+        : { message: capped, type: OUTPUT_CAP_FAILURE }
       return false
     }
 
@@ -1057,11 +1082,12 @@ class OpencodeTurnReader {
         (['message', 'message.completed'].includes(type) && ev.role === 'assistant')
       yield { content: text, ...(assistant ? { final_text: text } : {}) }
       this.emittedContent = true
+      this.stepWrote = true
     }
     const toolCall = extractToolUse(ev)
     // `run` prints a tool part only once it has finished. A call the plugin reported at its
     // start gets only its outcome here; one it missed is reported whole, call and outcome.
-    if (toolCall && !this.startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; this.emittedToolCall = true }
+    if (toolCall && !this.startedTools.has(toolCall.id)) { yield { tool_calls: [toolCall] }; this.emittedToolCall = this.stepWrote = true }
     const toolResult = extractToolResult(ev)
     if (toolResult) { this.watch.openTools.delete(toolResult.id); yield { tool_results: [toolResult] } }
     return false
@@ -1131,9 +1157,9 @@ export interface OpencodeOutputTokenCap {
  *   beside the request cap: the runner exposes one total per-call ceiling and
  *   cannot preserve independent visible/reasoning budgets.
  *
- * `undefined` request `max_tokens` returns `null`: uncapped turns keep today's
- * behavior byte for byte, including any operator flag already in the
- * environment.
+ * `undefined` request `max_tokens` returns `null`: the turn has no budget, and
+ * `opencodeOutputTokenFlag` gives each of its model calls the profile's cap,
+ * when the profile names one.
  */
 export function resolveOpencodeOutputTokenCap(
   req: Pick<ChatRequest, 'max_tokens'>,
@@ -1164,20 +1190,10 @@ export function resolveOpencodeOutputTokenCap(
   }
   let cap = requested
   const loweredBy: Array<'operator' | 'agent_profile'> = []
-  const profileCap = profile?.model?.maxTotalOutputTokens
-  if (profileCap !== undefined) {
-    if (!positiveSafeInteger(profileCap)) {
-      throw new BackendError(
-        `backend opencode cannot apply agent_profile.model.maxTotalOutputTokens ${String(profileCap)}: it must be a positive safe integer`,
-        'parse_error',
-        undefined,
-        { providerDispatch: 'not_started' },
-      )
-    }
-    if (profileCap < cap) {
-      cap = profileCap
-      loweredBy.push('agent_profile')
-    }
+  const profileCap = profileOutputTokenCap(profile)
+  if (profileCap !== undefined && profileCap < cap) {
+    cap = profileCap
+    loweredBy.push('agent_profile')
   }
   const operator = operatorOutputTokenFlag()
   if (operator !== undefined && operator < cap) {
@@ -1185,6 +1201,100 @@ export function resolveOpencodeOutputTokenCap(
     loweredBy.push('operator')
   }
   return { cap, loweredBy }
+}
+
+/** The profile's `model.maxTotalOutputTokens`, refused before spawn when the runner would silently ignore it. */
+function profileOutputTokenCap(profile: { model?: AgentProfileModelHints } | null): number | undefined {
+  const profileCap = profile?.model?.maxTotalOutputTokens
+  if (profileCap === undefined || positiveSafeInteger(profileCap)) return profileCap
+  throw new BackendError(
+    `backend opencode cannot apply agent_profile.model.maxTotalOutputTokens ${String(profileCap)}: it must be a positive safe integer`,
+    'parse_error',
+    undefined,
+    { providerDispatch: 'not_started' },
+  )
+}
+
+/**
+ * The runner flag one OpenCode launch sets: a request cap's value, or else the profile's
+ * `model.maxTotalOutputTokens` lowered by the operator's own flag.
+ *
+ * The profile value on a request with no `max_tokens` bounds each model call the runner makes, as
+ * the flag always does. It is not a turn total, so no budget plugin, pinned title or receipt
+ * backstop comes with it. Without it such a turn ran every call at the runner's 32000 default,
+ * which a reasoning model can spend on hidden reasoning alone: Braid's coding-agent profile on
+ * Tangle Router `fireworks/glm-5p3-flash` ended 6 of 18 Terminal-Bench turns there (2026-12-15,
+ * 36,096 tokens: 32000 plus the Router's 4096 reasoning headroom).
+ *
+ * Undefined leaves the launch as it was, including any operator flag already in the environment.
+ */
+export function opencodeOutputTokenFlag(
+  outputCap: OpencodeOutputTokenCap | null,
+  profile: { model?: AgentProfileModelHints } | null,
+): number | undefined {
+  if (outputCap) return outputCap.cap
+  const profileCap = profileOutputTokenCap(profile)
+  if (profileCap === undefined) return undefined
+  const operator = operatorOutputTokenFlag()
+  return operator !== undefined && operator < profileCap ? operator : profileCap
+}
+
+/** The environment that carries `opencodeOutputTokenFlag` to the runner. */
+export function opencodeOutputTokenEnv(flag: number | undefined): NodeJS.ProcessEnv {
+  return flag === undefined ? {} : { [OUTPUT_TOKEN_FLAG_ENV]: String(flag) }
+}
+
+/**
+ * The failure type of a turn whose model stopped at its output cap before it wrote an answer or called a tool. Such a
+ * turn has nothing to show: it ended as "no stream output" (`opencode run`) or as an empty success (a retained
+ * session), and the cause was lost.
+ */
+export const OUTPUT_CAP_FAILURE = 'output_cap'
+
+/** The runner's per-call cap when its flag is unset or invalid. */
+const OPENCODE_DEFAULT_OUTPUT_TOKENS = 32_000
+
+/**
+ * Tangle Router's code for a stream that spent its whole output on hidden reasoning (tangle-router
+ * lib/reasoning-starvation.ts). The Router sends it as an error frame of type `server_error` in place of the empty
+ * `length` finish, and OpenCode carries that error object as JSON text in its own error's message.
+ */
+const REASONING_BUDGET_EXHAUSTED = 'reasoning_budget_exhausted'
+
+/**
+ * Why a turn whose last model call ended `length` before any answer or tool call failed: the cap in effect (the one
+ * the Bridge set, else the operator's, else the runner's default) and what that call spent, when OpenCode reported it.
+ */
+export function opencodeOutputCapMessage(flag: number | undefined, tokens: unknown): string {
+  const cap = flag ?? operatorOutputTokenFlag() ?? OPENCODE_DEFAULT_OUTPUT_TOKENS
+  const counts = tokens !== null && typeof tokens === 'object' ? tokens as { output?: unknown; reasoning?: unknown } : {}
+  const reasoning = nonnegativeFinite(counts.reasoning)
+  const output = nonnegativeFinite(counts.output)
+  const spent = [
+    ...(reasoning === undefined ? [] : [`${reasoning} tokens on reasoning`]),
+    ...(output === undefined ? [] : [`${output} tokens on visible output`]),
+  ]
+  return `the model reached its ${cap}-token output cap (finish_reason=length) before writing an answer`
+    + (spent.length > 0 ? `; its last call spent ${spent.join(' and ')}` : '')
+}
+
+/**
+ * The provider's own message when an OpenCode error reports a completion stopped at the output cap: Tangle Router's
+ * `reasoning_budget_exhausted`, or any error naming `finish_reason=length`. Undefined for any other error.
+ */
+export function opencodeOutputCapError(message: string, error: unknown): string | undefined {
+  const text = `${message} ${JSON.stringify(error) ?? ''}`
+  if (!text.includes(REASONING_BUDGET_EXHAUSTED) && !text.includes('finish_reason=length')) return undefined
+  try {
+    const parsed = JSON.parse(message) as unknown
+    if (typeof parsed === 'string' && parsed.length > 0) return parsed
+    const record = parsed !== null && typeof parsed === 'object' ? parsed as { message?: unknown; error?: { message?: unknown } } : {}
+    const inner = record.message ?? record.error?.message
+    if (typeof inner === 'string' && inner.length > 0) return inner
+  } catch {
+    // Not JSON: the message is the provider's own text.
+  }
+  return message
 }
 
 function pickSessionId(ev: Record<string, unknown>): string | null {

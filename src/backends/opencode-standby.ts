@@ -74,16 +74,23 @@ function canonical(value: unknown): string | undefined {
  * it continues a session, runs in a jail, or carries something issued to this one request (a trace, a lineage, an
  * admission, a credential, a run coordinate, a per-request MCP endpoint). Only a profiled turn qualifies: its
  * config is the request's own, so nothing the workspace changes after the server started can reach it.
+ *
+ * `outputTokenFlag` is the per-call output cap the turn's runner is started with (`opencodeOutputTokenFlag`). A
+ * server's environment is fixed when it starts, so a waiting server started with another cap is another launch.
  */
-export function opencodeStandbyKey(req: ChatRequest, cwd: string | undefined, hasSession: boolean): string | undefined {
+export function opencodeStandbyKey(req: ChatRequest, cwd: string | undefined, hasSession: boolean,
+  outputTokenFlag: number | undefined): string | undefined {
   if (hasSession || req.session_id !== undefined || !req.agent_profile || cwd === undefined) return undefined
   if (req.jailSpec || req.childLineage || req.childTrace || req.subscriptionAdmission || req.protectedModelCredential
     || req.runtimeCoordinationBearer !== undefined || req.hostConfiguration !== undefined || req.mcp !== undefined
     || req.runtime_attachments !== undefined || req.execution_id !== undefined || req.environment_id !== undefined
     || (req.execution !== undefined && req.execution.kind !== 'host')
     || req.providerOptions?.outputSchema !== undefined || mutableResources(req)) return undefined
-  const launch: Record<string, unknown> = { cwd }
-  for (const [key, value] of Object.entries(req)) if (!NOT_LAUNCH.has(key) && key !== 'cwd') launch[key] = value
+  const launch: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(req)) if (!NOT_LAUNCH.has(key)) launch[key] = value
+  // Set last, so no request field of the same name stands in for either.
+  launch.cwd = cwd
+  launch.outputTokenFlag = outputTokenFlag ?? null
   const text = canonical(launch)
   return text === undefined ? undefined : createHash('sha256').update(text).digest('hex')
 }
