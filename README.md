@@ -22,8 +22,9 @@ To run a specific reviewed commit instead, pack it from a checkout with `node sc
 the tarball it writes. Its source tarball (`npm install https://github.com/drewstone/cli-bridge/archive/<commit>.tar.gz`)
 also installs, but has no build and compiles the TypeScript server through tsx at every start.
 The unscoped npm package `cli-bridge` belongs to another project. The packed package starts from `dist/`, the
-JavaScript `scripts/pack.mjs` builds from `src/` before `npm pack --ignore-scripts`, so it needs no repository build or
-development dependencies. The `cli-bridge` command starts the normal server.
+JavaScript `scripts/pack.mjs` builds from `src/` before `npm pack --ignore-scripts` (and `npm publish` builds through
+`prepublishOnly`), so it needs no repository build or development dependencies. The `cli-bridge` command starts the
+normal server.
 
 With `BRIDGE_BACKENDS` unset, `cli-bridge` serves the runners you are signed in to: it reads each installed runner's
 own login state (the facts `cli-bridge --seats` prints, no model turn), names the ones it chose on its first line and
