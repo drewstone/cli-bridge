@@ -83,8 +83,10 @@ export interface NativeTurnInput {
   onProviderSessionId: (providerSessionId: string) => void
 }
 
+type DeferAnswer = (answer: Promise<void>) => void
+
 /**
- * The one turn driver: it owns the loop, the raw fallback, deferred denials
+ * The one turn driver: it owns the loop, the raw fallback, deferred answers
  * and the failing catch. Pi's step is inline below; Claude's is `claudeStep`, opencode's `opencodeStep`, Kimi's `kimiStep`,
  * Codex's `codexStep`.
  */
@@ -97,12 +99,18 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
   let nextContentIndex = 0
   let lastTurnFailure: string | null = null
   let responseIdentity: PiResponseIdentity | undefined
-  const deferredDenials: Promise<void>[] = []
-  const claude = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferredDenials)
-    : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferredDenials)
-    : native instanceof KimiNativeSession ? kimiStep(input, native, deferredDenials)
-    : native instanceof CodexNativeSession ? codexStep(input, native, deferredDenials)
-    : native instanceof AcpNativeSession ? acpStep(input, native, deferredDenials)
+  const answers: Promise<void>[] = []
+  const deferAnswer: DeferAnswer = answer => {
+    // A response can fail while the stream is paused at a yield. Observe it now,
+    // then join the original promise at settlement so its failure still wins over an abort.
+    void answer.catch(() => {})
+    answers.push(answer)
+  }
+  const claude = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferAnswer)
+    : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
+    : native instanceof KimiNativeSession ? kimiStep(input, native, deferAnswer)
+    : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
+    : native instanceof AcpNativeSession ? acpStep(input, native, deferAnswer)
     : native instanceof DroidNativeSession ? droidStep(input)
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
@@ -216,7 +224,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
           input.environmentId,
         )
         if (interaction) {
-          yield { event: admitInteraction(input, interaction, deferredDenials) }
+          yield { event: admitInteraction(input, interaction, deferAnswer) }
         } else if (isFireAndForgetUi(event)) {
           yield { event: { type: 'raw', backend: backendName, event: raw } }
         } else {
@@ -269,10 +277,10 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
       }
       yield { event: { type: 'raw', backend: backendName, event: raw } }
     }
-    await Promise.all(deferredDenials)
+    await Promise.all(answers)
   } catch (thrown) {
     // An answer the Bridge could not deliver aborts the native turn; report that cause, not the abort.
-    const answerFailure = (await Promise.allSettled(deferredDenials))
+    const answerFailure = (await Promise.allSettled(answers))
       .find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected')?.reason
     const error = answerFailure ?? thrown
     if (!run.signal.aborted)
@@ -287,13 +295,12 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
 
 /**
  * Publish a provider dialog this turn requested, deny one it did not, or answer a permission
- * prompt as the turn's unattended policy says. The Bridge's answer waits one tick so the
- * provider has resumed from the yielded request (Pi installs its response waiter on that resume).
+ * prompt as the turn's unattended policy says. A native request can be answered as soon as it is published.
  */
 function admitInteraction(
   input: NativeTurnInput,
   interaction: { request: InteractionRequest; nativeId: string },
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): StreamEvent {
   // Nobody answers an unattended run: the Bridge grants or refuses a permission and a plan by policy, and a
   // question, which has no safe default answer, is declined so the runner goes on with its own judgment.
@@ -302,7 +309,7 @@ function admitInteraction(
   const requested = (input.interactions as Readonly<Record<string, boolean | undefined>>)[kind] === true
   if (byPolicy || !requested) {
     const decision = byPolicy && input.interactionPolicy === 'unattended-allow' && kind !== 'question' ? 'allow' : 'deny'
-    deferredDenials.push(new Promise<void>((resolve, reject) => {
+    deferAnswer(new Promise<void>((resolve, reject) => {
       setImmediate(() => {
         void input.answerInteraction({
           run: input.run,
@@ -348,7 +355,7 @@ const codexChildTasks = new WeakMap<CodexNativeSession, CodexChildTasks>()
 function claudeStep(
   input: NativeTurnInput,
   native: ClaudeNativeSession,
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
@@ -430,11 +437,11 @@ function claudeStep(
       if (request?.subtype !== 'can_use_tool' || !nativeId) return null
       const interaction = interactionFromClaude(run, request, nativeId, sessionId, input.providerName, input.environmentId)
       if (interaction) {
-        const admitted = admitInteraction(input, interaction, deferredDenials)
+        const admitted = admitInteraction(input, interaction, deferAnswer)
         return interaction.plan ? [{ type: 'plan.submitted', plan: interaction.plan }, admitted] : [admitted]
       }
       // Claude waits on every permission request; one the bridge cannot publish is refused.
-      deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: 'Claude emitted a permission request cli-bridge cannot publish' }]
     }
     if (type === 'error') {
@@ -473,7 +480,7 @@ function claudeStep(
 function kimiStep(
   input: NativeTurnInput,
   native: KimiNativeSession,
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const items = new Map<string, string>()
@@ -556,10 +563,10 @@ function kimiStep(
           .filter((part): part is string => part !== null).join('\n').slice(0, 4_000)
         const interaction = permissionInteraction(run, nativeId, `Permission: ${name}`, body || null, sessionId,
           input.providerName, input.environmentId)
-        if (interaction) return [admitInteraction(input, interaction, deferredDenials)]
+        if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
       }
       // Kimi waits on every interaction; a question, or an approval the bridge cannot publish, is dismissed.
-      deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: `Kimi asked a ${String(event.kind)} cli-bridge cannot publish; it was dismissed` }]
     }
     // Session, agent, context and task bookkeeping carry nothing a turn's consumer reads.
@@ -577,7 +584,7 @@ function kimiStep(
 function acpStep(
   input: NativeTurnInput,
   native: AcpNativeSession,
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
@@ -611,8 +618,8 @@ function acpStep(
       const title = (stringValue(call.title) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
       const body = call.rawInput === undefined ? null : JSON.stringify(call.rawInput).slice(0, 4_000)
       const interaction = permissionInteraction(run, nativeId, `Permission: ${title}`, body, sessionId, input.providerName, input.environmentId)
-      if (interaction) return [admitInteraction(input, interaction, deferredDenials)]
-      deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: 'the agent asked a permission cli-bridge cannot publish; it was refused' }]
     }
     if (type !== 'session/update') return null
@@ -808,7 +815,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 function codexStep(
   input: NativeTurnInput,
   native: CodexNativeSession,
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
@@ -856,8 +863,8 @@ function codexStep(
   // Codex waits on every request it makes; one the bridge cannot publish is declined.
   const dialog = (nativeId: string, form: InteractionForm | null, what: string): StreamEvent => {
     const interaction = form && boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
-    if (interaction) return admitInteraction(input, interaction, deferredDenials)
-    deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+    if (interaction) return admitInteraction(input, interaction, deferAnswer)
+    deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
     return { type: 'warning', code: 'unsupported_interaction', message: `Codex asked ${what} cli-bridge cannot publish; it was declined` }
   }
   const approval = (method: string, nativeId: string, params: Record<string, unknown>): StreamEvent => {
@@ -896,7 +903,7 @@ function codexStep(
       }
       if (method === 'mcpServer/elicitation/request' && !isCodexToolApproval(params)) {
         // An MCP server's own form has no Bridge interaction; it is declined.
-        deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+        deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
         return [{ type: 'warning', code: 'unsupported_interaction', message: 'an MCP server asked for input cli-bridge cannot publish; it was declined' }]
       }
       return [approval(method, nativeId, params)]
@@ -986,7 +993,7 @@ function codexStep(
 function opencodeStep(
   input: NativeTurnInput,
   native: OpencodeNativeSession,
-  deferredDenials: Promise<void>[],
+  deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const userMessages = new Set<string>()
@@ -1122,9 +1129,9 @@ function opencodeStep(
       const body = JSON.stringify({ patterns: props.patterns, metadata: props.metadata }).slice(0, 4_000)
       const interaction = permissionInteraction(run, nativeId, `Permission: ${permission}`, body, sessionId,
         input.providerName, input.environmentId)
-      if (interaction) return [admitInteraction(input, interaction, deferredDenials)]
+      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
       // opencode waits on every permission request; one the bridge cannot publish is refused.
-      deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: 'opencode emitted a permission request cli-bridge cannot publish' }]
     }
     // A retry status stays raw: it names the provider's wait. One past the Bridge's limit fails the turn as
