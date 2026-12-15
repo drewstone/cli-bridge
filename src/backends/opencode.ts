@@ -61,7 +61,7 @@ export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession } from './opencode-native-start.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
-import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
+import { openCodeCodingPlanLaunch, opencodePlanParentEnv, RETRY_WAIT_LIMIT_MS } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
@@ -1025,13 +1025,6 @@ export const CliBridgeSignals = async () => {
   }
 }
 `
-
-/**
- * The longest retry wait a turn sits through. opencode's own backoff without a `retry-after`
- * stays at or under 32 s; anything longer is the provider naming a reset, which agent-runtime
- * holds for without spending the process or an attempt.
- */
-const RETRY_WAIT_LIMIT_MS = Math.max(1_000, Number(process.env.OPENCODE_RETRY_WAIT_MAX_MS ?? 60_000))
 
 /**
  * Put the plugin in the turn's private config directory. A turn without an AgentProfile has

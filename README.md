@@ -74,6 +74,12 @@ A key for any other provider stays `api_key`, whatever its name; nothing is infe
 Subscription-only admission (`BRIDGE_SUBSCRIPTIONS_ONLY=1`, the `tangle graph run` default) still requires an
 `authenticated` subscription fact, so a plan key passes it and a per-token key does not.
 
+When Z.ai returns HTTP 429, OpenCode Coding Plan turns using the same key, endpoint and host data
+directory share the provider's wait. One request checks recovery after `Retry-After` (one second
+when absent). A completed response restores parallel sends. Longer waits than
+`OPENCODE_RETRY_WAIT_MAX_MS` go back to the native client as a 429 with the remaining delay.
+The Bridge never replays a request on the client's behalf.
+
 The real-CLI seat proof in `tests/local-seats.integration.mjs` needs the OpenCode and Kimi Code CLIs
 (`opencode-linux-x64@1.19.6` and `@moonshot-ai/kimi-code@2.7.2` are the versions it was written against). Point
 `OPENCODE_BIN` and `KIMI_BIN` at them and run `pnpm typecheck && node --test tests/local-seats.integration.mjs`.

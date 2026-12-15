@@ -4,13 +4,16 @@ import { configuredJailBackend } from '../config.js'
 import { selectJailBackend } from '../jail/index.js'
 import { resolveJailRoot } from '../jail/types.js'
 import { nativeJson, nativeObject } from '../lib/native-state.js'
-import { OPENCODE_NATIVE_AUTH_STORE, readOpenCodeNativeAuth } from '../lib/opencode-native-auth.js'
+import { openCodeDataHome, OPENCODE_NATIVE_AUTH_STORE, readOpenCodeNativeAuth } from '../lib/opencode-native-auth.js'
 import { OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER } from '../opencode-native-catalog.mjs'
 import { exceedsHostEnvValueLimit } from '../executors/host.js'
 import { DEFAULT_PI_INFERENCE_MAX_REQUEST_BYTES, startScopedInferenceProxy } from './pi-inference-transport.js'
 import { BackendError, type ChatRequest } from './types.js'
 
 const PLAN_PREFIX = `${OPENCODE_ZAI_PLAN_PROVIDER}/`
+// Keep the plan's shared wait within the same limit as a single native retry.
+const configuredWait = Number(process.env.OPENCODE_RETRY_WAIT_MAX_MS)
+export const RETRY_WAIT_LIMIT_MS = Number.isFinite(configuredWait) ? Math.max(1_000, configuredWait) : 60_000
 const PLAN_ENV = ['HOME', 'PATH', 'SHELL', 'TMPDIR', 'USER', 'LOGNAME', 'LANG', 'LC_ALL',
   'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS'] as const
 
@@ -55,6 +58,7 @@ export async function openCodeCodingPlanLaunch(req: ChatRequest, model: string |
 
   const proxy = await startScopedInferenceProxy({ model: model.slice(PLAN_PREFIX.length),
     apiMode: 'openai-completions', upstreamBaseUrl: OPENCODE_ZAI_PLAN_ENDPOINT, upstreamApiKey: credential.key,
+    pressure: { root: join(openCodeDataHome(), 'cli-bridge', 'pressure'), maxWaitMs: RETRY_WAIT_LIMIT_MS },
     maxRequestBytes: DEFAULT_PI_INFERENCE_MAX_REQUEST_BYTES })
   try {
     const config = nativeJson(env.OPENCODE_CONFIG_CONTENT ?? '{}')
