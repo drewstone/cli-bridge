@@ -45,7 +45,7 @@ import type { TurnLaneOptions, TurnLanes } from './turn-lane.js'
 import { ENVIRONMENT_ID, RetainedSessionError, type RetainedSessionServiceOptions, type RetainedTurnResult } from './types.js'
 import type { RetainedContextTransfers } from './context-transfer.js'
 
-export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy' | 'rawCaptureDir'> {
+export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy' | 'rawCaptureDir' | 'observeJournal' | 'resolveNativeJail'> {
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
@@ -89,6 +89,8 @@ export class RetainedTurnRunner {
   private readonly admitSubscription: RetainedTurnRunnerOptions['admitSubscription']
   private readonly prepareNativeCoordination: RetainedTurnRunnerOptions['prepareNativeCoordination']
   private readonly rawCaptureDir: RetainedTurnRunnerOptions['rawCaptureDir']
+  private readonly observeJournal: RetainedTurnRunnerOptions['observeJournal']
+  private readonly resolveNativeJail: RetainedTurnRunnerOptions['resolveNativeJail']
   private readonly operatorInteractionPolicy: RetainedTurnRunnerOptions['interactionPolicy']
   private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
@@ -107,6 +109,8 @@ export class RetainedTurnRunner {
     this.admitSubscription = options.admitSubscription
     this.prepareNativeCoordination = options.prepareNativeCoordination
     this.rawCaptureDir = options.rawCaptureDir
+    this.observeJournal = options.observeJournal
+    this.resolveNativeJail = options.resolveNativeJail
     this.operatorInteractionPolicy = options.interactionPolicy
   }
 
@@ -439,8 +443,11 @@ export class RetainedTurnRunner {
             }
             releaseCoordination = await this.prepareNativeCoordination(request, backend.name)
           }
-          const capture = this.rawCaptureDir && process.platform === 'linux' && backend.name === 'opencode'
-            ? { root: this.rawCaptureDir, snapshot: run.snapshot() } : undefined
+          const journal = backend.name === 'codex' || backend.name === 'claude-code'
+          if (journal) request.jailSpec ??= this.resolveNativeJail?.(request, backend.name)
+          const root = (journal || backend.name === 'opencode') && process.platform === 'linux' && this.rawCaptureDir
+          const observe = journal ? this.observeJournal : undefined
+          const capture = root || observe ? { ...(root && { root }), observe, snapshot: run.snapshot() } : undefined
           native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal, capture)
           run.setNativeControl(native)
           nativeOwnedByRun = true

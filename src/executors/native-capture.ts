@@ -28,13 +28,18 @@ export interface NativeProcessTerminal {
 }
 
 /** A retained server is still running when it commits a turn. Only its owner records the later exit. */
-type LiveOpenCodeProcess = {
+type LiveNativeProcess = {
   captureId: string
   pid: number
   exitCode: null
   signal: null
   closedAt: null
   observedAt: string
+}
+
+/** One freshly launched JSONL runner owns the prefix across turn handoffs. */
+export interface NativeJournalCursor {
+  previous?: { nativeSessionId: string; path: string; byteLength: number; sha256: string }
 }
 
 export interface NativeCaptureInput {
@@ -45,7 +50,8 @@ export interface NativeCaptureInput {
   store?: EffectiveNativeStore
   nativeSessionIds: readonly string[]
   processIds: readonly string[]
-  processes: readonly NativeProcessTerminal[] | readonly [LiveOpenCodeProcess]
+  processes: readonly NativeProcessTerminal[] | readonly [LiveNativeProcess]
+  journal?: NativeJournalCursor
   /** The last message observed on this turn's native stream. */
   messageId?: string
   root: string
@@ -84,7 +90,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
   if (process.platform !== 'linux') return unavailable('unsupported-descriptor-relative-host')
   const { store, snapshot } = input
   const live = input.processes.some(process => process.closedAt === null)
-  if (live && (harness !== 'opencode' || !input.messageId || input.processes.length !== 1 ||
+  if (live && ((harness === 'opencode' ? !input.messageId : !input.journal) || input.processes.length !== 1 ||
     input.processes[0]?.captureId !== input.processIds[0])) return unavailable('native-execution-binding-unavailable')
   if (!input.cwd || !input.profileDigest || !snapshot.sessionId || input.nativeSessionIds.length !== 1 ||
     !input.processIds.length || input.processIds.length !== input.processes.length || !store || store.harness !== harness || store.basis !== 'host-jail') {
@@ -136,6 +142,8 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     const id = randomUUID()
     const provenance: Array<{ path: string; nativeSessionId: string; parentNativeSessionId: string | null; sourceSha256: string; sourceByteLength: number; retainedSha256: string; retainedByteLength: number; payload: string; redacted: boolean; truncated: boolean }> = []
     let total = 0
+    const previous = input.journal?.previous
+    let next: NativeJournalCursor['previous']
     let family: Awaited<ReturnType<typeof readBoundHarnessSessions>> | undefined
     try {
       family = await readBoundHarnessSessions({ nativeSessionId: input.nativeSessionIds[0]!, files: inventory,
@@ -154,6 +162,13 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
           if (length !== bytes.length) missingReasons.push(`native_incomplete_final_line:${file.path}`)
           const prefix = bytes.subarray(0, length)
           const retained = input.redact(prefix)
+          if (input.journal && file.nativeSessionId === input.nativeSessionIds[0]) {
+            if (next || !retained.length || (previous && (previous.path !== file.path ||
+              previous.nativeSessionId !== file.nativeSessionId || retained.length <= previous.byteLength ||
+              digest(retained.subarray(0, previous.byteLength)) !== previous.sha256)))
+              throw new Error('Native journal did not extend the prior turn')
+            next = { nativeSessionId: file.nativeSessionId, path: file.path, byteLength: retained.length, sha256: digest(retained) }
+          }
           // Preserve the reader-owned native basename, including Claude's agent-<id> child attribution.
           const payload = `${id}-${provenance.length}/${basename(file.path)}`
           const labels = Buffer.from(JSON.stringify({ payload, path: file.path, nativeSessionId: file.nativeSessionId,
@@ -170,6 +185,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
         },
       })
     } catch { missingReasons.push('native-family-integrity-unverified') }
+    if (input.journal && !next) missingReasons.push('native-journal-turn-unverified')
     if (harness === 'opencode' && family?.files.length !== inventory.length)
       missingReasons.push('native-opencode-export-family-incomplete')
     const familyVerified = !!family && !missingReasons.length
@@ -194,6 +210,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
         executionId: snapshot.executionId, provider: snapshot.provider, environmentId: snapshot.environmentId,
         profileDigest: input.profileDigest, cwd, nativeStore: store, processIds: input.processIds, processes: input.processes,
         ...(input.messageId && { messageId: input.messageId }),
+        ...(input.journal && { journal: { offset: previous?.byteLength ?? 0, prefixSha256: previous?.sha256 ?? digest(Buffer.alloc(0)) } }),
         familyVerified, files: provenance,
         family: family?.files.map((file) => ({ path: file.path, nativeSessionId: file.nativeSessionId, sha256: file.sha256, byteLength: file.byteLength })) ?? [] } }
     const bytes = Buffer.from(JSON.stringify(manifest) + '\n')
@@ -203,6 +220,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     // Commit the directory before the terminal snapshot can advertise its manifest.
     const directory = await open(root, READ_DIRECTORY)
     try { await directory.sync() } finally { await directory.close() }
+    if (familyVerified && input.journal && next) input.journal.previous = next
     return { status: familyVerified ? 'retained' : 'incomplete', ...committed }
   } catch { await discard(); return unavailable('native-capture-failed') }
   finally { await Promise.all(files.map((file) => file.handle.close())); await home?.close() }

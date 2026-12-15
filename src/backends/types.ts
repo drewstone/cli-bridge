@@ -861,7 +861,22 @@ export interface NativeSessionBackend extends Backend {
 }
 
 /** Issued by the host after an exact retained admission. Never part of the request body. */
-export interface RetainedLaunchCapture { root: string; snapshot: RunSnapshot }
+export interface RetainedLaunchCapture {
+  root?: string
+  snapshot: RunSnapshot
+  /** An embedded reader may inspect the host-observed home while its redactor is live. */
+  observe?: (binding: RetainedJournalBinding, values: readonly string[]) => void
+}
+
+export interface RetainedJournalBinding {
+  runId: string
+  requestDigest: string
+  sessionId: string
+  profileDigest: string
+  cwd: string
+  nativeSessionId: string
+  store: EffectiveNativeStore
+}
 
 /**
  * Prompt-side directive emitted when the caller requests
