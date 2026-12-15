@@ -201,7 +201,9 @@ export class OpencodeNativeSession implements NativeSession {
     const model = this.options.model
     const reads = model === null ? FIRST_PROMPT_READS : [...FIRST_PROMPT_READS,
       `/experimental/tool?provider=${encodeURIComponent(model.providerID)}&model=${encodeURIComponent(model.modelID)}`]
-    for (const path of reads) await this.call('GET', path, undefined, WARM_READ_TIMEOUT_MS).catch(() => undefined)
+    // Once the instance and catalog exist these reads are independent. A slow optional
+    // endpoint must not put every other read behind its timeout while a turn waits.
+    await Promise.all(reads.map((path) => this.call('GET', path, undefined, WARM_READ_TIMEOUT_MS).catch(() => undefined)))
   }
 
   /** Create the opencode session, or find the one to continue. */

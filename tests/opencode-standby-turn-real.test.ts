@@ -16,6 +16,7 @@ import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { observeWarmServers } from './opencode-warm-servers.js'
 import { loadConfig, startServer } from '../src/server.js'
 import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
 
@@ -139,6 +140,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       return { status, text, reachMs: call ? call.at - sent : Number.POSITIVE_INFINITY, answeredMs: call ? Date.now() - call.at : Number.POSITIVE_INFINITY, call }
     }
     const leftovers = (): string[] => readdirSync(process.env.TMPDIR!).filter((name) => /^\.cli-bridge-(opencode-profile|ocs)-/u.test(name))
+    const servers = observeWarmServers()
     try {
       // Setup lists the models first; that probe reads OpenCode's version and installs its plugin package.
       const models = await fetch(`${bridge.url}/v1/models`, { headers: { authorization: `Bearer ${key}` } })
@@ -163,8 +165,10 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       const think = Math.max(4_000, fresh.reachMs * 2)
       await pause(think)
 
+      const secondServer = servers.beforeSend()
       const second = await turn('Reply with exactly OK.')
       expect(second.status, second.text).toBe(200)
+      const runners = new Set([secondServer()])
       const answer = JSON.parse(second.text) as { choices: Array<{ message: { content: string } }>; usage?: { completion_tokens?: number } }
       expect(answer.choices[0]!.message.content).toBe('OK')
       // The model's own receipt is this turn's usage, and the turn's cap is on its model request.
@@ -175,9 +179,11 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       await pause(think)
 
       // A tool call and its outcome arrive through the same server, in a streamed answer.
+      const toolServer = servers.beforeSend()
       const tooled = await fetch(`${bridge.url}/v1/chat/completions`, request('RUN-TOOL then say finished.', 256, { stream: true }))
       const stream = await tooled.text()
       expect(tooled.status, stream).toBe(200)
+      runners.add(toolServer())
       // The call carries OpenCode's part id, as under `opencode run` (extractToolUse), with the model's arguments.
       expect(stream).toContain('"name":"bash"')
       expect(stream).toContain('echo standby-tool')
@@ -187,9 +193,11 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       await pause(think)
 
       // A provider's long retry wait ends the turn as it does under `opencode run`.
+      const refusedServer = servers.beforeSend()
       const started = Date.now()
       const refused = await turn('RETRY-LATER')
       expect(refused.status, refused.text).toBe(502)
+      runners.add(refusedServer())
       expect(refused.text).toContain('upstream_unavailable')
       expect(refused.text).toMatch(/wait \d+ s before retrying/u)
       expect(Date.now() - started).toBeLessThan(60_000)
@@ -197,6 +205,7 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       await pause(think)
 
       // Cancelling the run stops the server: its open model call drops.
+      const hangingServer = servers.beforeSend()
       const before = calls.length
       const hang = request('HANG-HERE', 256, { stream: true })
       const hanging = fetch(`${bridge.url}/v1/chat/completions`, { ...hang, headers: { ...hang.headers as Record<string, string>, 'x-run-id': 'standby-hang' } })
@@ -209,12 +218,15 @@ describe.skipIf(!ENABLED)('stateless opencode turns of one launch', () => {
       expect(cancel.status, await cancel.text()).toBe(200)
       await expect(Promise.race([hangClosed.then(() => 'closed'), pause(20_000).then(() => 'still open')])).resolves.toBe('closed')
       await hanging
+      runners.add(hangingServer())
+      expect(runners.size).toBe(4)
 
       // The next turn is unaffected.
       const last = await turn('Reply with exactly OK.')
       expect(last.status, last.text).toBe(200)
       expect(JSON.parse(last.text).choices[0].message.content).toBe('OK')
     } finally {
+      servers.close()
       await bridge.close()
     }
     // Closing the bridge stops the servers no turn claimed and removes their private directories.
