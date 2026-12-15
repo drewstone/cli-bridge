@@ -175,6 +175,17 @@ export async function fetchProfileResources(profile: AgentProfile | null, signal
   remember(resourcesKey(resources), resolved.resources ?? {})
 }
 
+/**
+ * Whether two requests that declare this profile can run with different resource bytes: it names a reference that
+ * is not pinned, such as a GitHub file on a branch, which admission fetches again for each request. Inline content
+ * and commit-pinned references are fixed by the declaration itself.
+ */
+export function hasMutableProfileResources(profile: Pick<AgentProfile, 'resources'> | null | undefined): boolean {
+  const resources = profile?.resources
+  if (!resources) return false
+  return refsOf(resources).some((ref) => ref.kind !== 'inline' && pinnedKey(ref) === null)
+}
+
 /** The profile to materialize: the given one, with the resources fetched for it in place of their references. */
 export function withResolvedResources(profile: AgentProfile): AgentProfile {
   if (profile.resources === undefined) return profile

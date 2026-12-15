@@ -19,6 +19,7 @@ import type { ChatRequest } from './types.js'
 import type { OpencodeStandbySession } from './opencode-native-start.js'
 import { opencodeGlobalConfigDir } from './opencode-plugin-deps.js'
 import { ExecutorSaturatedError } from '../executors/types.js'
+import { hasMutableProfileResources } from '../profile-resources.js'
 
 /** Idle servers kept at once, across every launch. Each is a whole OpenCode process. */
 const MAX_STANDBYS = 2
@@ -80,11 +81,25 @@ export function opencodeStandbyKey(req: ChatRequest, cwd: string | undefined, ha
     || req.runtimeCoordinationBearer !== undefined || req.hostConfiguration !== undefined || req.mcp !== undefined
     || req.runtime_attachments !== undefined || req.execution_id !== undefined || req.environment_id !== undefined
     || (req.execution !== undefined && req.execution.kind !== 'host')
-    || req.providerOptions?.outputSchema !== undefined) return undefined
+    || req.providerOptions?.outputSchema !== undefined || mutableResources(req)) return undefined
   const launch: Record<string, unknown> = { cwd }
   for (const [key, value] of Object.entries(req)) if (!NOT_LAUNCH.has(key) && key !== 'cwd') launch[key] = value
   const text = canonical(launch)
   return text === undefined ? undefined : createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * A profile resource whose bytes admission fetches again for each request (a GitHub reference that is not pinned to a
+ * commit): a server started earlier holds the bytes fetched then, so a later request with the same declaration could
+ * run with outdated ones. Such a launch starts its own runner. A malformed profile is refused here too; admission
+ * reports it.
+ */
+function mutableResources(req: ChatRequest): boolean {
+  try {
+    return hasMutableProfileResources(req.agent_profile as Parameters<typeof hasMutableProfileResources>[0])
+  } catch {
+    return true
+  }
 }
 
 /** The request a standby is launched from: the turn's launch, with no prompt and nothing shared with the turn. */
@@ -122,7 +137,7 @@ export function opencodeSessionLaunchKey(bin: string, req: ChatRequest, cwd: str
   if (req.jailSpec || req.childLineage || req.subscriptionAdmission || req.protectedModelCredential
     || req.runtimeCoordinationBearer !== undefined || req.hostConfiguration !== undefined || req.mcp !== undefined
     || req.runtime_attachments !== undefined || req.execution_id !== undefined || req.environment_id !== undefined
-    || req.context !== undefined
+    || req.context !== undefined || mutableResources(req)
     || (req.execution !== undefined && req.execution.kind !== 'host')) return undefined
   const launch: Record<string, unknown> = { bin, cwd, mode: req.mode ?? 'byob' }
   const own = new Set(['cwd', 'mode', 'execution'])
