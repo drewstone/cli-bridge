@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
+import { load } from '../load.mjs'
 
 try {
   const { values } = parseArgs({ options: { version: { type: 'boolean', short: 'v' }, seats: { type: 'boolean' },
@@ -23,9 +24,9 @@ try {
   } else if (values.json) throw new Error('--json requires --seats or --retire-pools')
   else {
     // The model listing's OpenCode reads take about as long as the server takes to load, so they start first and the
-    // listing's first read joins them (src/opencode-reads.ts). A start that fails stops them.
-    const { tsImport } = await import('tsx/esm/api')
-    const { startListingReads } = await tsImport('../src/opencode-reads.ts', import.meta.url)
+    // listing's first read joins them (src/opencode-reads.ts, built to dist/ in a packed install). A start that fails
+    // stops them.
+    const { startListingReads } = await load('opencode-reads')
     const reads = new AbortController()
     try {
       startListingReads(reads.signal)
