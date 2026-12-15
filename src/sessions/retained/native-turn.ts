@@ -50,7 +50,7 @@ import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantPar
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
-import { opencodeStepUsage } from '../../backends/opencode.js'
+import { opencodeShellOutcome, opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
 import { ClaudeChildTasks } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
@@ -1060,13 +1060,17 @@ function opencodeStep(
       if (kind === 'text' || kind === 'reasoning') return content(partId, kind, null, typeof part.text === 'string' ? part.text : '')
       if (kind === 'tool') {
         const id = stringValue(part.callID) ?? partId
+        const name = stringValue(part.tool) ?? 'tool'
         const state = recordValue(part.state) ?? {}
-        const status = state.status
+        const shell = opencodeShellOutcome(name, state)
+        const status = shell?.error ? 'error' : state.status
         if ((status !== 'pending' && status !== 'running' && status !== 'completed' && status !== 'error') || tools.get(id) === status) return []
         tools.set(id, status)
-        const outcome = status === 'completed' ? { output: state.output } : status === 'error' ? { error: state.error } : undefined
+        const outcome = status === 'completed' ? { output: state.output }
+          : shell?.error ? { error: state.error ?? shell.error, result: state.output }
+          : status === 'error' ? { error: state.error } : undefined
         return [{ type: 'message.part.updated',
-          part: toolPart(sessionId, run.id, id, stringValue(part.tool) ?? 'tool', recordValue(state.input) ?? {}, status, outcome) }]
+          part: toolPart(sessionId, run.id, id, name, recordValue(state.input) ?? {}, status, outcome, shell?.exitCode) }]
       }
       if (kind === 'step-start') {
         if (processing) return []
@@ -1226,6 +1230,7 @@ function toolPart(
   args: Record<string, unknown>,
   status: 'pending' | 'running' | 'completed' | 'error',
   event?: Record<string, unknown>,
+  exitCode?: number,
 ): Part {
   const input = args
   const now = Date.now()
@@ -1250,6 +1255,7 @@ function toolPart(
       time: { start: now, end: now },
     }
   }
+  if (exitCode !== undefined && (state.status === 'completed' || state.status === 'error')) state.metadata = { exitCode }
   return {
     id: boundedRuntimeId(`${runId}:tool:${id}`),
     sessionID: boundedRuntimeId(sessionId),

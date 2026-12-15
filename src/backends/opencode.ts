@@ -1217,10 +1217,24 @@ function extractToolUse(ev: Record<string, unknown>): { id: string; name: string
   }
 }
 
+/** OpenCode 1.x calls every shell "bash". Its completed tool can carry a failed
+ * command. An explicit null is timeout or abort, while omission attests neither.
+ * https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/tool/shell.ts#L505-L551 */
+export function opencodeShellOutcome(
+  name: string,
+  state: Record<string, unknown> | undefined,
+): { exitCode?: number; error?: string } | undefined {
+  if (name !== 'bash' || (state?.status !== 'completed' && state?.status !== 'error')) return
+  const exit = (state.metadata as Record<string, unknown> | undefined)?.exit
+  if (exit === null) return { error: 'Shell command timed out or was interrupted' }
+  if (typeof exit !== 'number' || !Number.isSafeInteger(exit)) return
+  return exit === 0 ? { exitCode: exit } : { exitCode: exit, error: `Shell command exited with code ${exit}` }
+}
+
 /** The finished tool part's outcome, keyed by the same id `extractToolUse` reports. */
 function extractToolResult(
   ev: Record<string, unknown>,
-): { id: string; name: string; status: 'completed' | 'error'; output?: string; error?: string } | null {
+): NonNullable<ChatDelta['tool_results']>[number] | null {
   const part = ev.part as Record<string, unknown> | undefined
   if (!part || (part.type !== 'tool' && part.type !== 'tool_call')) return null
   const state = part.state as Record<string, unknown> | undefined
@@ -1229,7 +1243,14 @@ function extractToolResult(
   const id = String(part.id ?? part.callID ?? part.toolCallID ?? part.tool_call_id ?? '')
   const name = String(part.name ?? part.tool ?? '')
   if (!id || !name) return null
-  return toolResult(id, name, status === 'error', status === 'error' ? state?.error : state?.output)
+  const result = toolResult(id, name, status === 'error', status === 'error' ? state?.error : state?.output)
+  const shell = opencodeShellOutcome(name, state)
+  if (shell?.exitCode !== undefined) result.exit_code = shell.exitCode
+  if (shell?.error) {
+    result.status = 'error'
+    result.error ??= shell.error
+  }
+  return result
 }
 
 /** One `step-finish` part's model-call usage, as the one-shot stream reports it. */
