@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
-import type { ChatRequest } from './types.js'
+import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
 import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec } from './opencode.js'
@@ -14,6 +14,7 @@ import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
 import { terminateSpawned } from '../executors/process-tree.js'
+import { retainedOpenCodeCapture } from '../executors/retained-opencode-capture.js'
 import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
 import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { assertModeSupported } from '../modes.js'
@@ -30,6 +31,7 @@ const SERVE_SOCKET_FOLLOW_STDIN_ENV = 'OPENCODE_SERVE_SOCKET_FOLLOW_STDIN'
 
 export interface OpencodeNativeStartOptions {
   bin: string
+  capture?: RetainedLaunchCapture
   spawner: Spawner
   jailEnv?: NodeJS.ProcessEnv
   /** The installed OpenCode's version, so its plugin package can be in place before it starts. */
@@ -147,10 +149,19 @@ export async function startOpencodeNativeSession(
     const codingPlan = await openCodeCodingPlanLaunch(req, spec, env)
     if (codingPlan) cleanups.push(codingPlan.close)
     await prepareOpencodePluginPackage(options.version, codingPlan?.env ?? env)
-    spawned = await options.spawner(process.execPath, args, {
+    // A resumed database can contain values this process has never admitted. Never copy it on trust.
+    const capture = options.capture && req.jailSpec && cwd && !session?.internalId
+      ? retainedOpenCodeCapture(options.capture, req, cwd, options.bin, options.spawner, [
+          password, Buffer.from(`opencode:${password}`).toString('base64'),
+          ...(codingPlan ? [codingPlan.scopedApiKey] : []),
+          ...(req.protectedModelCredential ? [req.protectedModelCredential.token] : []),
+        ])
+      : undefined
+    if (capture) cleanups.push(capture.close)
+    spawned = await (capture?.spawn ?? options.spawner)(process.execPath, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
-      ...(options.standby ? { nativeStore: 'opencode' as const } : {}),
+      ...(options.standby || capture ? { nativeStore: 'opencode' as const } : {}),
       envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS,
       cwd,
       env: codingPlan?.env ?? env,
@@ -191,7 +202,14 @@ export async function startOpencodeNativeSession(
       await native.close().catch(() => {})
       throw error
     }
+    const captureTurn: NativeSession['captureTurn'] = options.capture
+      ? (snapshot) => capture
+        ? capture.turn(snapshot, native.providerSessionId(), native.capturedMessageId)
+        : Promise.resolve({ status: 'unavailable', reason: session?.internalId
+            ? 'native-redaction-history-unavailable' : 'native-execution-binding-unavailable' })
+      : undefined
     return Object.assign(native, {
+      ...(captureTurn && { captureTurn }),
       runner,
       ...(executorSlot ? { executorSlot } : {}),
       ...(provisioned.receipt ? { receipt: provisioned.receipt } : {}),

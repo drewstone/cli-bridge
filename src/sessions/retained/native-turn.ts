@@ -279,6 +279,8 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
         event: { type: 'status', status: 'failed', detail: error instanceof Error ? error.message : String(error) },
       }
     throw error
+  } finally {
+    if (native.captureTurn) run.setNativeCapture(await native.captureTurn(run.snapshot()))
   }
 }
 

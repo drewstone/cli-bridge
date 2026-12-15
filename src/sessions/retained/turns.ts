@@ -45,7 +45,7 @@ import type { TurnLaneOptions, TurnLanes } from './turn-lane.js'
 import { ENVIRONMENT_ID, RetainedSessionError, type RetainedSessionServiceOptions, type RetainedTurnResult } from './types.js'
 import type { RetainedContextTransfers } from './context-transfer.js'
 
-export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy'> {
+export interface RetainedTurnRunnerOptions extends Pick<RetainedSessionServiceOptions, 'admitSubscription' | 'prepareNativeCoordination' | 'interactionPolicy' | 'rawCaptureDir'> {
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
@@ -88,6 +88,7 @@ export class RetainedTurnRunner {
   private readonly changes: RetainedTurnRunnerOptions['changes']
   private readonly admitSubscription: RetainedTurnRunnerOptions['admitSubscription']
   private readonly prepareNativeCoordination: RetainedTurnRunnerOptions['prepareNativeCoordination']
+  private readonly rawCaptureDir: RetainedTurnRunnerOptions['rawCaptureDir']
   private readonly operatorInteractionPolicy: RetainedTurnRunnerOptions['interactionPolicy']
   private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
@@ -105,6 +106,7 @@ export class RetainedTurnRunner {
     this.changes = options.changes
     this.admitSubscription = options.admitSubscription
     this.prepareNativeCoordination = options.prepareNativeCoordination
+    this.rawCaptureDir = options.rawCaptureDir
     this.operatorInteractionPolicy = options.interactionPolicy
   }
 
@@ -437,7 +439,9 @@ export class RetainedTurnRunner {
             }
             releaseCoordination = await this.prepareNativeCoordination(request, backend.name)
           }
-          native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal)
+          const capture = this.rawCaptureDir && process.platform === 'linux' && backend.name === 'opencode'
+            ? { root: this.rawCaptureDir, snapshot: run.snapshot() } : undefined
+          native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal, capture)
           run.setNativeControl(native)
           nativeOwnedByRun = true
           if (releaseCoordination && coordination !== undefined) {

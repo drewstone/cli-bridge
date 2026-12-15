@@ -240,6 +240,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
   const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
+    rawCaptureDir: config.rawCaptureDir,
     prepareNativeCoordination: (request, backend) => {
       request.jailSpec = hostRequestJail(request, backend, jailEnv)
       return hostServices.prepareCoordination(request, backend, true)

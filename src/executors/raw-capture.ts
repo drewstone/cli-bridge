@@ -17,7 +17,7 @@ interface CaptureScope {
   identity: Pick<RunSnapshot, 'id' | 'requestDigest' | 'provider' | 'environmentId' | 'sessionId' | 'executionId'>
   backend: string
   workspace?: string
-  pending: Array<{ child: ChildProcess; done: Promise<void>; terminal?: NativeProcessTerminal }>
+  pending: Array<{ child: ChildProcess; done: Promise<void>; sync?: () => void; terminal?: NativeProcessTerminal }>
   failures: Error[]
   nativeSessionIds: Set<string>
   processIds: string[]
@@ -28,19 +28,67 @@ interface CaptureScope {
 }
 const scopes = new AsyncLocalStorage<CaptureScope>()
 
-/** Bind process bytes to the durable run after any admitted credential redaction; a withheld run keeps none. */
-export function withRawProcessCapture<T>(source: AsyncIterable<T>, snapshot: RunSnapshot, backend: string, workspace?: string, redaction: RunRedaction = { values: [] }, terminal?: TerminalNativeCapture, captureRoot: string | null | undefined = process.env.BRIDGE_RAW_CAPTURE_DIR): AsyncIterable<T> {
-  const protectedValues = redaction.values
-  const root = redaction.withheld ? undefined : captureRoot
-  if (!root && !protectedValues.length && !terminal) return source
+function createScope(snapshot: RunSnapshot, backend: string, workspace: string | undefined, protectedValues: readonly string[],
+  root?: string | null, terminal?: TerminalNativeCapture): CaptureScope {
   if (root && !isAbsolute(root)) throw new Error('BRIDGE_RAW_CAPTURE_DIR must be absolute')
-  const scope: CaptureScope = {
+  return {
     ...(root && { root: resolve(root) }), backend, workspace, protectedValues, terminal,
     identity: { id: snapshot.id, requestDigest: snapshot.requestDigest,
       provider: snapshot.provider, environmentId: snapshot.environmentId,
       sessionId: snapshot.sessionId, executionId: snapshot.executionId },
     pending: [], failures: [], nativeSessionIds: new Set(), processIds: [],
   }
+}
+
+function commitRawManifest(scope: CaptureScope, evidence?: Record<string, unknown>): void {
+  if (scope.root && scope.processIds.length) {
+    const name = createHash('sha256').update(JSON.stringify(scope.identity)).digest('hex') + '.json'
+    const fd = openSync(join(scope.root, name), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)
+    try {
+      const bytes = Buffer.from(JSON.stringify({ ...scope.identity, backend: scope.backend,
+        nativeSessionIds: [...scope.nativeSessionIds], processIds: scope.processIds,
+        processStreams: scope.failures.length ? 'incomplete' : 'captured', nativeStore: 'external', ...evidence,
+        ...(scope.protectedValues.length && { redaction: 'private-mcp-secrets' }),
+      }) + '\n')
+      for (let offset = 0; offset < bytes.length;) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset)
+        if (written <= 0) throw new Error('Raw manifest write made no progress')
+        offset += written
+      }
+      fsyncSync(fd)
+    } finally { closeSync(fd) }
+  }
+}
+
+/** A retained child owns one frame stream across turns. Only its real close seals that stream. */
+export function retainedProcessCapture(snapshot: RunSnapshot, backend: string, workspace: string, root: string, values: readonly string[]) {
+  const scope = createScope(snapshot, backend, workspace, values, root)
+  return {
+    start<T>(launch: () => T): T { return scopes.run(scope, launch) },
+    observe(nativeSessionId: string) {
+      scope.nativeSessionIds.add(nativeSessionId)
+      const [pending] = scope.pending
+      const [captureId] = scope.processIds
+      if (!pending || !captureId || scope.pending.length !== 1 || scope.failures.length || !pending.child.pid ||
+        pending.child.exitCode !== null || pending.child.signalCode !== null || pending.terminal) return undefined
+      pending.sync?.()
+      return { captureId, pid: pending.child.pid, closedAt: null, exitCode: null, signal: null, observedAt: new Date().toISOString() } as const
+    },
+    async close(evidence: Record<string, unknown>) {
+      await Promise.all(scope.pending.map(({ done }) => done))
+      const processes = scope.pending.flatMap(({ terminal }) => terminal ? [terminal] : [])
+      commitRawManifest(scope, { ...evidence, processes })
+      if (scope.failures.length) throw new AggregateError(scope.failures, 'Retained process capture failed')
+    },
+  }
+}
+
+/** Bind process bytes to the durable run after any admitted credential redaction; a withheld run keeps none. */
+export function withRawProcessCapture<T>(source: AsyncIterable<T>, snapshot: RunSnapshot, backend: string, workspace?: string, redaction: RunRedaction = { values: [] }, terminal?: TerminalNativeCapture, captureRoot: string | null | undefined = process.env.BRIDGE_RAW_CAPTURE_DIR): AsyncIterable<T> {
+  const protectedValues = redaction.values
+  const root = redaction.withheld ? undefined : captureRoot
+  if (!root && !protectedValues.length && !terminal) return source
+  const scope = createScope(snapshot, backend, workspace, protectedValues, root, terminal)
   return {
     async *[Symbol.asyncIterator]() {
       const iterator = scopes.run(scope, () => source[Symbol.asyncIterator]())
@@ -77,23 +125,7 @@ export function withRawProcessCapture<T>(source: AsyncIterable<T>, snapshot: Run
           processes: scope.pending.flatMap(({ terminal }) => terminal ? [terminal] : []) }) }
         catch (error) { sourceErrors.push(error) }
         try {
-          if (scope.root && scope.processIds.length) {
-            const name = createHash('sha256').update(JSON.stringify(scope.identity)).digest('hex') + '.json'
-            const fd = openSync(join(scope.root, name), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)
-            try {
-              const bytes = Buffer.from(JSON.stringify({ ...scope.identity, backend: scope.backend,
-                nativeSessionIds: [...scope.nativeSessionIds], processIds: scope.processIds,
-                processStreams: scope.failures.length ? 'incomplete' : 'captured', nativeStore: 'external',
-                ...(scope.protectedValues.length && { redaction: 'private-mcp-secrets' }),
-              }) + '\n')
-              for (let offset = 0; offset < bytes.length;) {
-                const written = writeSync(fd, bytes, offset, bytes.length - offset)
-                if (written <= 0) throw new Error('Raw manifest write made no progress')
-                offset += written
-              }
-              fsyncSync(fd)
-            } finally { closeSync(fd) }
-          }
+          commitRawManifest(scope)
         } catch (error) { sourceErrors.push(error) }
         const errors = [...sourceErrors, ...scope.failures]
         if (errors.length === 1) throw errors[0]
@@ -160,7 +192,7 @@ function protectChild(child: ChildProcess, values: readonly string[]): ChildProc
   return child
 }
 
-function trackChild(scope: CaptureScope, child: ChildProcess, captureId: string, close: (code: number | null, signal: NodeJS.Signals | null) => void) {
+function trackChild(scope: CaptureScope, child: ChildProcess, captureId: string, close: (code: number | null, signal: NodeJS.Signals | null) => void, sync?: () => void) {
   let pending: CaptureScope['pending'][number]
   const done = new Promise<void>(resolveDone => {
     child.once('close', (code, signal) => {
@@ -168,7 +200,7 @@ function trackChild(scope: CaptureScope, child: ChildProcess, captureId: string,
       try { close(code, signal) } catch (error) { scope.failures.push(error instanceof Error ? error : new Error(String(error))) } finally { resolveDone() }
     })
   })
-  pending = { child, done }
+  pending = { child, done, sync }
   scope.pending.push(pending)
 }
 
@@ -259,6 +291,6 @@ export function spawnCaptured(command: string, args: readonly string[], options:
   }
   let spawnError: string | undefined
   child.once('error', error => { spawnError = error.message })
-  trackChild(scope, child, id, (code, signal) => close(code, signal, spawnError))
+  trackChild(scope, child, id, (code, signal) => close(code, signal, spawnError), () => fsyncSync(fd))
   return child
 }
