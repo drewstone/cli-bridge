@@ -17,7 +17,8 @@ import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
-import { OPENCODE_CATALOG_READ, OPENCODE_CONFIG_READ, openCodeReader, readOpenCodeConfig, type LocalSeat } from '../local-seats.js'
+import { readOpenCodeConfig, type LocalSeat } from '../local-seats.js'
+import { LISTING_READS_AHEAD_CORES, OPENCODE_LISTING_READS, openCodeReader } from '../opencode-reads.js'
 
 import type { ModelEntry } from '../model-entry.js'
 type CatalogRow = Omit<ModelEntry, 'authentication'>
@@ -102,7 +103,7 @@ async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal):
   // A first-run client bounds this whole read (Braid: 10 s). On a host with few cores the probes never share the CPU
   // with OpenCode's catalog reads: run together on a Sandbox's two cores, one listing in three came back without
   // OpenCode's routes. With cores for both, the reads start now and a ready OpenCode's rows join them.
-  if (availableParallelism() >= READS_BESIDE_PROBES_CORES && backends.some(({ name }) => name === 'opencode')) startOpenCodeReads(deps, signal)
+  if (availableParallelism() >= LISTING_READS_AHEAD_CORES && backends.some(({ name }) => name === 'opencode')) startOpenCodeReads(deps, signal)
   const health = await Promise.all(backends.map((backend) => boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)))
   signal?.throwIfAborted()
   const described = await Promise.all(backends.map(async (backend, index) => {
@@ -218,23 +219,11 @@ function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
   return hash.digest('hex')
 }
 
-/** OpenCode's reads for its routes: the model list and resolved config, then the credential list and the priced
- * catalog that describing the routes repeats. One round: describing a free route starts no read after these. */
-const OPENCODE_READS: ReadonlyArray<readonly string[]> = [['models'], OPENCODE_CONFIG_READ, ['auth', 'list', '--pure'], OPENCODE_CATALOG_READ]
-
-/**
- * The logical cores a host needs before OpenCode's reads start beside the health probes. The four reads burn 8.8
- * CPU-seconds (2.9 for each of the two catalogs, 1.5 for each of the others). On a Tangle Sandbox's 8 cores, beside
- * the probes, a new machine's listing was ready 1.9 s after `/health`; behind the probes on 4 of those cores 3.2 s, and
- * on 2 of them 3.9 s (2026-12-15).
- */
-const READS_BESIDE_PROBES_CORES = 8
-
 /** OpenCode's reads start together; the model list, the config and the route descriptions join them (same binary,
  * directory and environment). */
 function startOpenCodeReads(deps: ModelCatalogDependencies, signal?: AbortSignal): ReturnType<typeof openCodeReader> {
   const opencode = openCodeReader(deps.opencodeBin ?? 'opencode', { cwd: deps.cwd, env: process.env, timeoutMs: 15_000, signal })
-  for (const args of OPENCODE_READS) void opencode(args)
+  for (const args of OPENCODE_LISTING_READS) void opencode(args)
   return opencode
 }
 
