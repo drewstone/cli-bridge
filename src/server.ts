@@ -94,6 +94,20 @@ export interface BuildAppExtras {
   shutdownHooks: Array<() => Promise<void>>
 }
 
+/** What this Bridge implements, on its root document. */
+const BRIDGE_CAPABILITIES = {
+  profileMaterialization: 'cli-bridge.profile-materialization.v2',
+  // Implemented receipt format only; each terminal capture proves its own availability and integrity.
+  nativeCapture: 'cli-bridge.native-capture.v1',
+  usageCostProvenance: 'cli-bridge.usage-cost.v1',
+  // A native continuation that names the boundary a `boundary_mismatch` refusal reported as actual is admitted
+  // while the live native session is there: the runner took a turn by itself outside any Bridge turn.
+  nativeContinuation: 'cli-bridge.native-continuation.observed-boundary.v1',
+  // Platform attachments carried outside the session-bound profile;
+  // dispatchers gate on this flag and refuse loud when it is absent.
+  runtimeAttachments: { mcp: true },
+} as const
+
 export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?: StartServerOptions['hub'], mcpSecrets?: StartServerOptions['mcpSecrets'], onRunRedaction?: StartServerOptions['onRunRedaction'], quiet?: boolean): Promise<{
   app: Hono
   sessions: SessionStore
@@ -412,15 +426,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     scheme: 'bridge/<harness>/<model>',
     // Configured enforcement and trusted-port presence, never readiness or grant authority.
     hostPolicy,
-    capabilities: {
-      profileMaterialization: 'cli-bridge.profile-materialization.v2',
-      // Implemented receipt format only; each terminal capture proves its own availability and integrity.
-      nativeCapture: 'cli-bridge.native-capture.v1',
-      usageCostProvenance: 'cli-bridge.usage-cost.v1',
-      // Platform attachments carried outside the session-bound profile;
-      // dispatchers gate on this flag and refuse loud when it is absent.
-      runtimeAttachments: { mcp: true },
-    },
+    capabilities: BRIDGE_CAPABILITIES,
     backends: registry.all().map(b => b.name),
     endpoints: [
       '/health',

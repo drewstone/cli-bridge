@@ -10,6 +10,7 @@ import { setExactRunIdentityHeaders } from '../../runs/headers.js'
 import { lineageChildEnv } from '../../trace/lineage.js'
 import { RETAINED_MAX_HTTP_BODY_BYTES } from './schema.js'
 import { RetainedSessionError } from './types.js'
+import { RetainedBoundaryError } from './context-boundary.js'
 import type { RetainedSessionService } from '../retained.js'
 
 export function mountRetainedSessions(
@@ -324,6 +325,8 @@ function retainedError(c: Context, error: unknown): Response {
 const RETAINED_EXECUTOR_RETRY_AFTER_SECONDS = 5
 
 function errorBody(error: unknown): { message: string; type: string } {
+  // A turn refused because the runner moved its session says where it is, so the caller can continue from there.
+  if (error instanceof RetainedBoundaryError) return { message: error.message, type: error.code, ...error.boundaries() }
   if (error instanceof RetainedSessionError) return { message: error.message, type: error.code }
   if (error instanceof BackendError) return describeRunFailure(error)
   if (error instanceof Error) return { message: error.message, type: 'server_error' }

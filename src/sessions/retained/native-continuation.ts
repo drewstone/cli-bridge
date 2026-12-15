@@ -29,7 +29,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { Run, RunRegistry } from '../../runs/registry.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
-import { assertRetainedBoundaryMatches, RetainedBoundaryError } from './context-boundary.js'
+import { retainedBoundaryBinding, RetainedBoundaryError } from './context-boundary.js'
 import type { RetainedSessionState } from './state.js'
 import type { RetainedTurnInput } from './schema.js'
 import { parseTurn } from './schema.js'
@@ -413,7 +413,8 @@ export class RetainedNativeContinuation {
       return this.unknownSession(request, `retained session is ${retained.status}`)
     }
     try {
-      assertRetainedBoundaryMatches(retained, request.expectedBoundary)
+      // A boundary the caller names beyond the durable one is decided live inside the turn owner.
+      retainedBoundaryBinding(retained, request.expectedBoundary)
     } catch (error) {
       return this.failureForError({
         sessionId,

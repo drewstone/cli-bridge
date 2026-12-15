@@ -29,9 +29,28 @@ export class RetainedBoundaryError extends RetainedSessionError {
     code: string,
     readonly failure: RetainedBoundaryFailure,
     readonly actualBoundary?: NativeContextBoundaryProof,
+    /** The durable proof of the session's source run that the refused request was held to. */
+    readonly durableBoundary?: NativeContextBoundaryProof,
   ) {
     super(message, status, code)
     this.name = 'RetainedBoundaryError'
+  }
+
+  /**
+   * What a refused turn's error body says about the session: the durable boundary of its source run, and the
+   * live boundary bound to that same run. A caller continues from `actual_boundary` through the native
+   * continuation endpoint, naming the source run, without parsing the message.
+   */
+  boundaries(): { expected_boundary: NativeContextBoundaryProof; actual_boundary: NativeContextBoundaryProof } | undefined {
+    if (this.failure !== 'boundary_mismatch' || !this.durableBoundary || !this.actualBoundary) return undefined
+    return {
+      expected_boundary: this.durableBoundary,
+      actual_boundary: NativeContextBoundaryProofSchema.parse({
+        ...this.durableBoundary,
+        boundary: this.actualBoundary.boundary,
+        observedAt: this.actualBoundary.observedAt,
+      }),
+    }
   }
 }
 
@@ -64,12 +83,19 @@ export async function observeNativeBoundary(
   }
 }
 
-/** Refuse a continuation whose provider boundary is absent, changed, or unprovable. */
+/**
+ * Refuse a continuation whose provider boundary is absent, changed, or unprovable.
+ *
+ * The live boundary is compared with the durable record's, or with `named` when the caller named
+ * another boundary of the same source run (see retainedBoundaryBinding): the caller then continues
+ * only from where the native session is now.
+ */
 export async function verifyRetainedBoundary(
   native: NativeSession,
   record: RetainedSessionRecord,
   runId: string,
   current: { provider: string; environmentId: string; executionId: string; requestDigest: string },
+  named?: NativeContextBoundaryProof,
 ): Promise<NativeContextBoundaryProof> {
   const expected = record.contextBoundary
   const parsedExpected = expected ? NativeContextBoundaryProofSchema.safeParse(expected) : null
@@ -102,7 +128,7 @@ export async function verifyRetainedBoundary(
     parsedObserved.data.sessionId !== record.id ||
     parsedObserved.data.executionId !== current.executionId ||
     parsedObserved.data.requestDigest !== current.requestDigest ||
-    canonicalCandidateJson(parsedObserved.data.boundary) !== canonicalCandidateJson(parsedExpected.data.boundary)
+    canonicalCandidateJson(parsedObserved.data.boundary) !== canonicalCandidateJson((named ?? parsedExpected.data).boundary)
   ) {
     throw new RetainedBoundaryError(
       'retained turn boundary changed or could not be verified',
@@ -110,16 +136,29 @@ export async function verifyRetainedBoundary(
       'context_boundary_mismatch',
       parsedObserved?.success ? 'boundary_mismatch' : 'unverified',
       parsedObserved?.success ? parsedObserved.data : undefined,
+      parsedExpected.data,
     )
   }
   return parsedObserved.data
 }
 
-/** Compare caller-supplied state with the durable proof inside the turn lane. */
-export function assertRetainedBoundaryMatches(
+export interface RetainedBoundaryBinding {
+  readonly durable: NativeContextBoundaryProof
+  readonly named?: NativeContextBoundaryProof
+}
+
+/**
+ * Bind a caller's expected proof to the durable proof of the session's source run, inside the turn lane.
+ *
+ * `named` is the caller's proof when it expects another boundary of that same run. The durable proof goes stale when
+ * the runner takes a turn by itself outside any Bridge turn; a caller that names the boundary this Bridge
+ * reported as actual in its `boundary_mismatch` refusal has acknowledged that move. Such a boundary is decided
+ * against the live native session (verifyRetainedBoundary), never accepted from the caller alone.
+ */
+export function retainedBoundaryBinding(
   record: RetainedSessionRecord,
   expected: NativeContextBoundaryProof,
-): NativeContextBoundaryProof {
+): RetainedBoundaryBinding {
   const parsed = record.contextBoundary
     ? NativeContextBoundaryProofSchema.safeParse(record.contextBoundary)
     : null
@@ -140,16 +179,25 @@ export function assertRetainedBoundaryMatches(
       'unverified',
     )
   }
-  if (canonicalCandidateJson(parsed.data) !== canonicalCandidateJson(expected)) {
-    throw new RetainedBoundaryError(
-      'native continuation expected a stale context boundary',
-      409,
-      'context_boundary_mismatch',
-      'boundary_mismatch',
-      parsed.data,
-    )
+  if (canonicalCandidateJson(parsed.data) === canonicalCandidateJson(expected)) {
+    return { durable: parsed.data }
   }
-  return parsed.data
+  if (expected.runId !== parsed.data.runId || expected.sessionId !== parsed.data.sessionId) {
+    throw staleBoundaryExpectation(parsed.data)
+  }
+  return { durable: parsed.data, named: expected }
+}
+
+/** The refusal of an expectation that is not the durable boundary and cannot be checked live. */
+export function staleBoundaryExpectation(durable: NativeContextBoundaryProof): RetainedBoundaryError {
+  return new RetainedBoundaryError(
+    'native continuation expected a stale context boundary',
+    409,
+    'context_boundary_mismatch',
+    'boundary_mismatch',
+    durable,
+    durable,
+  )
 }
 
 /** The boundary to persist for a completed turn; never throws. */
