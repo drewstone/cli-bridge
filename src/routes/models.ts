@@ -17,7 +17,7 @@ import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
-import { readOpenCodeConfig } from '../local-seats.js'
+import { readOpenCodeConfig, type LocalSeat } from '../local-seats.js'
 import { LISTING_READS_AHEAD_CORES, OPENCODE_LISTING_READS, openCodeReader } from '../opencode-reads.js'
 
 import type { ModelEntry } from '../model-entry.js'
@@ -87,6 +87,8 @@ interface ModelCatalogDependencies {
   bins?: Readonly<Record<string, string>>
   cwd?: string
   describe: (rows: readonly CatalogRow[], signal?: AbortSignal) => Promise<ModelEntry[]>
+  /** The seat inventory `cli-bridge --seats --json` prints, read on this host with this Bridge's config and directory. */
+  seats?: () => Promise<LocalSeat[]>
 }
 
 /** The HTTP and local consumers use identical route collection and native facts. */
@@ -255,9 +257,21 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
   return data
 }
 
-/** Mounts the listing; `warm` starts its first read now, for a Bridge whose client will ask for it at once. */
+/**
+ * Mounts the listing; `warm` starts its first read now, for a Bridge whose client will ask for it at once.
+ *
+ * GET /v1/seats answers what `cli-bridge --seats --json` prints, from this process. A client that starts the Bridge
+ * and that command side by side (Braid's first run) loads the server twice and runs OpenCode's credential, config and
+ * catalog reads in both: three more OpenCode processes and 5.9 CPU-seconds. Here the inventory's OpenCode reads are the
+ * listing's own while one runs or ended in the last ten seconds (the share in `openCodeReader`), so a start that asks
+ * for both starts no OpenCode process for the seats. Every request reads login state afresh, as the command does;
+ * requests that overlap share one read.
+ */
 export function mountModels(app: Hono, deps: ModelCatalogDependencies): { warm: () => void } {
   const listing = createListing(deps)
   app.get('/v1/models', async (c) => c.json({ object: 'list', data: await listing.get() }))
+  const readSeats = deps.seats
+  let seating: Promise<LocalSeat[]> | undefined
+  if (readSeats) app.get('/v1/seats', async (c) => c.json(await (seating ??= readSeats().finally(() => { seating = undefined }))))
   return { warm: listing.warm }
 }
