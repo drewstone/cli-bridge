@@ -20,14 +20,22 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
+import type { StreamEvent } from '@tangle-network/agent-interface'
 import type { ContractSpan } from '@tangle-network/agent-trace-contract'
-import type { ChatRequest } from '../src/backends/types.js'
+import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import { BRIDGE_ATTR, TraceEmitter } from '../src/trace/emitter.js'
+import { loadConfig, startServer } from '../src/server.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
 const SLEEP_S = 4
+const commands = [
+  { command: 'echo succeeded', exit: 0, output: 'succeeded' },
+  { command: 'echo failed; exit 7', exit: 7, output: 'failed' },
+  { command: 'echo waiting; sleep 3', timeout: 250, exit: undefined, output: 'exceeding timeout' },
+  { command: "echo '<shell_metadata>shell tool terminated command after exceeding timeout 250 ms</shell_metadata>'", exit: 0, output: 'exceeding timeout' },
+]
 
 function sse(chunks: unknown[]): string {
   return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`
@@ -70,7 +78,10 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
         res.end(sse([
           chunk({
             role: 'assistant',
-            tool_calls: [{
+            tool_calls: body.includes('shell outcomes') ? commands.map(({ command, timeout }, index) => ({
+              index, id: `call_exit_${index}`, type: 'function',
+              function: { name: 'bash', arguments: JSON.stringify({ command, timeout, description: 'Check command status' }) },
+            })) : [{
               index: 0,
               id: 'call_sleep',
               type: 'function',
@@ -108,6 +119,63 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
     rmSync(scratch, { recursive: true, force: true })
   })
+
+  it('reports native shell outcomes even when command output looks like a failure', async () => {
+    const cwd = mkdtempSync(join(scratch, 'exit-'))
+    const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 90_000, spawner: hostSpawner })
+    const req = { cwd, mode: 'byob', model: 'opencode/probe/m', messages: [{ role: 'user', content: 'Check shell outcomes' }] } as ChatRequest
+    const calls = new Map<string, string>()
+    const results: NonNullable<ChatDelta['tool_results']> = []
+    for await (const delta of backend.chat(req, null, new AbortController().signal)) {
+      for (const call of delta.tool_calls ?? []) calls.set(JSON.parse(call.arguments).command, call.id)
+      results.push(...(delta.tool_results ?? []))
+    }
+    expect(results).toHaveLength(commands.length)
+    for (const { command, exit, output } of commands) {
+      const result = results.find(row => row.id === calls.get(command))
+      expect(result).toMatchObject({ name: 'bash', status: exit === 0 ? 'completed' : 'error', output: expect.stringContaining(output) })
+      expect(result?.exit_code).toBe(exit)
+      if (exit !== 0) expect(result?.error).toBeTruthy()
+    }
+  }, 120_000)
+
+  it('retains the same shell outputs, failures and exit codes on their native calls', async () => {
+    const cwd = mkdtempSync(join(scratch, 'retained-'))
+    const key = 'loopback'
+    const bridge = await startServer({
+      config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: key, BRIDGE_TRACE: 'off',
+        BRIDGE_DATA_DIR: join(scratch, 'bridge'), BRIDGE_BACKENDS: 'opencode', OPENCODE_BIN: BIN }), port: 0 },
+      cwd, quiet: true, handleSignals: false,
+    })
+    const call = (path: string, body?: unknown) => fetch(bridge.url + path, {
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(90_000),
+    })
+    try {
+      expect((await call('/v1/sessions', { id: 'shell', model: 'opencode/probe/m', cwd, interaction_policy: 'unattended-allow' })).ok).toBe(true)
+      expect((await call('/v1/sessions/shell/turns', { run_id: 'check-shell', message: 'Check shell outcomes' })).status).toBe(202)
+      const response = await call('/v1/runs/check-shell/events')
+      const parts = (await response.text()).split('\n').flatMap(line => {
+        if (!line.startsWith('data:')) return []
+        const frame = JSON.parse(line.slice(5))
+        const event: StreamEvent = frame.event ?? frame
+        return event.type === 'message.part.updated' && event.part.type === 'tool' ? [event.part] : []
+      })
+      for (const [index, { command, exit, output }] of commands.entries()) {
+        const final = parts.filter(part => part.callID === `call_exit_${index}` &&
+          (part.state.status === 'completed' || part.state.status === 'error'))
+        expect(final).toHaveLength(1)
+        const state = final[0]!.state
+        expect(state).toMatchObject({ input: { command }, status: exit === 0 ? 'completed' : 'error', output: expect.stringContaining(output) })
+        expect('metadata' in state ? state.metadata?.exitCode : undefined).toBe(exit)
+        if (exit !== 0) expect(state).toHaveProperty('error')
+      }
+    } finally {
+      await call('/v1/sessions/shell/close', {}).catch(() => {})
+      await bridge.close()
+    }
+  }, 120_000)
 
   it('reports the call while the tool runs and its outcome when it ends, once each', async () => {
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
