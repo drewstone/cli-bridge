@@ -263,12 +263,14 @@ export class OpencodeBackend implements NativeSessionBackend {
     // A waiting server holds an executor slot. Once every slot is taken, turns come first: this turn may still use
     // the server that waited for it, and the others stop.
     const free = freeRunnerSlots()
+    console.error(`[standby] turn launch=${launch?.slice(0, 8)} free=${free} version=${this.installedVersion} spawnerIsScoped=${this.spawner === scopedHostSpawner} enabled=${opencodeStandbyEnabled()} session=${session !== null} profile=${Boolean(req.agent_profile)} cwd=${cwd} fields=${Object.entries(req).filter(([, v]) => v !== undefined).map(([k]) => k).join(',')} scoped=${JSON.stringify(scopedHostExecutorSnapshot())} host=${JSON.stringify(hostExecutorSnapshot())}`)
     const standby = launch === undefined ? undefined : await this.standbys.claim(launch, signal)
     if (free < 1) void this.standbys.close()
     // A server that stopped while it waited cannot open a session; the turn then starts its own runner below.
     const claimed = standby !== undefined
       && await standby.openSession().then(() => true, () => standby.close().then(() => false, () => false))
     // The next turn's server needs a slot of its own, and so does this turn's runner unless a server already holds it.
+    console.error(`[standby] claimed=${claimed} standby=${standby !== undefined}`)
     if (launch !== undefined && free >= (claimed ? 1 : 2)) this.armStandby(launch, req, outputCap)
     if (standby !== undefined && claimed) {
       yield* this.runStandbyTurn(standby, req, prompt, cwd, outputCap, signal, watch)
