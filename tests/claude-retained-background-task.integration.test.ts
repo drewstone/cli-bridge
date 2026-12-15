@@ -24,7 +24,7 @@ const session = '00000000-0000-4000-8000-000000000348'
 let n = 0, line = 0, waiting = null
 const id = (prefix) => prefix + '-' + (++line)
 const system = (subtype, fields) => emit({ type: 'system', subtype, session_id: session, uuid: id('s'), ...fields })
-const say = (content) => emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: null, message: { id: id('m'), model: 'claude-sonnet', content } })
+const say = (content, parent) => emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: parent ?? null, message: { id: id('m'), model: 'claude-sonnet', content } })
 const hear = (content) => emit({ type: 'user', uuid: id('u'), parent_tool_use_id: null, message: { role: 'user', content } })
 const finish = (text) => {
   say([{ type: 'text', text }])
@@ -72,6 +72,15 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
       system('background_tasks_changed', { tasks: [] })
       selfTurn('WOKE')
     }, 400)
+  } else if (text === 'agent') {
+    // A background subagent that keeps writing its own messages after the parent's result and never ends.
+    const call = 'toolu_agent_' + n, task = 'agent-' + n
+    say([{ type: 'tool_use', id: call, name: 'Agent', input: { description: 'Long watch', prompt: 'go', run_in_background: true } }])
+    system('task_started', { task_id: task, tool_use_id: call, description: 'Long watch', is_backgrounded: true, task_type: 'local_agent' })
+    hear([{ type: 'tool_result', tool_use_id: call, content: 'started in background' }])
+    finish('DELEGATED')
+    emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'completed' })
+    setTimeout(() => say([{ type: 'text', text: 'child still working' }], call), 300)
   } else if (text === 'late') {
     finish('IDLE')
     emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'completed' })
@@ -193,6 +202,15 @@ describe('retained Claude session: a background task that ends after the turn\'s
     expect(held.text).toBe('WATCHING ')
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(HOLD_MS - 100)
     expect((await turn(id, 'next')).text).toBe('RAN next')
+  }, 60_000)
+
+  it('settles at the cap while a background subagent keeps writing its own messages', async () => {
+    const { id } = await session()
+    const startedAt = Date.now()
+    const held = await turn(id, 'agent')
+    expect(held.run).toBe('done')
+    expect(held.text).toBe('DELEGATED')
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(HOLD_MS - 100)
   }, 60_000)
 
   it('denies a permission request Claude makes outside any turn instead of leaving it unanswered', async () => {

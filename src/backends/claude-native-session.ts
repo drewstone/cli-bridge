@@ -321,8 +321,10 @@ export class ClaudeNativeSession implements NativeSession {
     }
     if (this.turnSettling) return
     this.trackBackgroundTask(message)
-    // Claude is working again, on a steer or on its own after a held task ended: its next `result` decides.
-    if (type === 'assistant' || (type === 'system' && message.subtype === 'init') || (type === 'command_lifecycle' && state === 'started')) {
+    // Claude is working again, on a steer or on its own after a held task ended: its next `result` decides. A
+    // background subagent's own messages (`parent_tool_use_id` set) are not the main conversation working.
+    const mainMessage = type === 'assistant' && (message.parent_tool_use_id === null || message.parent_tool_use_id === undefined)
+    if (mainMessage || (type === 'system' && message.subtype === 'init') || (type === 'command_lifecycle' && state === 'started')) {
       this.holding = false
       this.clearGrace()
     }
