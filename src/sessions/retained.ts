@@ -349,6 +349,8 @@ export class RetainedSessionService {
     }
     // The first turn resumes the runner's own session instead of starting a new one.
     if (resumed) created = this.store.updateRetained(id, { internalId: resumed }) ?? created
+    // A new session's runner starts now, while its caller writes the first turn.
+    else this.turns.prepareNative(id)
     return this.state.view(created)
   }
 

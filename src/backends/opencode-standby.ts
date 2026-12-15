@@ -86,6 +86,26 @@ export function opencodeStandbyKey(req: ChatRequest, cwd: string | undefined, ha
   return text === undefined ? undefined : createHash('sha256').update(text).digest('hex')
 }
 
+/** A retained turn's fields that do not change how its server is launched: those of a stateless turn, and the turn's interactions. */
+const NOT_SESSION_LAUNCH = new Set([...NOT_LAUNCH, 'interactions', 'interaction_policy'])
+
+/**
+ * The launch a new retained session's first turn needs, as a digest, or undefined when that turn must start its own
+ * server: the session has a native session to resume, or the turn carries an admission, a credential, a run
+ * coordinate, a lineage or trace, runtime attachments, an MCP config, or the host user's own setup. The session's
+ * id is part of the launch, so a server started for one session never serves another.
+ */
+export function opencodeRetainedLaunchKey(req: ChatRequest, session: { externalId: string; internalId: string }): string | undefined {
+  if (session.internalId || req.session_id !== session.externalId) return undefined
+  if (req.jailSpec || req.childLineage || req.childTrace || req.subscriptionAdmission || req.protectedModelCredential
+    || req.runtimeCoordinationBearer !== undefined || req.hostConfiguration !== undefined || req.mcp !== undefined
+    || req.runtime_attachments !== undefined || (req.execution !== undefined && req.execution.kind !== 'host')) return undefined
+  const launch: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(req)) if (!NOT_SESSION_LAUNCH.has(key)) launch[key] = value
+  const text = canonical(launch)
+  return text === undefined ? undefined : createHash('sha256').update(text).digest('hex')
+}
+
 /** The request a standby is launched from: the turn's launch, with no prompt and nothing shared with the turn. */
 export function opencodeStandbyRequest(req: ChatRequest): ChatRequest {
   const copy: Record<string, unknown> = {}
@@ -130,6 +150,12 @@ export class OpencodeStandbyPool {
   /** Servers stopped unclaimed since the last one a turn used. */
   private unclaimed = 0
 
+  /**
+   * `unclaimedLimit`: servers that may go unclaimed in a row before only a launch seen before gets one. A pool whose
+   * launches never repeat, because each names its own session, sets none.
+   */
+  constructor(private readonly options: { unclaimedLimit?: number } = {}) {}
+
   /** Whether a server for this launch is running or starting. */
   has(key: string): boolean {
     return this.standbys.has(key)
@@ -147,7 +173,7 @@ export class OpencodeStandbyPool {
     if (this.standbys.has(key) || (this.failed.get(key) ?? 0) > Date.now()) return
     // A caller whose launches never repeat would pay one unused OpenCode start per turn: after a few went unclaimed,
     // only a launch seen before gets a server, until a turn claims one again.
-    if (!repeated && this.unclaimed >= UNCLAIMED_LIMIT) return
+    if (!repeated && this.unclaimed >= (this.options.unclaimedLimit ?? UNCLAIMED_LIMIT)) return
     this.failed.delete(key)
     // The oldest launch gives way: the newest is the one most likely to come again.
     while (this.standbys.size >= MAX_STANDBYS) void this.discard(this.standbys.keys().next().value as string)

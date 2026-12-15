@@ -844,6 +844,12 @@ export interface NativeSessionBackend extends Backend {
    */
   nativeCommands?(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   nativeCapabilities?(): AgentEnvironmentCapabilities
+  /**
+   * Start the runner a new retained session's first turn will use, before that turn arrives. `req` is the first
+   * turn's request without its prompt; `startNativeSession` hands the runner over only to a first turn whose launch
+   * is the same. Never throws: a runner that is not ready leaves the first turn to start its own.
+   */
+  prepareNativeSession?(req: ChatRequest, session: SessionRecord): void
   startNativeSession(
     req: ChatRequest,
     session: SessionRecord | null,

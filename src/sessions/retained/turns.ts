@@ -108,6 +108,29 @@ export class RetainedTurnRunner {
     this.operatorInteractionPolicy = options.interactionPolicy
   }
 
+  /**
+   * Ask the backend to start the runner a new session's first turn will use, before that turn arrives: the request
+   * that turn would send with no prompt, interactions or per-turn values (`NativeSessionBackend.prepareNativeSession`).
+   * A first turn that brings anything else starts its own runner. Never throws.
+   */
+  prepareNative(id: string): void {
+    try {
+      const retained = this.state.require(id)
+      if (retained.status !== 'created' || retained.turns > 0 || this.runs.nativeSession(id)) return
+      const backend = this.registry.byName(retained.backend)
+      if (!backend || !isNativeBackend(backend) || !backend.prepareNativeSession) return
+      const input: RetainedTurnInput = {}
+      const config = this.requestConfig(retained, input)
+      if (config.execution?.kind === 'sandbox') return
+      const interactionPolicy = this.operatorInteractionPolicy ?? sessionInteractionPolicy(retained.metadata.interaction_policy)
+      const request = this.requestFor(retained, input, '', admittedTurnInteractions(retained.capabilities, undefined),
+        interactionPolicy, config, [])
+      backend.prepareNativeSession({ ...request, messages: [] }, sessionRecordFor(retained))
+    } catch {
+      // The first turn starts its own runner.
+    }
+  }
+
   async beginTurn(id: string, input: RetainedTurnInput, options: RetainedBeginTurnOptions = {}): Promise<RetainedTurnResult> {
     if (!input.run_id) {
       throw new RetainedSessionError('retained turns require a stable run_id', 400, 'invalid_request_error')

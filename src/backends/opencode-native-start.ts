@@ -36,6 +36,11 @@ export interface OpencodeNativeStartOptions {
   version?: string
   /** Start a server for one stateless turn that has not arrived yet (opencode-standby.ts). */
   standby?: OpencodeStandbyLaunch
+  /**
+   * Load the server's instance and provider catalog before its session's first prompt, which then reaches the model
+   * sooner: for a server started when its retained session is created, before any turn.
+   */
+  warm?: boolean
 }
 
 /** What a one-shot `opencode run` launch has that a retained session's does not. */
@@ -175,6 +180,10 @@ export async function startOpencodeNativeSession(
         // The session is created when a turn claims the server, so an unclaimed one leaves no session behind.
         await native.connect(signal)
         await native.warm()
+      } else if (options.warm) {
+        await native.connect(signal)
+        await native.warm()
+        await native.openSession()
       } else await native.start(signal)
     } catch (error) {
       await native.close().catch(() => {})

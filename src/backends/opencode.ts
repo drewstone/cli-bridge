@@ -63,7 +63,7 @@ export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { opencodeNativeCapabilities, startOpencodeNativeSession, type OpencodeStandbySession } from './opencode-native-start.js'
 import { OPENCODE_TURN_SETTLED } from './opencode-native-session.js'
-import { OpencodeStandbyPool, opencodeStandbyEnabled, opencodeStandbyKey, opencodeStandbyRequest } from './opencode-standby.js'
+import { OpencodeStandbyPool, opencodeRetainedLaunchKey, opencodeStandbyEnabled, opencodeStandbyKey, opencodeStandbyRequest } from './opencode-standby.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
@@ -135,6 +135,8 @@ export class OpencodeBackend implements NativeSessionBackend {
   private nativeImportProtocolQualified = false
   /** Servers started for the next stateless turn of a launch already seen (opencode-standby.ts). */
   private readonly standbys = new OpencodeStandbyPool()
+  /** Servers started for new retained sessions, before their first turn (`prepareNativeSession`). */
+  private readonly prepared = new OpencodeStandbyPool({ unclaimedLimit: Number.POSITIVE_INFINITY })
   constructor(private readonly opts: OpencodeBackendOptions) {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.spawner = opts.spawner ?? scopedHostSpawner
@@ -210,15 +212,44 @@ export class OpencodeBackend implements NativeSessionBackend {
     return opencodeNativeCapabilities()
   }
 
-  /** Stops the standby servers no turn claimed. */
+  /** Stops the servers no turn claimed. */
   async close(): Promise<void> {
-    await this.standbys.close()
+    await Promise.all([this.standbys.close(), this.prepared.close()])
+  }
+
+  /**
+   * Start and warm the server a new retained session's first turn will use, while its caller is still writing that
+   * turn: a first prompt then reaches the model without waiting for OpenCode to start and load. The request is the
+   * first turn's without its prompt. The server is that session's alone, and only a first turn whose launch is the
+   * same in every field claims it (`opencodeRetainedLaunchKey`); it stops unclaimed after `OPENCODE_STANDBY_TTL_MS`.
+   */
+  prepareNativeSession(req: ChatRequest, session: SessionRecord): void {
+    const version = this.installedVersion
+    if (version === undefined || this.spawner !== scopedHostSpawner || !opencodeStandbyEnabled()) return
+    const launch = opencodeRetainedLaunchKey(req, session)
+    if (launch === undefined) return
+    let copy: ChatRequest
+    let record: SessionRecord
+    try {
+      // It takes a free executor slot or none: it never queues ahead of a turn.
+      copy = { ...structuredClone({ ...req, messages: [] }), acquireDeadlineMs: 1 }
+      record = structuredClone(session)
+    } catch {
+      return
+    }
+    this.prepared.arm(launch, (signal) => outsideRunCapture(async () => await startOpencodeNativeSession({
+      bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv, version, warm: true,
+    }, copy, record, signal)))
   }
 
   /** One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. */
-  startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal) {
+    // A server started when the session was created, for exactly this launch.
+    const launch = session === null || this.spawner !== scopedHostSpawner ? undefined : opencodeRetainedLaunchKey(req, session)
+    const prepared = launch === undefined ? undefined : await this.prepared.claim(launch, signal ?? new AbortController().signal)
+    if (prepared) return prepared
     // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
-    return startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv,
+    return await startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner, jailEnv: this.opts.jailEnv,
       version: this.installedVersion }, req, session, signal)
   }
 
