@@ -49,6 +49,7 @@ import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-nat
 import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
+import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
 import { ClaudeChildTasks } from './claude-child-tasks.js'
@@ -991,12 +992,13 @@ function opencodeStep(
   const parts = new Map<string, { index: number; kind: 'text' | 'reasoning'; text: string }>()
   const tools = new Map<string, string>()
   const steps = new Set<string>()
-  const models = new Set<string>()
-  let model: string | undefined
+  const models = new OpencodeModelObservations()
   let nextContentIndex = 0
   let processing = false
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
+  const modelEvents = (match: ReturnType<OpencodeModelObservations['observeRetained']>): StreamEvent[] =>
+    match?.first ? [raw({ type: 'raw', data: { model: match.model, provider_models: [match.model] } })] : []
   const fail = (error: Record<string, unknown> | null): void => {
     if (!error || error.name === 'MessageAbortedError') return
     failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(error.data)?.message) ?? stringValue(error.name) ?? undefined)
@@ -1038,11 +1040,7 @@ function opencodeStep(
         recordValue(info.time)?.completed !== undefined) {
         structuredValue = info.structured
       }
-      model = stringValue(info?.modelID) ?? model
-      // Served model identity, reported as one-shot and Claude report it.
-      if (!id || !model || models.has(`${id}:${model}`)) return []
-      models.add(`${id}:${model}`)
-      return [raw({ type: 'raw', data: { model, provider_models: [model] } })]
+      return modelEvents(models.observeRetained(event, native.providerSessionId()))
     }
     if (type === 'message.part.delta') {
       const partId = stringValue(props.partID)
@@ -1078,12 +1076,15 @@ function opencodeStep(
       if (kind === 'step-finish') {
         if (steps.has(partId)) return []
         steps.add(partId)
+        const match = models.observeRetained(event, native.providerSessionId())
+        const events = modelEvents(match)
         const usage = opencodeStepUsage(part)
-        return usage ? [raw(usageEnvironmentEvent({
+        if (usage) events.push(raw(usageEnvironmentEvent({
           input: usage.input_tokens, freshInput: usage.fresh_input_tokens, cacheRead: usage.cache_read_input_tokens,
           cacheWrite: usage.cache_write_input_tokens, output: usage.output_tokens, reasoning: usage.reasoning_output_tokens,
           estimatedCost: usage.estimated_cost,
-        }, model ? { model } : undefined))] : []
+        }, match ? { model: match.model } : undefined)))
+        return events
       }
       return null
     }
