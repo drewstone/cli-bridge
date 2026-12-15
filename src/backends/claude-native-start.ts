@@ -6,7 +6,7 @@ import {
 } from '@tangle-network/agent-interface'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
-import { ClaudeNativeSession } from './claude-native-session.js'
+import { CLAUDE_BACKGROUND_HOLD_MS, ClaudeNativeSession } from './claude-native-session.js'
 import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
 import { admitNativeSubscription } from './profile-support.js'
@@ -33,6 +33,12 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
   readonly nativeImageInput = true
   readonly nativePlanMode = true
   readonly nativeResume = true
+  private readonly backgroundHoldMs: number
+
+  constructor(opts: ConstructorParameters<typeof ClaudeBackend>[0] & { backgroundHoldMs?: number }) {
+    super(opts)
+    this.backgroundHoldMs = opts.backgroundHoldMs ?? CLAUDE_BACKGROUND_HOLD_MS
+  }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -70,7 +76,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
       const native = new ClaudeNativeSession(spawned, this.nativeCapabilities(), providerSessionId,
         this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : 0,
-        launch.cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema))
+        launch.cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema), this.backgroundHoldMs)
       return Object.assign(native, {
         ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
         // A later turn reuses this process, so it re-presents the launch that was admitted.

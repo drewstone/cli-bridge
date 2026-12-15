@@ -19,8 +19,19 @@ import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made line ending a turn; Claude never prints this type. */
 export const CLAUDE_TURN_SETTLED = 'turn_settled'
+/**
+ * Default longest time a turn stays open after Claude's `result` for the background tasks (`run_in_background`)
+ * the turn started. When such a task ends Claude starts a turn on its own; held open, that turn is part of the
+ * caller's turn instead of output nobody reads that moves the session past the boundary the caller recorded.
+ */
+export const CLAUDE_BACKGROUND_HOLD_MS = 30 * 60_000
+/** After the last held task ends, how long Claude has to start its own turn before the held turn settles. */
+const SELF_START_GRACE_MS = 10_000
 const INTERRUPT_GRACE_MS = 1_000
 const CLOSE_GRACE_MS = 5_000
+/** Claude's answer to a permission request that arrives while no caller turn can carry it. */
+const OUTSIDE_TURN_DENIAL = 'No one can answer this permission request: the request arrived outside a turn, so it was denied.'
+const TERMINAL_TASK_STATUS = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled'])
 
 interface Waiter<T> {
   resolve: (value: T) => void
@@ -47,6 +58,14 @@ export class ClaudeNativeSession implements NativeSession {
   private lastMessageUuid: string | null = null
   private buffer = ''
   private abortInFlight: Promise<void> | null = null
+  /** Background tasks the active turn started that have not ended. */
+  private readonly heldTasks = new Set<string>()
+  /** Claude is idle after a `result` the turn did not settle on because `heldTasks` still run. */
+  private holding = false
+  /** The hold cap passed: the next idle point settles the turn whatever still runs. */
+  private holdExpired = false
+  private holdTimer: ReturnType<typeof setTimeout> | undefined
+  private graceTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(
     spawned: Awaited<ReturnType<Spawner>>,
@@ -55,6 +74,7 @@ export class ClaudeNativeSession implements NativeSession {
     private readonly ackTimeoutMs: number,
     cleanup: () => void,
     readonly outputSchemaDigest?: string,
+    private readonly backgroundHoldMs = CLAUDE_BACKGROUND_HOLD_MS,
   ) {
     this.life = new NativeChild(spawned, {
       names: { process: 'claude', session: 'claude native session' },
@@ -86,6 +106,7 @@ export class ClaudeNativeSession implements NativeSession {
     const commands = new Set<string>()
     this.turnCommands = commands
     this.turnSettling = false
+    this.endHold()
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
@@ -100,7 +121,10 @@ export class ClaudeNativeSession implements NativeSession {
       throw error
     } finally {
       signal.removeEventListener('abort', onAbort)
-      if (this.turnCommands === commands) this.turnCommands = null
+      if (this.turnCommands === commands) {
+        this.turnCommands = null
+        this.endHold()
+      }
       this.queue.length = 0
     }
   }
@@ -267,9 +291,18 @@ export class ClaudeNativeSession implements NativeSession {
       const id = record(message.response)?.request_id
       if (typeof id === 'string') this.settle(this.echoes, id, undefined)
     } else if (type === 'control_request' && requestId) {
-      if (request?.subtype === 'can_use_tool')
+      if (request?.subtype === 'can_use_tool' && this.turnCommands && !this.turnSettling)
         this.permissions.set(requestId, { tool: typeof request.tool_name === 'string' ? request.tool_name : '', input: record(request.input) ?? {} })
-      else {
+      else if (request?.subtype === 'can_use_tool') {
+        // Claude started a turn of its own (a background task ended after the caller's turn). No caller reads this
+        // request, and Claude would wait on it forever, so it is denied and Claude finishes that turn.
+        try {
+          this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
+            response: { behavior: 'deny', message: OUTSIDE_TURN_DENIAL } } })
+        } catch {
+          // A closed stdin already ends Claude.
+        }
+      } else {
         // Claude waits on every control request; refuse the ones the bridge does not implement.
         try {
           this.write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'not supported by cli-bridge' } })
@@ -286,10 +319,79 @@ export class ClaudeNativeSession implements NativeSession {
       this.steers.delete(uuid)
       this.enqueue({ type: 'steer', operationId, commandUuid: uuid, state: state === 'started' ? 'applied' : 'cancelled' })
     }
-    if (type === 'result' && !this.turnSettling && ![...commands].some((id) => this.unstarted.has(id))) {
-      this.turnSettling = true
-      this.enqueue({ type: CLAUDE_TURN_SETTLED })
+    if (this.turnSettling) return
+    this.trackBackgroundTask(message)
+    // Claude is working again, on a steer or on its own after a held task ended: its next `result` decides. A
+    // background subagent's own messages (`parent_tool_use_id` set) are not the main conversation working.
+    const mainMessage = type === 'assistant' && (message.parent_tool_use_id === null || message.parent_tool_use_id === undefined)
+    if (mainMessage || (type === 'system' && message.subtype === 'init') || (type === 'command_lifecycle' && state === 'started')) {
+      this.holding = false
+      this.clearGrace()
     }
+    if (type === 'result' && !this.hasUnstarted()) {
+      if (this.heldTasks.size === 0 || this.holdExpired) this.settleTurn()
+      else {
+        this.holding = true
+        this.holdTimer ??= this.timer(this.backgroundHoldMs, () => {
+          this.holdExpired = true
+          if (this.holding && !this.hasUnstarted()) this.settleTurn()
+        })
+      }
+    }
+    if (this.holding && this.heldTasks.size === 0 && !this.graceTimer)
+      this.graceTimer = this.timer(SELF_START_GRACE_MS, () => {
+        this.graceTimer = undefined
+        if (this.holding && !this.hasUnstarted()) this.settleTurn()
+      })
+  }
+
+  /**
+   * Holds each background task the turn starts until Claude reports it ended. Claude 2.1.347 reports a background
+   * shell or agent as `task_started` with `is_backgrounded`, its end as `task_updated`/`task_notification`, and the
+   * live set as `background_tasks_changed`; then, idle, it starts a turn of its own with `system` `init`.
+   */
+  private trackBackgroundTask(message: Record<string, unknown>): void {
+    if (message.type !== 'system') return
+    const id = typeof message.task_id === 'string' ? message.task_id : null
+    if (message.subtype === 'task_started' && id && message.is_backgrounded === true) this.heldTasks.add(id)
+    else if (message.subtype === 'task_notification' && id) this.heldTasks.delete(id)
+    else if (message.subtype === 'task_updated' && id && TERMINAL_TASK_STATUS.has(String(record(message.patch)?.status)))
+      this.heldTasks.delete(id)
+    else if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
+      const live = new Set(message.tasks.map((task) => record(task)?.task_id))
+      for (const held of this.heldTasks) if (!live.has(held)) this.heldTasks.delete(held)
+    }
+  }
+
+  private hasUnstarted(): boolean {
+    return [...(this.turnCommands ?? [])].some((id) => this.unstarted.has(id))
+  }
+
+  private settleTurn(): void {
+    if (!this.turnCommands || this.turnSettling) return
+    this.endHold()
+    this.turnSettling = true
+    this.enqueue({ type: CLAUDE_TURN_SETTLED })
+  }
+
+  private timer(ms: number, run: () => void): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(run, ms)
+    timer.unref?.()
+    return timer
+  }
+
+  private clearGrace(): void {
+    clearTimeout(this.graceTimer)
+    this.graceTimer = undefined
+  }
+
+  private endHold(): void {
+    this.clearGrace()
+    clearTimeout(this.holdTimer)
+    this.holdTimer = undefined
+    this.heldTasks.clear()
+    this.holding = false
+    this.holdExpired = false
   }
 
   private enqueue(message: Record<string, unknown>): void {

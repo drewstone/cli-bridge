@@ -96,7 +96,9 @@ describe('retained Claude session: subagents as child tasks, and the runner\'s c
     await writeFile(bin, `#!${process.execPath}\n${stub}`, { mode: 0o700 })
     bridge = await startServer({
       config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
-        BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'claude', CLAUDE_BIN: bin }), port: 0 },
+        BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'claude', CLAUDE_BIN: bin,
+        // The background child outlives its turn here; the turn waits for it only this long.
+        CLAUDE_BACKGROUND_HOLD_MS: '500' }), port: 0 },
       cwd: root, quiet: true, handleSignals: false,
     })
   }, 60_000)

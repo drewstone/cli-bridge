@@ -15,5 +15,8 @@ export function createLocalBackend(config: Config, name: typeof localHarnesses[n
   options: { spawner?: Spawner; stateDir?: string; jailEnv?: NodeJS.ProcessEnv } = {}) {
   const [, harness] = localHarnesses.find(([key]) => key === name)!
   const Backend = backends[name]
-  return new Backend({ bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`], ...options })
+  const launch = { bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`], ...options }
+  return name === 'claude'
+    ? new ClaudeNativeBackend({ ...launch, ...(config.claudeBackgroundHoldMs === undefined ? {} : { backgroundHoldMs: config.claudeBackgroundHoldMs }) })
+    : new Backend(launch)
 }
