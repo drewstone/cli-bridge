@@ -14,33 +14,44 @@ import { LinuxBwrapJail, registerJailReadable } from '../src/jail/index.js'
 
 const jail = new LinuxBwrapJail()
 const bin = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
-const enabled = existsSync(bin) && jail.isAvailable() && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
+const enabled = process.arch === 'x64' && existsSync(bin) && jail.isAvailable() && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
 
 it.skipIf(!enabled)('offline OpenCode releases detached children on timeout while sibling tools and the session continue', async () => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'offline-shell-')))
   const project = process.env.CLI_BRIDGE_TEST_NPM_PROJECT
-  let requests = 0, lockFree = false
+  let requests = 0, lockFree = false, running = false
+  const service = [
+    'const server = require("node:http").createServer((_, res) => res.end("still-serving"))',
+    'server.listen(0, "127.0.0.1", () => require("node:fs").writeFileSync("port", String(server.address().port)))',
+    'setTimeout(() => process.exit(1), 60_000)',
+  ].join(';')
+  const readService = 'const port = require("node:fs").readFileSync("port", "utf8"); fetch("http://127.0.0.1:" + port).then(r => r.text()).then(console.log)'
   const commands = [
     { command: "setsid sh -c 'trap \"\" TERM; exec 3>lock; flock -n 3 || exit 2; echo ready > started; sleep 40' </dev/null >/dev/null 2>&1 & wait", timeout: 3_000 },
     { command: 'sleep 4 && echo done > sibling', timeout: 16_000 },
     { command: project ? 'npm ci --ignore-scripts --no-audit --no-fund' : 'npm view @opencode-ai/plugin version', timeout: 18_000 },
+    { command: `setsid flock -n server.lock node -e '${service}' </dev/null >server.log 2>&1 & while ! test -s port; do sleep .05; done`,
+      timeout: 10_000 },
   ]
+  const unlocked = (name: string) => spawnSync('flock', ['-n', join(cwd, name), 'true'], { timeout: 3_000 }).status === 0
   const peer = createServer(async (req, res) => {
     let buf = ''
     for await (const chunk of req) buf += chunk
-    if (req.url !== '/v1/chat/completions' || ++requests > 2) { res.writeHead(400).end(); return }
+    if (req.url !== '/v1/chat/completions' || ++requests > 3) { res.writeHead(400).end(); return }
     const answered = JSON.parse(buf).messages.filter((m: { role: string }) => m.role === 'tool')
     if (answered.length === commands.length && existsSync(join(cwd, 'started'))) {
-      lockFree = spawnSync('flock', ['-n', join(cwd, 'lock'), 'true'], { timeout: 3_000 }).status === 0
+      lockFree = unlocked('lock')
+      running = existsSync(join(cwd, 'port')) && !unlocked('server.lock')
     }
-    const tools = commands.map(({ command, timeout }, index) => ({ index, id: 'call_' + index, type: 'function',
+    const next = requests === 1 ? commands : [{ command: `node -e '${readService}'`, timeout: 12_000 }]
+    const tools = next.map(({ command, timeout }, index) => ({ index, id: 'call_' + (index + answered.length), type: 'function',
       function: { name: 'bash', arguments: JSON.stringify({ command, timeout, description: 'Check isolated tool lifetime' }) } }))
     const frame = (delta: unknown, finish_reason: string | null) => 'data: ' + JSON.stringify({
       id: 'completion', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason }],
     }) + '\n\n'
     res.writeHead(200, { 'content-type': 'text/event-stream' })
-    res.end(frame({ role: 'assistant', ...(answered.length ? { content: 'finished' } : { tool_calls: tools }) }, null)
-      + frame({}, answered.length ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
+    res.end(frame({ role: 'assistant', ...(requests === 3 ? { content: 'finished' } : { tool_calls: tools }) }, null)
+      + frame({}, requests === 3 ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
   })
   try {
     if (project) for (const file of ['package.json', 'package-lock.json']) await copyFile(join(project, file), join(cwd, file))
@@ -69,8 +80,12 @@ it.skipIf(!enabled)('offline OpenCode releases detached children on timeout whil
       expect(result(2)?.metadata.exit).toBe(1)
       expect(result(2)?.output).toContain('ENOTCACHED')
       expect(await readFile(join(cwd, 'sibling'), 'utf8')).toBe('done\n')
-      expect(requests).toBe(2)
+      expect(requests).toBe(3)
       expect(lockFree).toBe(true)
+      expect(result(3)?.metadata.exit).toBe(0)
+      expect(running).toBe(true)
+      expect(result(4)?.output).toContain('still-serving')
+      expect(unlocked('server.lock')).toBe(true)
     } finally { await wrap.cleanup?.() }
     const connected = hostRequestJail(req, 'opencode', { ...env, BRIDGE_JAIL_NETWORK: 'relay', BRIDGE_JAIL_RELAY_ALLOW: 'registry.npmjs.org' })!
     connected.authSources = []

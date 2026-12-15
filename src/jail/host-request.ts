@@ -21,7 +21,7 @@ export function hostRequestJail(req: ChatRequest, backendName: string, env: Node
     jailSpec.authSources = authSourcesFor(backendName)
     jailSpec.vendorHosts = vendorHostsFor(backendName)
     if (jailSpec.readConfine && env.BRIDGE_JAIL_OFFLINE_TOOLS === '1')
-      jailSpec.offlineTools = { isolateShell: backendName === 'opencode' }
+      jailSpec.offlineTools = { isolateShell: backendName === 'opencode' && process.arch === 'x64' }
     if (proxySecrets?.length) jailSpec.proxySecrets = proxySecrets
   }
   return jailSpec
