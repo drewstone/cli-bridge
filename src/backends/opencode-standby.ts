@@ -140,19 +140,22 @@ export class OpencodeStandbyPool {
     this.seen.delete(key)
     this.seen.set(key, Date.now())
     if (this.seen.size > SEEN_LAUNCHES) this.seen.delete(this.seen.keys().next().value as string)
-    if (this.standbys.has(key) || (this.failed.get(key) ?? 0) > Date.now()) return
+    if (this.standbys.has(key) || (this.failed.get(key) ?? 0) > Date.now()) { console.error(`[standby] arm skip key=${key.slice(0, 8)} has=${this.standbys.has(key)} failedHold=${(this.failed.get(key) ?? 0) > Date.now()}`); return }
     // A caller whose launches never repeat would pay one unused OpenCode start per turn: after a few went unclaimed,
     // only a launch seen before gets a server, until a turn claims one again.
-    if (!repeated && this.unclaimed >= UNCLAIMED_LIMIT) return
+    if (!repeated && this.unclaimed >= UNCLAIMED_LIMIT) { console.error(`[standby] arm skip unclaimed=${this.unclaimed}`); return }
+    console.error(`[standby] arm start key=${key.slice(0, 8)} at=${Date.now()}`)
     this.failed.delete(key)
     // The oldest launch gives way: the newest is the one most likely to come again.
     while (this.standbys.size >= MAX_STANDBYS) void this.discard(this.standbys.keys().next().value as string)
     const stop = new AbortController()
     const started = start(stop.signal).then(async (session) => {
+      console.error(`[standby] started key=${key.slice(0, 8)} at=${Date.now()} aborted=${stop.signal.aborted}`)
       if (!stop.signal.aborted) return session
       await session.close().catch(() => {})
       return undefined
-    }, () => {
+    }, (error: unknown) => {
+      console.error(`[standby] start failed key=${key.slice(0, 8)} at=${Date.now()} error=${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`)
       if (this.standbys.get(key)?.stop === stop) {
         this.standbys.delete(key)
         clearTimeout(timer)
@@ -171,6 +174,7 @@ export class OpencodeStandbyPool {
    */
   async claim(key: string, signal: AbortSignal): Promise<OpencodeStandbySession | undefined> {
     const standby = this.standbys.get(key)
+    console.error(`[standby] claim key=${key.slice(0, 8)} at=${Date.now()} found=${Boolean(standby)} pool=${[...this.standbys.keys()].map((k) => k.slice(0, 8)).join(',')}`)
     if (!standby) return undefined
     this.standbys.delete(key)
     clearTimeout(standby.timer)
@@ -183,6 +187,7 @@ export class OpencodeStandbyPool {
       }),
     ])
     clearTimeout(waiting)
+    console.error(`[standby] claim result key=${key.slice(0, 8)} at=${Date.now()} session=${Boolean(session)} closed=${session?.isClosed()} aborted=${signal.aborted} ambientWas=${standby.ambient} ambientNow=${opencodeAmbientState()}`)
     if (session && !session.isClosed() && !signal.aborted && standby.ambient === opencodeAmbientState()) {
       this.unclaimed = 0
       return session
