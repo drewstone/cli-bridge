@@ -43,6 +43,13 @@ const finish = (id, tool, text) => {
 }
 const submit = (text) => {
   if (text === 'quit') process.exit(0)
+  if (text === 'hold-input') {
+    process.stdin.pause()
+    process.stdout.once('resize', () => process.stdin.resume())
+    process.stdout.write('\x1b[6n')
+    return say('input paused')
+  }
+  if (text.startsWith('draft-')) return say('submitted ' + text.slice(-9) + ' length ' + text.length)
   if (held) { const { id, tool, text: asked } = held; held = null; return finish(id, tool, asked + '=' + text) }
   if (text === 'query') return process.stdout.write('\x1b[6n')
   // What a runner under tmux writes: a question inside a passthrough string, its escape doubled.
@@ -63,12 +70,11 @@ process.stdout.on('resize', () => say('size ' + process.stdout.columns + 'x' + p
 process.stdin.setRawMode(true)
 let line = ''
 process.stdin.on('data', (chunk) => {
-  let text = chunk.toString('utf8')
-  const report = /\x1b\[(\d+);(\d+)R/.exec(text)
-  if (report) { say('cpr ' + report[1] + ';' + report[2]); text = text.replace(report[0], '') }
-  for (const char of text.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '')) {
-    if (char === '\r') { const done = line; line = ''; submit(done) } else line += char
-  }
+  // A paste or cursor report can span several kernel reads.
+  const commands = (line + chunk.toString('utf8')).replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '')
+    .replace(/\x1b\[(\d+);(\d+)R/g, (_, row, col) => { say('cpr ' + row + ';' + col); return '' }).split('\r')
+  line = commands.pop()
+  for (const command of commands) submit(command)
 })
 if (opening) submit(opening)
 `
@@ -331,6 +337,148 @@ describe('a retained terminal session through the Bridge', () => {
     expect(listing.runners.codex).toEqual({ installed: false })
     expect(listing.interactiveAgent.reattach).toBe(true)
   })
+
+  const openTerminal = async () => {
+    const id = `write-${randomUUID()}`
+    const started = await call('POST', `/${id}`, startRequest(id, 'claude-code'))
+    const { ref, control } = started.body.data
+    const attached = await call('POST', `/${id}/terminal/attach`, { ref, control })
+    const { connectionId } = attached.body.data.ref
+    const terminal = await open<TerminalOutputEvent>(`${bridge.url}/v1/interactive/${id}/terminal?connectionId=${connectionId}`)
+    await terminal.waitFor((seen) => screen(seen).includes('fixture ready'), 'the terminal prompt')
+    const stop = async (claim: AgentInteractiveSessionControlClaim) => {
+      const material = { operationId: randomUUID(), ref, control: claim }
+      await call('DELETE', `/${id}`, { ...material, requestDigest: agentInteractiveSessionStopRequestDigest(material) })
+      await terminal.waitFor((seen) => seen.at(-1)?.type === 'exit', 'the session to end')
+      terminal.close()
+    }
+    return { id, ref, control, terminal, connectionId, stop }
+  }
+
+  it('keeps prompt receipts across control churn, including after the control replay window rolls', async () => {
+    const { id, ref, control, terminal, stop } = await openTerminal()
+    const first = { operationId: randomUUID(), ref, control, prompt: 'one α' }
+    const send = (material: typeof first) => call('POST', `/${id}/prompt`, {
+      ...material, requestDigest: agentInteractiveSessionPromptRequestDigest(material),
+    })
+    const together = await Promise.all([send(first), send(first)])
+    expect(together.map((r) => r.body.data.status).sort()).toEqual(['accepted', 'replayed'])
+    const digest = agentInteractiveSessionPromptRequestDigest(first)
+    const claim = (generation: number, operationId = randomUUID()) => {
+      const material = { ref, operationId, holderId: 'operator', expectedGeneration: generation }
+      return call('POST', `/${id}/control`, {
+        ...material, requestDigest: agentInteractiveSessionControlClaimRequestDigest(material),
+      })
+    }
+    // Roll the entire 1,024-operation window through legitimate control changes.
+    let current = control
+    for (let i = 0; i < 1_025; i++) {
+      const next = await claim(current.generation)
+      expect(next.body.data.status).toBe('accepted')
+      current = next.body.data.control
+    }
+    // Reclaiming the terminal changes the signed command, even for identical text.
+    expect((await send({ ...first, control: current })).body.data).toMatchObject({ status: 'conflict', existingRequestDigest: digest })
+    expect((await send(first)).body.data.status).toBe('replayed')
+    expect((await claim(current.generation, first.operationId)).body.data).toMatchObject({
+      status: 'conflict', conflictReason: 'operation_reuse', existingRequestDigest: digest,
+    })
+    const next = { ...first, operationId: randomUUID(), control: current, prompt: 'two' }
+    expect((await send(next)).body.data.status).toBe('accepted')
+    await terminal.waitFor((seen) => screen(seen).includes('echo: two'), 'the next accepted prompt')
+    await stop(current)
+    expect(screen(terminal.items).match(/echo: one α/g)).toHaveLength(1)
+  }, 90_000)
+
+  it('keeps manual drafts out of a pending prompt while forwarding terminal responses', async () => {
+    const { id, ref, control, terminal, connectionId, stop } = await openTerminal()
+    const material = { operationId: randomUUID(), ref, control, prompt: 'hold-input\rdraft-' + 'x'.repeat(256 * 1024) }
+    const pending = call('POST', `/${id}/prompt`, { ...material, requestDigest: agentInteractiveSessionPromptRequestDigest(material) })
+    await terminal.waitFor((seen) => screen(seen).includes('input paused'), 'the paused reader')
+    expect(screen(terminal.items)).toContain('\x1b[6n')
+    const input = (data: string) => call('POST', `/${id}/terminal/input`, { connectionId, control, data })
+    for (const data of ['t', '\x1b[200~draft\x1b[201~', '\x1b[11;8R\r', '\x1b[11;8Rdraft']) {
+      expect((await input(data)).body.error?.code).toBe('prompt_in_progress')
+    }
+    expect((await input('\x1b[11;8R')).status).toBe(200)
+    expect((await call('POST', `/${id}/terminal/resize`, { connectionId, control, cols: 97, rows: 29 })).status).toBe(200)
+    expect((await pending).body.data.status).toBe('accepted')
+    const expected = 'submitted xxxxxxxxx length ' + ('draft-'.length + 256 * 1024)
+    await terminal.waitFor((seen) => screen(seen).includes(expected), 'only the automated prompt')
+    expect(screen(terminal.items)).toContain('cpr 11;8')
+    expect((await input('my draft\r')).status).toBe(200)
+    await terminal.waitFor((seen) => screen(seen).includes('echo: my draft'), 'manual input restored')
+    await stop(control)
+  }, 30_000)
+
+  it('cannot apply a late paste receipt to a queued follow-up or retype an unknown operation', async () => {
+    const { id, ref, control, terminal, connectionId, stop } = await openTerminal()
+    const submit = (prompt: string) => {
+      const material = { operationId: randomUUID(), ref, control, prompt }
+      const command = { ...material, requestDigest: agentInteractiveSessionPromptRequestDigest(material) }
+      return () => call('POST', `/${id}/prompt`, command)
+    }
+    const paste = submit('hold-input\rdraft-' + 'x'.repeat(256 * 1024))
+    const followup = submit('queued while reader is paused')
+    const pending = paste()
+    await terminal.waitFor((seen) => screen(seen).includes('input paused'), 'the paused reader')
+    // Hold the real kernel write past the deadline. The second operation is already waiting for its turn.
+    const results = await Promise.all([pending, paste(), followup()])
+    for (const response of results) expect(response.body.data).toMatchObject({ status: 'unknown', retryable: true })
+    expect((await call('POST', `/${id}/terminal/resize`, { connectionId, control, cols: 97, rows: 29 })).status).toBe(200)
+    expect((await call('POST', `/${id}/terminal/input`, { connectionId, control, data: 'confirmed\r' })).status).toBe(200)
+    await terminal.waitFor((seen) => screen(seen).includes('submitted confirmed'), 'manual input after the released paste')
+    // Manual input follows every byte of the late write on this same stream.
+    for (const response of [await paste(), await followup()]) expect(response.body.data.status).toBe('unknown')
+    await stop(control)
+    expect(screen(terminal.items).match(/submitted /g)).toHaveLength(1)
+    expect(screen(terminal.items)).not.toContain('queued while reader is paused')
+  }, 30_000)
+
+  it('cannot submit a pending draft on behalf of a controller who lost the terminal', async () => {
+    const { id, ref, control, terminal, connectionId, stop } = await openTerminal()
+    // Fill the real kernel buffer, then move control before resuming the terminal's reads.
+    const material = { operationId: randomUUID(), ref, control, prompt: 'hold-input\rdraft-' + 'x'.repeat(256 * 1024) }
+    const command = { ...material, requestDigest: agentInteractiveSessionPromptRequestDigest(material) }
+    const send = (payload = command) => call('POST', `/${id}/prompt`, payload)
+    const pending = send()
+    await terminal.waitFor((seen) => screen(seen).includes('input paused'), 'a paste that reached the terminal')
+    const changed = { ...material, prompt: 'same operation with different text' }
+    const conflict = () => send({ ...changed, requestDigest: agentInteractiveSessionPromptRequestDigest(changed) })
+    expect((await conflict()).body.data).toMatchObject({ status: 'conflict', existingRequestDigest: command.requestDigest })
+    const claim = { operationId: randomUUID(), ref, holderId: 'second', expectedGeneration: control.generation }
+    const handoff = await call('POST', `/${id}/control`, { ...claim, requestDigest: agentInteractiveSessionControlClaimRequestDigest(claim) })
+    const current = handoff.body.data.control
+    expect((await call('POST', `/${id}/terminal/resize`, { connectionId, control: current, cols: 99, rows: 27 })).status).toBe(200)
+    for (const response of [await pending, await send()]) {
+      expect(response.body.data).toMatchObject({ status: 'unknown', retryable: true, requestDigest: command.requestDigest })
+    }
+    expect((await conflict()).body.data).toMatchObject({ status: 'conflict', existingRequestDigest: command.requestDigest })
+    // Another scripted prompt must not press Enter on the draft. The new controller can finish it by hand.
+    const next = { operationId: randomUUID(), ref, control: current, prompt: 'new prompt' }
+    const blocked = await call('POST', `/${id}/prompt`, { ...next, requestDigest: agentInteractiveSessionPromptRequestDigest(next) })
+    expect(blocked.body.error?.code).toBe('prompt_uncertain')
+    expect((await call('POST', `/${id}/terminal/input`, { connectionId, control: current, data: 'confirmed\r' })).status).toBe(200)
+    await terminal.waitFor((seen) => screen(seen).includes('submitted confirmed'), 'the new controller to submit the draft')
+    expect(screen(terminal.items).match(/submitted /g)).toHaveLength(1)
+    await stop(current)
+  }, 30_000)
+
+  it('reports one unconfirmed submission to both callers when the runner exits mid-paste', async () => {
+    const { id, ref, control, terminal } = await openTerminal()
+    // The first line exits the real process. More than a PTY buffer follows, so the helper
+    // cannot confirm the entire paste even if the Bridge filled its own stdin pipe.
+    const material = { operationId: randomUUID(), ref, control, prompt: 'quit\r' + 'z'.repeat(384 * 1024) }
+    const command = { ...material, requestDigest: agentInteractiveSessionPromptRequestDigest(material) }
+    const send = () => call('POST', `/${id}/prompt`, command)
+    const pending = await Promise.all([send(), send()])
+    await terminal.waitFor((seen) => seen.at(-1)?.type === 'exit', 'the runner exit before Enter')
+    for (const response of [...pending, await send()]) {
+      expect(response.body.data).toMatchObject({ status: 'unknown', retryable: true, requestDigest: command.requestDigest })
+    }
+    expect((await call('GET', `/${id}`)).body.data.status).toMatchObject({ state: 'exited', exitCode: 0 })
+    terminal.close()
+  }, 30_000)
 
   it('submits an opening prompt and reports a runner that leaves by itself', async () => {
     const id = `opening-${randomBytes(3).toString('hex')}`

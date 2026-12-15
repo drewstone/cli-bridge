@@ -10,10 +10,15 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { createInterface } from 'node:readline'
 import type { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 const HOST = fileURLToPath(new URL('./pty-host.py', import.meta.url))
+const WRITE_RECEIPT_MS = 10_000
+// Bound both large pastes and one-byte keypresses while the helper is backpressured.
+const MAX_BUFFER_BYTES = 5 * 1024 * 1024
+const MAX_BUFFER_WRITES = 4096
 
 export interface PtyExit {
   exitCode?: number
@@ -21,8 +26,10 @@ export interface PtyExit {
 }
 
 export interface Pty {
-  /** Bytes for the terminal, in call order. */
-  write(data: string): void
+  /** Queue bytes in call order. False means no bytes were queued. */
+  write(data: string): boolean
+  /** True only once the helper has written through these bytes to the PTY master. */
+  writeConfirmed(data: string): Promise<boolean>
   resize(cols: number, rows: number): void
   /** Signal the runner's process group. */
   signal(name: 'TERM' | 'KILL' | 'HUP'): void
@@ -62,37 +69,85 @@ export function spawnPty(options: PtyOptions): Pty {
     stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
   })
   const control = child.stdio[3] as Writable
-  const status = child.stdio[4] as NodeJS.ReadableStream
+  const status = createInterface({ input: child.stdio[4] as NodeJS.ReadableStream })
   let helperError = ''
-  let statusLine = ''
+  let exit: PtyExit | undefined
+  // Manual keystrokes, terminal query answers and prompts all share one ordered byte stream.
+  // Only prompts wait for a receipt, and they serialize writes, so one waiter suffices.
+  let submitted = 0
+  let bufferedWrites = 0
+  let open = true
+  let canConfirm = true
+  let waiter: { through: number; resolve: (ok: boolean) => void } | undefined
+  function loseReceipts(): void {
+    canConfirm = false
+    waiter?.resolve(false)
+  }
+  function write(data: string): boolean {
+    const input = child.stdin!
+    const bytes = Buffer.byteLength(data)
+    if (!open || !input.writable || bufferedWrites >= MAX_BUFFER_WRITES || input.writableLength + bytes > MAX_BUFFER_BYTES) return false
+    if (bytes === 0) return true
+    submitted += bytes
+    bufferedWrites++
+    input.write(data, (error) => {
+      bufferedWrites--
+      if (error) loseReceipts()
+    })
+    return true
+  }
   child.stdout!.on('data', (chunk: Buffer) => options.onData(chunk))
   child.stderr!.on('data', (chunk: Buffer) => { helperError = (helperError + chunk.toString('utf8')).slice(-2000) })
-  status.on('data', (chunk: Buffer) => { statusLine += chunk.toString('utf8') })
+  status.on('line', (line) => {
+    try {
+      const parsed = JSON.parse(line) as PtyExit & { written?: number }
+      if (typeof parsed.exitCode === 'number' || typeof parsed.exitSignal === 'string') exit = parsed
+      else if (waiter && typeof parsed.written === 'number' && Number.isSafeInteger(parsed.written)
+        && parsed.written >= waiter.through && parsed.written <= submitted) {
+        waiter.resolve(true)
+      }
+    } catch { /* A malformed line proves neither delivery nor exit. */ }
+  })
+  status.on('error', loseReceipts)
+  status.on('close', loseReceipts)
   // A write after the helper exits must not take the Bridge down.
-  for (const stream of [child.stdin!, control]) stream.on('error', () => {})
+  child.stdin!.on('error', loseReceipts)
+  control.on('error', () => {})
 
   const exited = new Promise<PtyExit>((resolve) => {
     let spawnError: Error | undefined
     child.once('error', (error) => { spawnError = error })
     // 'close' fires after every pipe drained, so all output precedes the exit.
     child.once('close', (code, signal) => {
-      try {
-        const parsed = JSON.parse(statusLine) as PtyExit
-        if (typeof parsed.exitCode === 'number' || typeof parsed.exitSignal === 'string') return resolve(parsed)
-      } catch { /* the helper died before it could report */ }
+      open = false
+      loseReceipts()
+      if (exit) return resolve(exit)
       const reason = spawnError?.message ?? (helperError.trim() || `terminal helper ended (${signal ?? code})`)
       options.onData(Buffer.from(`\r\ncli-bridge: ${reason}\r\n`))
       resolve(signal ? { exitSignal: signal } : { exitCode: code ?? 1 })
     })
   })
 
-  let open = true
-  void exited.then(() => { open = false })
   const send = (message: Record<string, unknown>): void => {
     if (open) control.write(`${JSON.stringify(message)}\n`)
   }
   return {
-    write: (data) => { if (open) child.stdin!.write(data) },
+    write,
+    writeConfirmed(data) {
+      if (!open || !canConfirm || waiter || !data) return Promise.resolve(false)
+      return new Promise<boolean>((resolve) => {
+        const complete = (ok: boolean): void => {
+          clearTimeout(timer)
+          waiter = undefined
+          resolve(ok)
+        }
+        // No later operation may rely on receipts once we have lost track of a write.
+        const timer = setTimeout(loseReceipts, WRITE_RECEIPT_MS)
+        timer.unref()
+        waiter = { through: submitted + Buffer.byteLength(data), resolve: complete }
+        try { if (!write(data)) complete(false) } catch { loseReceipts() }
+      })
+    },
     resize: (cols, rows) => send({ resize: [cols, rows] }),
     signal: (name) => send({ signal: name }),
     exited,

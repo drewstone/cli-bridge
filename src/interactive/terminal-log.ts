@@ -38,6 +38,18 @@ const BRIDGE_ANSWERS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\x1b\[>0?c/g, '\x1b[>0;276;0c'],
 ]
 
+/** Complete reports from an attached terminal. Exclude ordinary keys, pasted text and mixed packets. */
+const REPORTS_ONLY = new RegExp([
+  '^(?:\\x1b(?:',
+  '\\[(?:\\??\\d+;\\d+R|[?>]\\d+(?:;\\d+)*c|0n|\\?\\d+u|\\??\\d+;[0-4]\\$y)',  // cursor, attributes, device, keyboard, mode
+  '|\\](?:4;\\d+|10|11|12);rgb:[\\da-fA-F]{1,4}/[\\da-fA-F]{1,4}/[\\da-fA-F]{1,4}(?:\\x07|\\x1b\\\\)',  // colour
+  '))+$',
+].join(''), 'u')
+
+export function terminalReportsOnly(data: string): boolean {
+  return REPORTS_ONLY.test(data)
+}
+
 interface Frame {
   seq: number
   /** What a reader attached at the time received. */
