@@ -268,9 +268,12 @@ export class OpencodeBackend implements NativeSessionBackend {
     // A server that stopped while it waited cannot open a session; the turn then starts its own runner below.
     const claimed = standby !== undefined
       && await standby.openSession().then(() => true, () => standby.close().then(() => false, () => false))
-    // The next turn's server needs a slot of its own, and so does this turn's runner unless a server already holds it.
-    if (launch !== undefined && free >= (claimed ? 1 : 2)) this.armStandby(launch, req, outputCap)
+    // The next turn's server, which needs an executor slot of its own. A turn on a server starts it at once. A turn on
+    // its own `opencode run` starts it once that runner has printed its first event: two OpenCode processes opening
+    // a new database together can fail with "database is locked" (Sandbox gate sandbox-c9085d0ce9b085a4e270f225951c8ebd).
+    let armNext = launch === undefined ? undefined : this.standbyStarter(launch, req, outputCap)
     if (standby !== undefined && claimed) {
+      if (free >= 1) armNext?.()
       yield* this.runStandbyTurn(standby, req, prompt, cwd, outputCap, signal, watch)
       return
     }
@@ -503,6 +506,11 @@ export class OpencodeBackend implements NativeSessionBackend {
         if (!line.trim()) continue
         let ev: Record<string, unknown>
         try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
+        if (armNext) {
+          const start = armNext
+          armNext = undefined
+          if (freeRunnerSlots() >= 1) start()
+        }
 
         if (yield* reader.read(ev)) return
       }
@@ -555,26 +563,27 @@ export class OpencodeBackend implements NativeSessionBackend {
   }
 
   /**
-   * Start the server the next turn of this launch will claim, from a copy of the request with no prompt. It gets
-   * what `runRunner` gives a fresh `opencode run`: the signals plugin, the output-cap plugin and flag, the run
+   * What starts the server the next turn of this launch will claim, from a copy of the request with no prompt. It
+   * gets what `runRunner` gives a fresh `opencode run`: the signals plugin, the output-cap plugin and flag, the run
    * timeout, and (in `startOpencodeNativeSession`) its own private config directory, MCP config and plugin package.
    */
-  private armStandby(launch: string, req: ChatRequest, outputCap: OpencodeOutputTokenCap | null): void {
+  private standbyStarter(launch: string, req: ChatRequest, outputCap: OpencodeOutputTokenCap | null): (() => void) | undefined {
     // Before the health probe has read OpenCode's version its plugin package may not be installed, and a server
     // would wait on OpenCode's own install of it (opencode-plugin-deps.ts).
-    if (this.installedVersion === undefined) return
+    const version = this.installedVersion
+    if (version === undefined) return undefined
     const timeoutSeconds = String(Math.ceil((req.execution?.timeoutMs ?? this.defaultExecutionTimeoutMs) / 1000))
-    // Copied now, before this turn's own launch writes to the request; started after this turn's runner is. It
-    // takes a free executor slot or none: it never queues ahead of a turn.
+    // Copied now, before this turn's own launch writes to the request. It takes a free executor slot or none: it
+    // never queues ahead of a turn.
     const copy: ChatRequest = { ...opencodeStandbyRequest(req), acquireDeadlineMs: 1 }
     // The server outlives this turn, so it is not this turn's process: started inside the turn's run capture, the
     // turn's answer waited until the unclaimed server was stopped (300 s, Sandbox gate
     // sandbox-d19ecba13f3aa62ccdaeedde377a50ce). The turn that claims it publishes it as its runner.
-    this.standbys.arm(launch, (signal) => outsideRunCapture(async () => await new Promise<void>((resolve) => setImmediate(resolve)).then(() => startOpencodeNativeSession({
+    return () => this.standbys.arm(launch, (signal) => outsideRunCapture(async () => await new Promise<void>((resolve) => setImmediate(resolve)).then(() => startOpencodeNativeSession({
       bin: this.opts.bin,
       spawner: this.spawner,
       jailEnv: this.opts.jailEnv,
-      version: this.installedVersion,
+      version,
       standby: {
         env: {
           OPENCODE_RUN_TIMEOUT_SECONDS: timeoutSeconds,
