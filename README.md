@@ -501,6 +501,8 @@ Replay storage is explicitly bounded per process:
 - At most `BRIDGE_RUN_MAX_REPLAY_BYTES` of delta payload is retained per run (default `33554432`, 32 MiB).
   The delta count alone is not a memory bound, because one delta may carry a whole tool result.
   The oldest deltas are dropped first; the newest delta is always kept.
+- Canonical runtime events are not kept in memory: each carries its part's whole text, so a window of them grows as
+  the events times the text. A reader replays them from the session store.
 - Terminal output expires after `BRIDGE_RUN_REPLAY_RETENTION_MS` (default `60000` ms).
 - The run-id/request binding remains after output expiry for `BRIDGE_RUN_IDENTITY_RETENTION_MS` (default `86400000` ms) so a late retry cannot accidentally execute the job again.
 - `BRIDGE_RUN_MAX_LIFETIME_MS` is an optional emergency cap for one unsettled run.

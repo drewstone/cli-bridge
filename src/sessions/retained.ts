@@ -123,6 +123,8 @@ export class RetainedSessionService {
       admitSubscription: options.admitSubscription,
       prepareNativeCoordination: options.prepareNativeCoordination,
       rawCaptureDir: options.rawCaptureDir,
+      observeJournal: options.observeJournal,
+      resolveNativeJail: options.resolveNativeJail,
     })
     this.runnerCommands = new RunnerCommands(this.registry, options.resolveNativeJail)
     this.control = new RetainedControl(this.store, this.runs, this.state)
