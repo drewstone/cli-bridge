@@ -439,22 +439,9 @@ exit $code
   return { workspace, env, lines, mark: (name) => appendFileSync(trace, `mark ${name}\n`) }
 }
 
-/** OpenCode's reads in `lines` (every process but `--version`), and those that started after another had ended. */
-function rounds(lines) {
-  const reads = lines.filter(({ event, args }) => event !== 'mark' && args !== '--version')
-  const firstEnd = reads.findIndex(({ event }) => event === 'end')
-  return {
-    reads: reads.filter(({ event }) => event === 'start').map(({ args }) => args).sort(),
-    startedAfterAnotherEnded: reads.filter(({ event }, at) => event === 'start' && firstEnd >= 0 && at > firstEnd).map(({ args }) => args),
-  }
-}
-
-test('a new machine\'s first listing is read at Bridge start in one round of OpenCode processes, and reused', {
-  skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 180_000,
-}, async (context) => {
-  const { workspace, env, lines, mark } = await newMachine(context)
+/** As Braid starts it: the `cli-bridge` command, these four backends, then `/health` until it answers. Resolves its URL. */
+async function startBridge(context, workspace, env) {
   const port = await new Promise((accept) => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => accept(port)) }) })
-  // As Braid starts it: the `cli-bridge` command, these four backends, then `/health` until it answers.
   const bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(port), BRIDGE_BACKENDS: 'claude,codex,opencode,pi' } })
   let output = ''
@@ -469,6 +456,24 @@ test('a new machine\'s first listing is read at Bridge start in one round of Ope
     if (await fetch(`${url}/health`).then((response) => response.ok, () => false)) break
     await pause(50)
   }
+  return url
+}
+
+/** OpenCode's reads in `lines` (every process but `--version`), and those that started after another had ended. */
+function rounds(lines) {
+  const reads = lines.filter(({ event, args }) => event !== 'mark' && args !== '--version')
+  const firstEnd = reads.findIndex(({ event }) => event === 'end')
+  return {
+    reads: reads.filter(({ event }) => event === 'start').map(({ args }) => args).sort(),
+    startedAfterAnotherEnded: reads.filter(({ event }, at) => event === 'start' && firstEnd >= 0 && at > firstEnd).map(({ args }) => args),
+  }
+}
+
+test('a new machine\'s first listing is read at Bridge start in one round of OpenCode processes, and reused', {
+  skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 180_000,
+}, async (context) => {
+  const { workspace, env, lines, mark } = await newMachine(context)
+  const url = await startBridge(context, workspace, env)
 
   // No client has asked for the listing yet.
   const isRead = ({ event, args }) => event === 'start' && args !== '--version'
@@ -515,4 +520,31 @@ test('a new machine\'s seat inventory reads OpenCode in one round', {
   assert.deepEqual(JSON.parse(stdout).filter((seat) => seat.harness === 'opencode').map(({ provider, status, authMode, defaultModel }) => ({ provider, status, authMode, defaultModel })),
     [{ provider: 'opencode', status: 'authenticated', authMode: 'free', defaultModel: 'opencode/big-pickle' }])
   assert.deepEqual(rounds(lines()), { reads: ['auth list --pure', 'debug config --pure', 'models --verbose --pure'], startedAfterAnotherEnded: [] })
+})
+
+test('a new machine\'s Bridge answers the seat inventory itself, from the listing\'s OpenCode reads', {
+  skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 180_000,
+}, async (context) => {
+  const { workspace, env, lines, mark } = await newMachine(context)
+  const url = await startBridge(context, workspace, env)
+  // A client's first run asks for both at once.
+  const [models, seats] = await Promise.all([fetch(`${url}/v1/models`), fetch(`${url}/v1/seats`)])
+  const [listing, body] = [await models.text(), await seats.text()]
+  mark('answered')
+  const untilAnswered = lines().slice(0, lines().findIndex(({ id }) => id === 'answered'))
+  // The command in the same home and directory prints the rows the route must answer with.
+  const { stdout } = await execute(process.execPath, [resolve('bin/cli-bridge.mjs'), '--seats', '--json'], { cwd: workspace, env, timeout: 90_000 })
+  assert.deepEqual({
+    listing: models.status,
+    status: seats.status,
+    seats: seats.ok ? JSON.parse(body) : body,
+    // Every OpenCode read the Bridge started for the two answers: the listing's four, and none for the seats.
+    ...rounds(untilAnswered),
+  }, {
+    listing: 200,
+    status: 200,
+    seats: JSON.parse(stdout),
+    reads: ['auth list --pure', 'debug config --pure', 'models', 'models --verbose --pure'],
+    startedAfterAnotherEnded: [],
+  }, listing.slice(0, 200))
 })

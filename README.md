@@ -37,7 +37,7 @@ The returned `{ url, close }` is ready to serve; `await close()` stops only that
 server and its owned work. Embedded mode leaves process signals and error handlers
 with the caller. Use a private data directory and a generated bearer in `env`.
 
-`cli-bridge --seats --json` or `await detectLocalSeats({ config })` reports native
+`cli-bridge --seats --json`, `GET /v1/seats` on a running Bridge, or `await detectLocalSeats({ config })` reports native
 login facts for Claude Code, Codex, OpenCode, Kimi Code, Gemini, Cursor, and Pi. No model
 turn is sent; no credential or account identity appears in the result. Each fact
 has `harness`, `provider` (or null), `status`, `authMode`, `source`, an optional `credential`, and an optional `fix` command.
@@ -595,6 +595,15 @@ read changed that state is read once more in the background the first time it is
 The `cli-bridge` command starts the first read as it starts listening, and a first request joins it; a host that
 embeds the server with its own config starts no native process before a request.
 Admission still checks native authentication at every invocation.
+
+### `GET /v1/seats`
+
+The seat inventory `cli-bridge --seats --json` prints, as the same JSON array, read by the running server with its
+own config and working directory. A client that has started the Bridge asks here instead of running the command
+beside it: the command loads the server a second time and repeats OpenCode's credential, config and catalog reads,
+while this route joins those reads when a model listing is being read or was read in the last ten seconds. Every
+request reads login state afresh; overlapping requests share one read. A Bridge without this route answers 404, and
+`GET /` lists it under `endpoints`.
 
 Set `BRIDGE_SUBSCRIPTIONS_ONLY=1` (or captured `Config.subscriptionsOnly`) to require authenticated
 subscription evidence at every new native invocation and retained continuation. Replay, reads and

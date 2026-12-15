@@ -49,6 +49,7 @@ import { RetainedSessionService, mountRetainedSessions } from './sessions/retain
 import { mountCadRender } from './routes/cad-render.js'
 import { mountImagesGenerate } from './routes/images-generate.js'
 import { mountMetrics } from './routes/metrics.js'
+import { detectLocalSeats } from './local-seats.js'
 import { AdmissionGate } from './admission.js'
 import { configureScopedHostExecutor } from './executors/scoped-host.js'
 import { configureHostExecutor } from './executors/host.js'
@@ -268,7 +269,8 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
 
   mountHealth(app, { registry, admission, runs })
   const models = mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe,
-    bins: Object.fromEntries(localHarnesses.map(([name, harness]) => [harness, config[`${name}Bin`]])) })
+    bins: Object.fromEntries(localHarnesses.map(([name, harness]) => [harness, config[`${name}Bin`]])),
+    seats: () => detectLocalSeats({ config, cwd }) })
   mountSessions(app, { sessions, retained })
   mountRetainedSessions(app, retained, { includeSessionList: false })
   mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
@@ -401,7 +403,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     backends: registry.all().map(b => b.name),
     endpoints: [
       '/health',
-      '/v1/models',
+      '/v1/models', '/v1/seats',
       '/v1/chat/completions',
       '/v1/sessions', '/v1/native-sessions',
       '/v1/capabilities',
