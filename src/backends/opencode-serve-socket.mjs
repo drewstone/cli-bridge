@@ -31,6 +31,13 @@ const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'inherit'] })
 let server = null
 let buffered = ''
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal))
+// A server started before its turn has no run record a restarted Bridge could stop it from, so it follows the
+// Bridge's end of this pipe instead.
+if (process.env.OPENCODE_SERVE_SOCKET_FOLLOW_STDIN === '1') {
+  process.stdin.on('error', () => child.kill('SIGTERM'))
+  process.stdin.on('end', () => child.kill('SIGTERM'))
+  process.stdin.resume()
+}
 
 child.stdout.on('data', (chunk) => {
   process.stdout.write(chunk)

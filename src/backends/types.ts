@@ -730,6 +730,9 @@ export interface Backend {
   /** Does this backend want to handle requests for `model`? */
   matches(model: string): boolean
 
+  /** Stop what the backend keeps running between requests; the server calls it once, when it closes. */
+  close?(): void | Promise<void>
+
   /** Sync health check — exit-code probe on the CLI, etc. */
   health(signal?: AbortSignal): Promise<BackendHealth>
 
