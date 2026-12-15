@@ -2,7 +2,8 @@
  * A profiled OpenCode turn on a clean config home through the real bridge. Each such turn loads the bridge's signal
  * plugin from a fresh private config directory, and OpenCode waits for its own install of `@opencode-ai/plugin` into
  * every config directory before a plugin turn starts: 208 s cold against 8.8 s with the package in place (beelink2
- * gate beelink2-2e8cb45f2bca8dfb35992fbee2590dc4). The bridge installs it once with npm and links each turn to it.
+ * gate beelink2-2e8cb45f2bca8dfb35992fbee2590dc4). The bridge installs it once with npm and links each turn to it,
+ * starting when the model listing's health probe reads OpenCode's version, so the first turn finds it in place.
  * The model is a local recording endpoint, so the time is the runner's start, not a provider's.
  */
 import { createServer, type Server } from 'node:http'
@@ -13,6 +14,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
+import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -61,7 +63,7 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
     rmSync(scratch, { recursive: true, force: true })
   })
 
-  it('starts without waiting for OpenCode to install its plugin package, and keeps the shared install', async () => {
+  it('installs the plugin package while setup reads the catalog, starts turns without waiting, and keeps the install', async () => {
     const provider = 'plugin-deps'
     const key = 'key-plugin-deps'
     process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
@@ -88,14 +90,18 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
       expect(res.ok, await res.text()).toBe(true)
       return Date.now() - started
     }
+    const global = join(scratch, 'config', 'opencode')
     try {
       // Setup lists the models first, as Braid does; that probe reads the installed OpenCode's version.
       const models = await fetch(`${bridge.url}/v1/models`, { headers: { authorization: `Bearer ${key}` } })
       expect(models.ok, await models.text()).toBe(true)
+      // Before any turn: a person reading the setup screen gives the install this time, and the first turn none.
+      const deadline = Date.now() + FIRST_TURN_BUDGET_MS
+      while (!pluginPackageReady(global) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250))
+      expect(pluginPackageReady(global), 'the listing started no install of the plugin package').toBe(true)
       const first = await turn()
       expect(first, `first profiled turn took ${first} ms`).toBeLessThan(FIRST_TURN_BUDGET_MS)
 
-      const global = join(scratch, 'config', 'opencode')
       const installed = JSON.parse(readFileSync(join(global, 'node_modules', '@opencode-ai', 'plugin', 'package.json'), 'utf8')) as { version: string }
       expect(installed.version).toBe(execFileSync(BIN, ['--version'], { encoding: 'utf8' }).trim())
       // The turn's private directory is gone, and removing its link left the shared install in place.
