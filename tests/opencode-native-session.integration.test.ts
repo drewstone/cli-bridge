@@ -134,6 +134,13 @@ for (const variant of [
     const usage = second.events.map((event) => event.event).find((event) => event?.type === 'usage')
     expect(usage?.usage).toMatchObject({ inputTokens: 13, outputTokens: 3, cacheReadInputTokens: 2 })
 
+    for (const turn of [first, second]) {
+      const reports = turn.events.map((event) => event.event).filter((event) => event?.data?.provider_models)
+      expect(reports.map((event) => event.type)).toContain('raw')
+      expect(reports.map((event) => event.type)).toContain('usage')
+      for (const event of reports) expect(event.data).toMatchObject({ model: 'fixture/m', provider_models: ['fixture/m'] })
+    }
+
     const requests = await fixtureLog(cwd)
     expect(requests.filter((entry) => entry.method).every((entry) => entry.authorized)).toBe(true)
     // One server, one opencode session, created unattended (question and plan tools denied), two prompts.
