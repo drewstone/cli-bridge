@@ -147,6 +147,8 @@ without verified subscription admission.
 After `pnpm install --frozen-lockfile`, run `pnpm typecheck` and the integration test the change touches:
 `pnpm exec vitest run <test file>` for a `*.test.ts` file, `node --test <test file>` for a `*.integration.mjs` file.
 `GATE_BASE=<base commit> pnpm run test:affected` typechecks and runs every test file the commits since that base reach.
+The affected gate includes `tests/trace-emitter.test.ts` exactly once across shards, even for an empty range.
+Git hooks check mergeability, conflict markers and secrets. Test suites run in the gate.
 Live inference runs through `pnpm test:local-inference` with its explicit model and filesystem-jail prerequisites.
 
 ## Releasing

@@ -41,8 +41,12 @@ const RUNNERS: Record<InteractiveRunner, RunnerLaunch> = {
   },
   pi: {
     bin: (config) => config.piBin,
-    args: ({ prompt, model }) => [...(model ? ['--model', model] : []), ...(prompt ? [prompt] : [])],
-    choosesSessionId: false,
+    args: ({ prompt, model, nativeSessionId }) => [
+      ...(nativeSessionId ? ['--session-id', nativeSessionId] : []),
+      ...(model ? ['--model', model] : []),
+      ...(prompt ? ['--', prompt] : []),
+    ],
+    choosesSessionId: true,
   },
   opencode: {
     bin: (config) => config.opencodeBin,
