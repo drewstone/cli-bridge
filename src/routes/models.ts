@@ -8,7 +8,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import type { Hono } from 'hono'
@@ -177,6 +177,7 @@ const PROJECT_CONFIG = ['opencode.json', 'opencode.jsonc', '.opencode', '.claude
  */
 function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
   const hash = createHash('sha256')
+  const seen: Record<string, string> = {}
   const stat = (path: string): void => {
     let state = 'absent'
     try {
@@ -185,6 +186,7 @@ function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
       state = found.isFile() && found.size <= 1 << 20 ? createHash('sha256').update(readFileSync(path)).digest('hex') : `${found.ino}:${found.size}:${found.mtimeMs}`
     } catch { /* An absent file is part of the state. */ }
     hash.update(`${path}\0${state}\n`)
+    seen[path] = state
   }
   const env = process.env, home = backendHome(), cwd = deps.cwd ?? process.cwd()
   hash.update(JSON.stringify([cwd, Object.entries(env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]))
@@ -200,6 +202,9 @@ function nativeStateFingerprint(deps: ModelCatalogDependencies): string {
     }
     for (const entry of entries ?? []) stat(join(source, entry))
   }
+  seen['<env>'] = createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')
+  for (const [key, value] of Object.entries(process.env)) seen[`<env:${key}>`] = createHash('sha256').update(value ?? '').digest('hex').slice(0, 8)
+  if (process.env.FP_DEBUG) appendFileSync(process.env.FP_DEBUG, `${JSON.stringify({ at: Date.now(), seen })}\n`)
   return hash.digest('hex')
 }
 
