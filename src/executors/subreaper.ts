@@ -4,7 +4,7 @@
  * can kill it without a cgroup or a new pid namespace.
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -114,62 +114,4 @@ export function subreaperHelper(): string {
   throw new Error(`the bridge could not start its subreaper helper: ${failure}`)
 }
 
-/** Pids whose parent chain reaches root, not including root. */
-export function descendantPids(root: number): number[] {
-  const parents = new Map<number, number>()
-  for (const name of readdirSync('/proc')) {
-    if (!/^\d+$/u.test(name)) continue
-    const pid = Number(name)
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
-      const ppid = Number(fields[1])
-      if (Number.isInteger(ppid)) parents.set(pid, ppid)
-    } catch {
-      // The process exited while its stat was being read.
-    }
-  }
-  const found: number[] = []
-  const walk = (parent: number): void => {
-    for (const [pid, ppid] of parents) {
-      if (ppid !== parent) continue
-      found.push(pid)
-      walk(pid)
-    }
-  }
-  walk(root)
-  return found
-}
-
-/** SIGKILL every descendant while root is still alive to be their reaper. */
-export async function killDescendants(root: number): Promise<number[]> {
-  const deadline = Date.now() + 2_000
-  const seen = new Set<number>()
-  let empty = 0
-  while (Date.now() < deadline && empty < 2) {
-    const now = descendantPids(root)
-    if (now.length === 0) {
-      empty += 1
-    } else {
-      empty = 0
-      for (const pid of now) {
-        seen.add(pid)
-        try {
-          process.kill(pid, 'SIGKILL')
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
-        }
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  return [...seen].filter((pid) => {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-      const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0]
-      return state !== 'Z'
-    } catch {
-      return false
-    }
-  })
-}
+export { descendantPids, killDescendants } from './descendants.mjs'

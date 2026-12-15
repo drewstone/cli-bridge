@@ -1,6 +1,7 @@
 /** Linux namespace jail. The shared path policy owns filesystem grants. */
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { subreaperHelper } from '../executors/subreaper.js'
 import { hookMounts } from './linux-hook-mounts.js'
 import { prepareEgress } from './egress.js'
 import { prepareLinuxPaths, whichPath } from './linux-paths.js'
@@ -30,8 +31,15 @@ export class LinuxBwrapJail implements JailBackend {
       for (const [alias, target] of mounts.links) argv.push('--symlink', target, alias)
       argv.push(...egress.bwrapArgs)
       if (spec.offlineTools?.isolateShell) {
-        const shell = fileURLToPath(new URL('./command-shell.sh', import.meta.url))
-        argv.push('--ro-bind', shell, OFFLINE_SHELL, '--setenv', 'SHELL', OFFLINE_SHELL)
+        const script = (file: string) => fileURLToPath(new URL('../executors/' + file, import.meta.url))
+        argv.push(
+          '--ro-bind', subreaperHelper(), '/run/cli-bridge/subreaper',
+          '--ro-bind', process.execPath, '/run/cli-bridge/node',
+          '--ro-bind', script('descendants.mjs'), '/run/cli-bridge/descendants.mjs',
+          '--ro-bind', script('command-shell.mjs'), '/run/cli-bridge/command-shell.mjs',
+          '--symlink', 'command-shell.mjs', OFFLINE_SHELL,
+          '--setenv', 'SHELL', OFFLINE_SHELL,
+        )
       }
       for (const [key, value] of Object.entries({ ...egress.env, ...policy.env })) argv.push('--setenv', key, value)
       argv.push('--chdir', spec.projectDir, '--die-with-parent', ...egress.prefix, bin, ...args)

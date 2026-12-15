@@ -157,7 +157,7 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
     jailBackend?: LinuxJailBackend;
     /** `BRIDGE_JAIL_NETWORK`: default and ceiling for a spawn's egress (none < router < relay). Unset: default none, ceiling router. */
     jailNetwork?: JailNetwork;
-    /** Offline checkouts use cached packages. Each OpenCode shell in a Linux namespace owns its descendants. */
+    /** Offline workers use cached packages. Interrupted OpenCode shells in x64 Linux namespaces drain their own descendants. */
     jailOfflineTools?: boolean;
     /** `BRIDGE_IRON_PROXY_BIN`: agent-container's pinned iron-proxy, for `relay` spawns with proxySecrets. */
     ironProxyBin?: string;
