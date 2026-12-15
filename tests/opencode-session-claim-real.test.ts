@@ -23,6 +23,8 @@ const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode'
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
 /** How long an unclaimed server waits here before it stops, so the test sees one stop and start again. */
 const TTL_MS = 20_000
+/** How much longer than a later prompt a claimed server's first prompt may take to reach the model. */
+const FIRST_PROMPT_EXTRA_MS = 250
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -171,7 +173,13 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       expect(relaunched.status, relaunched.body).toBe('done')
       expect(relaunched.reachMs, `after the models were listed again, the first prompt reached the model after ${relaunched.reachMs} ms`)
         .toBeLessThan(cold.reachMs / 2)
-      console.info(`[session-claim] first prompt to model: own server ${cold.reachMs} ms; claimed ${claimed.reachMs} ms; claimed after a relisting ${relaunched.reachMs} ms`)
+      console.info(`[session-claim] first prompt to model: own server ${cold.reachMs} ms; claimed ${claimed.reachMs} ms; claimed after a relisting ${relaunched.reachMs} ms; a later prompt on a claimed server ${again.reachMs} ms`)
+      // A claimed server is loaded for its first prompt (`warm`): that prompt costs little more than a later one on
+      // the same server. Without the warm-up reads it cost 0.3 to 0.6 s more here.
+      const extra = { claimed: claimed.reachMs - again.reachMs, relaunched: relaunched.reachMs - again.reachMs }
+      expect(Math.max(extra.claimed, extra.relaunched),
+        `ms a claimed server's first prompt took to the model beyond a later prompt on it: ${JSON.stringify(extra)}`)
+        .toBeLessThan(FIRST_PROMPT_EXTRA_MS)
     } finally {
       for (const id of ['task-1', 'other', 'task-2', 'task-3']) await call(`/v1/sessions/${id}/close`, {}).catch(() => {})
       await bridge.close()
