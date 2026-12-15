@@ -280,6 +280,19 @@ export class OpencodeNativeSession implements NativeSession {
     await admitted
   }
 
+  /**
+   * End the running turn and keep the session: opencode ends its loop, a retry's sleep with it,
+   * then reports idle, which settles the turn. A server that does not answer is stopped instead.
+   */
+  async interruptTurn(): Promise<void> {
+    if (this.life.closed || !this.sessionID || !this.turnState) return
+    try {
+      await this.call('POST', `/session/${encodeURIComponent(this.sessionID)}/abort`, {}, ABORT_GRACE_MS)
+    } catch {
+      await this.abort()
+    }
+  }
+
   async abort(): Promise<void> {
     if (this.life.closed) return this.life.startCleanup()
     this.abortInFlight ??= (async () => {
