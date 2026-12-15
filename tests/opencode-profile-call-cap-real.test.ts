@@ -247,7 +247,7 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
     console.info(`[profile-call-cap] reasoning-only length: retained ${session.status} detail ${JSON.stringify(detail(session.events))}; `
       + `opencode run ${run.status} ${run.text.slice(0, 600)}; partial answer ${partial.status} ${partial.text.slice(0, 300)}; `
       + `after a tool: retained ${afterTool.status} detail ${JSON.stringify(detail(afterTool.events))}, opencode run ${afterToolRun.status} `
-      + `${afterToolRun.text.slice(0, 600)}; model calls after a tool: retained ${calls.filter((entry) => entry.body.includes('[tool-capped-session]')).length}, `
+      + `${afterToolRun.text.slice(0, 300)} … ${afterToolRun.text.slice(-400)}; model calls after a tool: retained ${calls.filter((entry) => entry.body.includes('[tool-capped-session]')).length}, `
       + `opencode run ${calls.filter((entry) => entry.body.includes('[tool-capped-run]')).length}`)
     // Braid's retained session: the canonical status carries no type, so its detail starts with it.
     expect(detail(session.events)).toMatch(
@@ -266,10 +266,16 @@ describe.skipIf(!ENABLED)('an opencode turn with no max_tokens at its output cap
     // A tool call in an earlier model call does not make the capped last one an answer.
     expect(detail(afterTool.events)).toMatch(/^output_cap: the model reached its 131072-token output cap \(finish_reason=length\)/u)
     expect(afterTool.status).toBe('error')
-    expect(afterToolRun.status).toBe(502)
-    const afterToolFailure = (JSON.parse(afterToolRun.text) as { error: { type: string; message: string } }).error
-    expect(afterToolFailure.type).toBe('output_cap')
-    expect(afterToolFailure.message).toMatch(/^opencode: the model reached its 32000-token output cap \(finish_reason=length\)/u)
+    // A failure after output began keeps that output and carries its reason in the body.
+    expect(afterToolRun.status).toBe(200)
+    const afterToolBody = JSON.parse(afterToolRun.text) as {
+      choices: Array<{ finish_reason: string; message: { tool_calls?: unknown[] } }>
+      error?: { type: string; message: string }
+    }
+    expect(afterToolBody.choices[0]!.finish_reason).toBe('error')
+    expect(afterToolBody.choices[0]!.message.tool_calls).toHaveLength(1)
+    expect(afterToolBody.error?.type).toBe('output_cap')
+    expect(afterToolBody.error?.message).toMatch(/^opencode: the model reached its 32000-token output cap \(finish_reason=length\)/u)
   }, 300_000)
 
   it('fails a turn the Router refused for a spent reasoning budget as output_cap, with the Router\'s message', async () => {
