@@ -98,6 +98,9 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
     // OpenCode opens SQLite even for auth and model inventory. Admission runs before the jail prepares the persistent
     // session database, and these queries need only config and credentials; openCodeReader keeps that state in memory.
     const opencode = openCodeReader(bin, { cwd: options.cwd, env: native.env, timeoutMs: timeout, signal: options.signal })
+    // Inventory reads the configuration and the catalog whatever the credential list says, so all three start together:
+    // one after another they took three rounds of OpenCode processes, 1 to 1.5 s each (Tangle Sandbox, 2026-12-15).
+    if (key === 'opencode' && !options.provider) for (const args of [OPENCODE_CONFIG_READ, OPENCODE_CATALOG_READ]) void opencode(args)
     const result = key === 'opencode' ? await opencode([...native.flags, ...nativeArgs]) : await probe(bin, [...native.flags, ...nativeArgs], native.env)
     if (result.code === 'ENOENT') {
       delete fact.fix
@@ -202,7 +205,7 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
   // With no stored credential, OpenCode can still serve a model its own catalog prices at zero
   // (`opencode/*-free` needs no login). Z.ai Coding Plan still requires an enrolled plan key.
   if (mode === 'unknown' && model && provider !== OPENCODE_ZAI_PLAN_PROVIDER) {
-    const listed = await probe(['models', provider, '--verbose', '--pure'])
+    const listed = await probe(OPENCODE_CATALOG_READ)
     const row = listed.code === 0 ? readOpenCodeCatalogModel(listed.stdout, provider, model) : undefined
     if (provider === 'opencode' ? isNativeOpenCodeFreeModel(row, model) : openCodeCatalogModelIsFree(row)) {
       const start = provider === 'opencode' ? await openCodeFreeStartModel(probe, config ?? readOpenCodeConfig(probe)) : undefined
@@ -222,7 +225,7 @@ async function opencodeProviderSeat(provider: string, auth: Record<string, unkno
 const OPENCODE_FREE_START_MODEL = 'opencode/big-pickle'
 async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<OpenCodeConfig>): Promise<string | undefined> {
   if ((await config).model) return undefined
-  const listed = await probe(['models', '--pure'])
+  const listed = await probe(OPENCODE_CATALOG_READ)
   const ids = listed.code === 0 ? openCodeCatalogIds(listed.stdout) : []
   return ids.includes(OPENCODE_FREE_START_MODEL) && ids.every((id) => id.startsWith('opencode/')) ? OPENCODE_FREE_START_MODEL : undefined
 }
@@ -236,6 +239,21 @@ async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<Open
 const openCodeReads = new Map<string, { at: number; result: Promise<NativeStatus> }>()
 const OPENCODE_READ_SHARE_MS = 10_000
 
+/** OpenCode's resolved configuration, read without external plugins. */
+export const OPENCODE_CONFIG_READ = ['debug', 'config', '--pure'] as const
+
+/**
+ * OpenCode's whole catalog as it loads without external plugins: every listed `<provider>/<model>` id, each followed by
+ * its row (price, endpoint, status). Its ids say which providers OpenCode would start a turn on, and a provider's rows
+ * say which of its models are free, so one process answers what `models <provider> --verbose --pure` and
+ * `models --pure` answered in two. Each costs 1.5 s and 2.9 CPU-seconds whatever it prints (OpenCode 1.19.6, Tangle
+ * Sandbox, 2026-12-15), and the second started only after the first had answered.
+ */
+export const OPENCODE_CATALOG_READ = ['models', '--verbose', '--pure'] as const
+
+/** A row is about 1.1 KiB, and provider keys in the environment list hundreds of them; every provider OpenCode knows is 8 MiB. */
+const OPENCODE_READ_MAX_BYTES = 16 * 1024 * 1024
+
 /** A bounded OpenCode read with the sharing above; seat inventory and the model route use the same identity. */
 export function openCodeReader(bin: string, options: { cwd?: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }): OpenCodeProbe {
   // OpenCode opens SQLite even for auth and model inventory; keep that transient state out of any real session.
@@ -247,7 +265,7 @@ export function openCodeReader(bin: string, options: { cwd?: string; env: NodeJS
     for (const [entry, { at }] of openCodeReads) if (now - at >= OPENCODE_READ_SHARE_MS) openCodeReads.delete(entry)
     const shared = openCodeReads.get(key)
     if (shared) return shared.result
-    const result = probeNativeStatus(bin, args, { timeoutMs: options.timeoutMs, signal: options.signal, cwd: options.cwd, env })
+    const result = probeNativeStatus(bin, args, { timeoutMs: options.timeoutMs, signal: options.signal, cwd: options.cwd, env, maxOutputBytes: OPENCODE_READ_MAX_BYTES })
     const entry = { at: now, result }
     openCodeReads.set(key, entry)
     void result.then((read) => {
@@ -277,7 +295,7 @@ const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-?]*[ -/]*[@-~
  */
 export async function readOpenCodeConfig(probe: OpenCodeProbe): Promise<OpenCodeConfig> {
   const providers = new Map<string, { key: boolean }>()
-  const read = await probe(['debug', 'config', '--pure'])
+  const read = await probe(OPENCODE_CONFIG_READ)
   if (read.code !== 0) return { providers }
   let config: Record<string, unknown>
   try {
@@ -316,10 +334,10 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
   const [declared, free] = await Promise.all([
     config.then(({ providers, model }) => Promise.all([...providers].filter(([id]) => id !== 'opencode' && !stored.includes(id))
       .map(async ([id, entry]): Promise<[string, SeatRow] | undefined> => {
-        const listed = await probe(['models', id, '--pure'])
+        const listed = await probe(OPENCODE_CATALOG_READ)
         return listed.code === 0 && openCodeCatalogIds(listed.stdout, id).length ? [id, declaredSeat(id, entry, model)] : undefined
       }))),
-    stored.includes('opencode') ? undefined : probe(['models', 'opencode', '--verbose', '--pure']).then((listed): SeatRow | undefined =>
+    stored.includes('opencode') ? undefined : probe(OPENCODE_CATALOG_READ).then((listed): SeatRow | undefined =>
       listed.code === 0 && openCodeCatalogIds(listed.stdout, 'opencode').some((id) =>
         isNativeOpenCodeFreeModel(readOpenCodeCatalogModel(listed.stdout, 'opencode', id.slice('opencode/'.length)), id.slice('opencode/'.length)))
         ? { provider: 'opencode', status: 'authenticated', authMode: 'free', source: 'native_catalog', fix: 'opencode models opencode --verbose --pure' }

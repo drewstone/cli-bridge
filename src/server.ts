@@ -100,6 +100,8 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   catalog: ProfileCatalog
   extras: BuildAppExtras
   hostServices: ReturnType<typeof createHostServiceBindings>; callerTools: CallerTools
+  /** Starts the model listing's first read before a client asks for it. */
+  warmModels: () => void
 }> {
   // The host policy and its enforcement share an immutable startup snapshot.
   config = { ...config }
@@ -265,7 +267,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   }
 
   mountHealth(app, { registry, admission, runs })
-  mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe })
+  const models = mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe })
   mountSessions(app, { sessions, retained })
   mountRetainedSessions(app, retained, { includeSessionList: false })
   mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
@@ -422,7 +424,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     ],
   }))
 
-  return { app, sessions, registry, runs, catalog, extras, hostServices, callerTools }
+  return { app, sessions, registry, runs, catalog, extras, hostServices, callerTools, warmModels: models.warm }
   } catch (error) {
     try { await disposeApp({ sessions, extras }) } catch (cleanup) {
       throw new UnconfirmedBridgeCleanup([error, cleanup], 'CLI Bridge startup failed and cleanup was not confirmed')
@@ -563,6 +565,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Bri
   const url = `http://${host}:${address.port}`
   built.hostServices.bindListener(url)
   built.callerTools.bindListener(url)
+  // The `cli-bridge` command's own start, configured by its environment: its client's first act is the model listing
+  // (Braid's setup screen waits for it), so that read starts with the listener. A host that embeds the Bridge with its
+  // own config starts no native process before a request.
+  if (!options.config) built.warmModels()
   if (options.handleSignals !== false) {
     process.once('exit', release)
     process.on('SIGTERM', shutdown)
