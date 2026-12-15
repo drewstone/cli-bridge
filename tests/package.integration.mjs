@@ -37,8 +37,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     }
     await rm(root, { recursive: true, force: true })
   })
-  // PACKAGE_COMMIT names another commit to pack, as a red control does with the base.
-  const packed = JSON.parse((await command(process.execPath, ['scripts/pack.mjs', process.env.PACKAGE_COMMIT ?? 'HEAD', root], repo)).stdout)[0]
+  // PACKAGE_SOURCE names another commit or source tree to pack, as a red control does with the base.
+  const packed = JSON.parse((await command(process.execPath, ['scripts/pack.mjs', process.env.PACKAGE_SOURCE ?? 'HEAD', root], repo)).stdout)[0]
   await writeFile(join(root, 'package.json'), '{"private":true,"type":"module"}\n')
   await command(npm, ['install', '--omit=dev', '--no-audit', '--no-fund', '--package-lock=false', join(root, packed.filename)], root)
   const manifest = JSON.parse(await readFile(join(root, 'node_modules/@tangle-network/cli-bridge/package.json'), 'utf8'))
