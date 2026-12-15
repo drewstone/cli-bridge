@@ -844,6 +844,11 @@ export interface NativeSessionBackend extends Backend {
    */
   nativeCommands?(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   nativeCapabilities?(): AgentEnvironmentCapabilities
+  /**
+   * A client listed the models and is about to open sessions: start what the next new session of a launch this
+   * backend has seen will run on. Never throws; the Bridge calls it after it answers `GET /v1/models`.
+   */
+  expectSessions?(): void
   startNativeSession(
     req: ChatRequest,
     session: SessionRecord | null,

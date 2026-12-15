@@ -36,6 +36,11 @@ export interface OpencodeNativeStartOptions {
   version?: string
   /** Start a server for one stateless turn that has not arrived yet (opencode-standby.ts). */
   standby?: OpencodeStandbyLaunch
+  /**
+   * Start a new retained session's server before the session exists (`opencodeSessionLaunchKey`). It waits loaded,
+   * with no OpenCode session and no executor slot; the session that claims it takes a slot and opens one.
+   */
+  prestart?: true
 }
 
 /** What a one-shot `opencode run` launch has that a retained session's does not. */
@@ -120,7 +125,7 @@ export async function startOpencodeNativeSession(
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
       // The server stops with the Bridge: no run record names a server no turn has claimed.
-      ...(options.standby ? { [SERVE_SOCKET_FOLLOW_STDIN_ENV]: '1' } : {}),
+      ...(options.standby || options.prestart ? { [SERVE_SOCKET_FOLLOW_STDIN_ENV]: '1' } : {}),
     }
     pinProtectedOpenCodeTurn(req, spec, env)
     // An optional control may exceed the host's environment limit even when the normal session fits.
@@ -157,7 +162,7 @@ export async function startOpencodeNativeSession(
     })
     // A server waiting for its turn holds no executor slot: it never keeps one from another backend's turn or a
     // retained session. The turn that claims it takes a slot again before its prompt goes out (`executorSlot.resume`).
-    const executorSlot = options.standby ? spawned.slot : undefined
+    const executorSlot = options.standby || options.prestart ? spawned.slot : undefined
     executorSlot?.park()
     const spawnError = spawned.spawnError?.()
     if (spawnError || !spawned.child.stdout)
@@ -177,7 +182,7 @@ export async function startOpencodeNativeSession(
     spawned = null
     sessionOwnsFiles = true
     try {
-      if (options.standby) {
+      if (options.standby || options.prestart) {
         // The session is created when a turn claims the server, so an unclaimed one leaves no session behind.
         await native.connect(signal)
         await native.warm()

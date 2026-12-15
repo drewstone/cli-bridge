@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import type { ChatRequest } from './types.js'
 import type { OpencodeStandbySession } from './opencode-native-start.js'
 import { opencodeGlobalConfigDir } from './opencode-plugin-deps.js'
+import { ExecutorSaturatedError } from '../executors/types.js'
 
 /** Idle servers kept at once, across every launch. Each is a whole OpenCode process. */
 const MAX_STANDBYS = 2
@@ -94,6 +95,50 @@ export function opencodeStandbyRequest(req: ChatRequest): ChatRequest {
 }
 
 /**
+ * Request fields that never shape the server a new retained session runs on: the prompt and its framing; a stateless
+ * turn's own output cap and tool choice (a session's server carries no cap plugin, and its text-only agent is always
+ * ready); the session's identity and interactions; the turn's trace; and what the Bridge fills in per request.
+ * A field outside this list keeps two requests apart.
+ */
+const NOT_SESSION_LAUNCH = new Set(['messages', 'stream', 'max_tokens', 'temperature', 'responseFormat', 'toolChoice',
+  'session_id', 'interactions', 'interaction_policy', 'metadata', 'acquireDeadlineMs', 'admissionClass',
+  'profile_materialization_receipt', 'jailSpec', 'childTrace'])
+
+/**
+ * The server a new retained OpenCode session needs, as a digest of everything that shapes it, or undefined when the
+ * session must start its own. Two sessions a caller opens the same way (Braid opens one per task, with the same
+ * workspace and profile) give the same digest, so a server started after the one can be claimed by the other. A
+ * caller's stateless setup check is not such a request: Braid's sends another profile and no cwd. The digest covers the binary, the working directory, the request's profile (the config
+ * directory and its contents are built from it), model, reasoning effort, mode, provider options and environment,
+ * and the user's own OpenCode setup the server reads at start (`opencodeAmbientState`, checked at claim).
+ *
+ * Undefined for a launch that carries anything issued to one request or one session: a jail (`req.jailSpec` must
+ * hold the resolved one), an admission, a credential, a run coordinate, a lineage, an MCP config or attachments, a
+ * context transfer, the host user's own setup, a sandbox, or an environment or execution id. A host execution's
+ * timeouts and acquire wait do not change the server, so they are not part of the digest.
+ */
+export function opencodeSessionLaunchKey(bin: string, req: ChatRequest, cwd: string | undefined): string | undefined {
+  if (cwd === undefined || !req.agent_profile) return undefined
+  if (req.jailSpec || req.childLineage || req.subscriptionAdmission || req.protectedModelCredential
+    || req.runtimeCoordinationBearer !== undefined || req.hostConfiguration !== undefined || req.mcp !== undefined
+    || req.runtime_attachments !== undefined || req.execution_id !== undefined || req.environment_id !== undefined
+    || req.context !== undefined
+    || (req.execution !== undefined && req.execution.kind !== 'host')) return undefined
+  const launch: Record<string, unknown> = { bin, cwd, mode: req.mode ?? 'byob' }
+  const own = new Set(['cwd', 'mode', 'execution'])
+  for (const [key, value] of Object.entries(req)) if (!NOT_SESSION_LAUNCH.has(key) && !own.has(key)) launch[key] = value
+  const text = canonical(launch)
+  return text === undefined ? undefined : createHash('sha256').update(text).digest('hex')
+}
+
+/** The request a new session's server is launched from: the launch alone, with no prompt and no per-request field. */
+export function opencodeSessionLaunchRequest(req: ChatRequest): ChatRequest {
+  const copy: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(req)) if (!NOT_SESSION_LAUNCH.has(key) && value !== undefined) copy[key] = structuredClone(value)
+  return { ...(copy as unknown as ChatRequest), messages: [], jailSpec: null }
+}
+
+/**
  * What a running server read from the user's own OpenCode setup when it started: the global config and the stored
  * logins. A server that started before one of these changed would answer with the old one, where a fresh
  * `opencode run` reads the new; such a server is stopped, never claimed.
@@ -156,11 +201,12 @@ export class OpencodeStandbyPool {
       if (!stop.signal.aborted) return session
       await session.close().catch(() => {})
       return undefined
-    }, () => {
+    }, (error: unknown) => {
       if (this.standbys.get(key)?.stop === stop) {
         this.standbys.delete(key)
         clearTimeout(timer)
-        this.failed.set(key, Date.now() + FAILURE_HOLD_MS)
+        // A host with no free slot at that moment is no failure of the launch: the next request may start it.
+        if (!(error instanceof ExecutorSaturatedError)) this.failed.set(key, Date.now() + FAILURE_HOLD_MS)
       }
       return undefined
     })
