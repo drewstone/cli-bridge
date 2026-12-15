@@ -151,13 +151,12 @@ describe('retained Claude session: a continuation that names the boundary the ru
       expect(actual).toMatchObject({ runId: recorded.runId, sessionId: recorded.sessionId, executionId: recorded.executionId })
       expect(actual.boundary).not.toEqual(recorded.boundary)
 
-      // 3. A boundary that is neither recorded nor live is still refused, naming the live one.
+      // 3. A boundary that is neither recorded nor live is still refused, and nothing reaches the runner.
       const nowhere = { ...actual, boundary: { kind: 'revision' as const, revision: 'claude:nowhere' } }
       const wrong = await call(`/v1/sessions/${id}/continue`, continuation('operation-nowhere', 'nowhere', recorded, nowhere))
       const wrongBody = await wrong.json() as { acknowledgement: Acknowledgement }
       expect(wrong.status, JSON.stringify(wrongBody)).toBe(409)
       expect(wrongBody.acknowledgement.status).toBe('boundary_mismatch')
-      expect(wrongBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
       expect(turnsReceived()).toEqual(['turn "wake"'])
 
       // 2. A new operation naming the boundary the refusal reported is admitted and runs.
@@ -168,6 +167,8 @@ describe('retained Claude session: a continuation that names the boundary the ru
       expect(namedBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
       expect(namedBody.result?.text).toContain('RAN second')
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
+      // The refusal in 3 named where the live session was, not the stale record.
+      expect(wrongBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
     } finally {
       await call(`/v1/sessions/${id}/close`, {})
     }

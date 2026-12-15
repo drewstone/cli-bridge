@@ -878,7 +878,9 @@ async function verifyLiveBoundary(
     return
   }
   const inspected = await control.run.inspectNativeControl(control.session, async (native) => {
-    onBoundaryVerified?.(await verifyRetainedBoundary(native, retained, runId, current, binding?.named))
+    // Verify first: an optional call skips evaluating its arguments when there is no listener.
+    const proof = await verifyRetainedBoundary(native, retained, runId, current, binding?.named)
+    onBoundaryVerified?.(proof)
   })
   if (!inspected) {
     throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
