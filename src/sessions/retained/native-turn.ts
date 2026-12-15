@@ -50,7 +50,8 @@ import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantPar
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
-import { opencodeShellOutcome, opencodeStepUsage } from '../../backends/opencode.js'
+import { OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome, opencodeStepUsage }
+  from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
 import { ClaudeChildTasks } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
@@ -998,12 +999,19 @@ function opencodeStep(
   let nextContentIndex = 0
   let processing = false
   let failure: string | null = null
+  /** The turn wrote answer text or called a tool. */
+  let wrote = false
+  /** The turn's last step receipt so far: why it ended and what it spent. */
+  let lastStep: { reason: unknown; tokens: unknown } | undefined
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const modelEvents = (match: ReturnType<OpencodeModelObservations['observeRetained']>): StreamEvent[] =>
     match?.first ? [raw({ type: 'raw', data: { model: match.model, provider_models: [match.model] } })] : []
   const fail = (error: Record<string, unknown> | null): void => {
     if (!error || error.name === 'MessageAbortedError') return
-    failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(error.data)?.message) ?? stringValue(error.name) ?? undefined)
+    const message = stringValue(recordValue(error.data)?.message) ?? stringValue(error.name) ?? undefined
+    // A canonical status carries no failure type, so an output-cap failure names its type at the start of its detail.
+    const capped = message === undefined ? undefined : opencodeOutputCapError(message, error)
+    failure ??= capped === undefined ? sanitizeUpstreamErrorDetail(message) : `${OUTPUT_CAP_FAILURE}: ${sanitizeUpstreamErrorDetail(capped)}`
   }
   // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (partId: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
@@ -1012,12 +1020,16 @@ function opencodeStep(
     const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
     if (!appended) return []
     entry.text += appended
+    if (entry.kind === 'text') wrote = true
     return [(entry.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, appended)]
   }
   return (event) => {
     const type = String(event.type ?? '')
     const props = recordValue(event.properties) ?? {}
     if (type === OPENCODE_TURN_SETTLED) {
+      // A turn whose last model call stopped at the output cap before it wrote anything has no answer to complete.
+      if (!failure && !wrote && lastStep?.reason === 'length')
+        failure = `${OUTPUT_CAP_FAILURE}: ${opencodeOutputCapMessage(native.outputTokenCap, lastStep.tokens)}`
       if (!native.outputSchemaDigest || failure) return [settledStatus(failure)]
       const receipt = agentStructuredOutputReceiptSchema.safeParse({
         schemaDigest: native.outputSchemaDigest,
@@ -1068,6 +1080,7 @@ function opencodeStep(
         const status = shell?.error ? 'error' : state.status
         if ((status !== 'pending' && status !== 'running' && status !== 'completed' && status !== 'error') || tools.get(id) === status) return []
         tools.set(id, status)
+        wrote = true
         const outcome = status === 'completed' ? { output: state.output }
           : shell?.error ? { error: state.error ?? shell.error, result: state.output }
           : status === 'error' ? { error: state.error } : undefined
@@ -1082,6 +1095,7 @@ function opencodeStep(
       if (kind === 'step-finish') {
         if (steps.has(partId)) return []
         steps.add(partId)
+        lastStep = { reason: part.reason, tokens: part.tokens }
         const match = models.observeRetained(event, native.providerSessionId())
         const events = modelEvents(match)
         const usage = opencodeStepUsage(part)

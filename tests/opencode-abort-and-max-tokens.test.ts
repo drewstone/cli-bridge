@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { PassThrough } from 'node:stream'
 import { afterAll, describe, expect, it } from 'vitest'
-import { OpencodeBackend, resolveOpencodeOutputTokenCap } from '../src/backends/opencode.js'
+import { OpencodeBackend, opencodeOutputTokenFlag, resolveOpencodeOutputTokenCap } from '../src/backends/opencode.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import type { SpawnResult, Spawner } from '../src/executors/types.js'
 
@@ -151,6 +151,25 @@ describe('opencode resolves an explicit output cap', () => {
     process.env[FLAG] = 'not-a-number'
     try {
       expect(resolveOpencodeOutputTokenCap({ max_tokens: 512 }, null)).toEqual({ cap: 512, loweredBy: [] })
+    } finally {
+      if (saved === undefined) delete process.env[FLAG]
+      else process.env[FLAG] = saved
+    }
+  })
+
+  it('gives an uncapped turn the profile cap per call, lowered by the operator flag, and refuses one the runner would ignore', () => {
+    const saved = process.env[FLAG]
+    delete process.env[FLAG]
+    try {
+      expect(opencodeOutputTokenFlag(null, null)).toBeUndefined()
+      expect(opencodeOutputTokenFlag(null, { model: { maxTotalOutputTokens: 131072 } })).toBe(131072)
+      expect(opencodeOutputTokenFlag({ cap: 512, loweredBy: [] }, { model: { maxTotalOutputTokens: 131072 } })).toBe(512)
+      process.env[FLAG] = '4096'
+      expect(opencodeOutputTokenFlag(null, { model: { maxTotalOutputTokens: 131072 } })).toBe(4096)
+      for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(() => opencodeOutputTokenFlag(null, { model: { maxTotalOutputTokens: value } }))
+          .toThrowError(/maxTotalOutputTokens .*positive safe integer/s)
+      }
     } finally {
       if (saved === undefined) delete process.env[FLAG]
       else process.env[FLAG] = saved

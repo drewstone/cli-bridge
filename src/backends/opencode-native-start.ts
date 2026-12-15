@@ -2,11 +2,12 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
+import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities, type AgentProfileModelHints } from '@tangle-network/agent-interface'
 import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
-import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec } from './opencode.js'
+import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec, opencodeOutputTokenEnv,
+  opencodeOutputTokenFlag } from './opencode.js'
 import { admitNativeSubscription, pinProtectedOpenCodeTurn, profileExecutionIdentity, provisionProfileWorkspace, resolveAgentProfile,
   resolveRequestedReasoningEffort } from './profile-support.js'
 import { materializeMcpServersForOpencode, resolveMcpServers } from './profile-mcp.js'
@@ -81,7 +82,15 @@ export async function startOpencodeNativeSession(
   // A standby copies a turn the route already resolved to no jail.
   if (!options.standby) req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
-  const profile = resolveAgentProfile(req, session) as { permissions?: Record<string, unknown>; tools?: Record<string, boolean> } | null
+  const profile = resolveAgentProfile(req, session) as {
+    permissions?: Record<string, unknown>
+    tools?: Record<string, boolean>
+    model?: AgentProfileModelHints
+  } | null
+  // A retained session's server runs every model call at its profile's cap, as `opencode run` does. A standby's
+  // environment carries its turn's own (`standbyStarter`), and its turn reports its own cap.
+  const outputTokenCap = options.standby ? undefined : opencodeOutputTokenFlag(null, profile)
+  const outputTokenEnv = opencodeOutputTokenEnv(outputTokenCap)
 
   const cleanups: Array<() => void | Promise<void>> = []
   const cleanup = async (): Promise<void> => {
@@ -123,6 +132,7 @@ export async function startOpencodeNativeSession(
       ...provisioned.env,
       ...opencodeDatabaseEnv(req, session),
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
+      ...outputTokenEnv,
       ...options.standby?.env,
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
@@ -187,6 +197,7 @@ export async function startOpencodeNativeSession(
       model,
       ...(variant ? { variant } : {}),
       resumeSessionId: session?.internalId || null,
+      ...(outputTokenCap === undefined ? {} : { outputTokenCap }),
       cleanup,
     })
     const runner = { pid: spawned.child.pid, ...(spawned.scope ? { scope: spawned.scope } : {}) }
