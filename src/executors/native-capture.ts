@@ -13,7 +13,7 @@ import {
 import type { EffectiveNativeStore } from '../jail/types.js'
 import type { NativeRunCapture, RunSnapshot } from '../runs/types.js'
 import { isPrivateDirectory } from '../runtime/single-instance.js'
-import { exportBoundOpenCodeFamily } from './native-opencode-export.js'
+import { exportBoundOpenCodeFamily, OpenCodeCaptureError } from './native-opencode-export.js'
 
 const READ_DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const CREATE_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
@@ -222,6 +222,9 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
     try { await directory.sync() } finally { await directory.close() }
     if (familyVerified && input.journal && next) input.journal.previous = next
     return { status: familyVerified ? 'retained' : 'incomplete', ...committed }
-  } catch { await discard(); return unavailable('native-capture-failed') }
+  } catch (error) {
+    await discard()
+    return unavailable(error instanceof OpenCodeCaptureError ? error.reason : 'native-capture-failed')
+  }
   finally { await Promise.all(files.map((file) => file.handle.close())); await home?.close() }
 }
