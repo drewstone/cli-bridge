@@ -587,9 +587,13 @@ These fields describe native configuration; served model identity comes from a c
 `codex/default` remains a no-override route; use a concrete native default row when one is reported.
 
 The server answers from its last complete listing while the runners' credential, configuration and project files,
-the environment, and the home, XDG and `PATH` directories are unchanged. A login, a config edit or an install
-reaches the next request. After 30 seconds a request still gets that listing and starts a fresh read in the
-background; after 10 minutes it waits for one. Reads are shared, so a client that timed out joins the read on retry.
+the environment, and the home, XDG and `PATH` directories are as that listing's read left them. A login, a config
+edit or an install reaches the next request. After 30 seconds a request still gets that listing and starts a fresh
+read in the background; after 10 minutes it waits for one. Reads are shared, so a client that timed out joins the
+read on retry. A runner's first run writes its own files (OpenCode creates its config directory), so a listing whose
+read changed that state is read once more in the background the first time it is reused.
+The `cli-bridge` command starts the first read as it starts listening, and a first request joins it; a host that
+embeds the server with its own config starts no native process before a request.
 Admission still checks native authentication at every invocation.
 
 Set `BRIDGE_SUBSCRIPTIONS_ONLY=1` (or captured `Config.subscriptionsOnly`) to require authenticated
