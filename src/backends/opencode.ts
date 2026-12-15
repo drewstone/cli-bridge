@@ -1563,19 +1563,25 @@ function installSignals(configDir: string | undefined): void {
   writeFileSync(join(pluginDir, 'cli-bridge-signals.js'), SIGNAL_PLUGIN, { mode: 0o644 })
 }
 
+/** The provider's part of a long-wait refusal; with the wait, the reset and a type it stays within a 512-character detail. */
+const RETRY_MESSAGE_CHARS = 360
+
 /**
  * The refusal a retry wait longer than {@link RETRY_WAIT_LIMIT_MS} stands for, or `null` for a
  * short wait opencode should sit out. It carries `upstream_unavailable` rather than a status:
  * opencode's retry status names no HTTP status, and the bridge never infers one. agent-runtime
  * pauses on that code, and a `reset at` time within its hold window holds the run until then.
+ * `ev` is opencode's retry status (`message`, `next`) with the time it was seen as `timestamp`.
  */
-function longRetryWait(ev: Record<string, unknown>): BackendFailureReason | null {
+export function longRetryWait(ev: Record<string, unknown>): BackendFailureReason | null {
   const next = typeof ev.next === 'number' ? ev.next : NaN
   const now = typeof ev.timestamp === 'number' ? ev.timestamp : Date.now()
   const reset = new Date(next)
   if (!Number.isFinite(reset.getTime()) || !Number.isFinite(now) || next - now <= RETRY_WAIT_LIMIT_MS) return null
   const resetAt = reset.toISOString()
-  const message = typeof ev.message === 'string' && ev.message.length > 0 ? ev.message : 'the provider refused the call'
+  // The wait and the reset time end the message, so a long provider message is cut instead of them.
+  const provided = typeof ev.message === 'string' ? ev.message.replace(/\s+/gu, ' ').trim().slice(0, RETRY_MESSAGE_CHARS) : ''
+  const message = provided || 'the provider refused the call'
   return {
     message: `${message}; the provider asked opencode to wait ${Math.round((next - now) / 1000)} s before retrying, reset at ${resetAt}`,
     resetAt,

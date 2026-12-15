@@ -50,8 +50,8 @@ import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantPar
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
-import { OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome, opencodeStepUsage }
-  from '../../backends/opencode.js'
+import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
+  opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
 import { ClaudeChildTasks } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
@@ -1127,8 +1127,18 @@ function opencodeStep(
       deferredDenials.push(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: 'opencode emitted a permission request cli-bridge cannot publish' }]
     }
-    // A retry status stays raw: it names the provider's wait.
-    if (type === 'session.status') return recordValue(props.status)?.type === 'retry' ? null : []
+    // A retry status stays raw: it names the provider's wait. One past the Bridge's limit fails the turn as
+    // `opencode run` does, instead of leaving it asleep until a caller's timeout.
+    if (type === 'session.status') {
+      const status = recordValue(props.status)
+      if (status?.type !== 'retry') return []
+      const refusal = failure === null ? longRetryWait({ ...status, timestamp: Date.now() }) : null
+      if (refusal) {
+        failure = `${refusal.type}: ${sanitizeUpstreamErrorDetail(refusal.message)}`
+        void native.interruptTurn().catch(() => {})
+      }
+      return null
+    }
     if (type === 'session.updated' || type === 'session.diff' || type === 'permission.replied') return []
     return null
   }
