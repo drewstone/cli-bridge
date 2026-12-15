@@ -2,11 +2,51 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { open, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   BOUND_HARNESS_SESSION_READ_LIMITS as bounds, locateDeclaredSessionFiles,
   nativeStoreSessions, readHeldSessionFile,
 } from '@tangle-network/harness-sessions'
 import { createPrivateTemporaryRoot, type PrivateTemporaryRoot } from '../runtime/private-temporary.js'
+
+export class OpenCodeCaptureError extends Error {
+  constructor(readonly reason: 'native-opencode-store-changing' | 'native-opencode-store-unavailable' |
+    'native-opencode-store-too-large' | 'native-opencode-session-mismatch' | 'native-opencode-export-failed' |
+    'native-opencode-message-mismatch') { super(reason) }
+}
+
+// A retained server can commit its last SQLite transaction while we read the WAL.
+// Validate the pair together and reread only on an observed write, on the same handles.
+async function snapshotStore(files: { handle: FileHandle; path: string }[], uid: number, signal: AbortSignal) {
+  const revision = () => Promise.all(files.map(async ({ handle }) => {
+    const stat = await handle.stat({ bigint: true })
+    if (!stat.isFile() || stat.nlink !== 1n || stat.uid !== BigInt(uid))
+      throw new OpenCodeCaptureError('native-opencode-store-unavailable')
+    return { size: Number(stat.size), version: [stat.size, stat.ctimeNs, stat.mtimeNs].join(':') }
+  }))
+  let remaining = bounds.maxTotalBytes
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await delay(10 * attempt, undefined, { signal })
+    const before = await revision()
+    const size = before.reduce((sum, file) => sum + file.size, 0)
+    if (size > remaining) {
+      if (attempt) break
+      throw new OpenCodeCaptureError('native-opencode-store-too-large')
+    }
+    remaining -= size
+    const changed = async () => (await revision()).some((file, index) => file.version !== before[index]!.version)
+    const copy = []
+    try {
+      for (const [index, { handle, path }] of files.entries())
+        copy.push({ name: basename(path), bytes: await readHeldSessionFile(handle, before[index]!.size, signal) })
+    } catch (error) {
+      if (signal.aborted || !await changed()) throw error
+      continue
+    }
+    if (!await changed()) return copy
+  }
+  throw new OpenCodeCaptureError('native-opencode-store-changing')
+}
 
 export async function exportBoundOpenCodeFamily(input: {
   home: FileHandle
@@ -27,21 +67,17 @@ export async function exportBoundOpenCodeFamily(input: {
   let scratch: PrivateTemporaryRoot | undefined
   try {
     if (rejected.length || !files.some((file) => basename(file.path) === database))
-      throw new Error('The exact OpenCode database was unavailable')
+      throw new OpenCodeCaptureError('native-opencode-store-unavailable')
     // SQLite may need the WAL. Give the exporter a private in-memory copy and no account environment.
     scratch = createPrivateTemporaryRoot('/dev/shm', '.cli-bridge-opencode-export-')
-    let remaining = bounds.maxTotalBytes
-    for (const file of files) {
-      if ((await file.handle.stat()).nlink !== 1) throw new Error('OpenCode database files must belong to one native store')
-      const bytes = await readHeldSessionFile(file.handle, remaining, signal)
-      remaining -= bytes.byteLength
-      await writeFile(join(scratch.path, basename(file.path)), bytes, { flag: 'wx', mode: 0o600 })
+    for (const { name, bytes } of await snapshotStore(files, uid, signal)) {
+      await writeFile(join(scratch.path, name), bytes, { flag: 'wx', mode: 0o600 })
     }
     const db = join(scratch.path, database)
     const sessions = await nativeStoreSessions(db, { harness: 'opencode' })
     const root = sessions.find((session) => session.nativeSessionId === nativeSessionId)
     if (!root || root.cwd !== cwd || root.parentNativeSessionId || sessions.length > bounds.maxFiles)
-      throw new Error('The OpenCode database does not match the native execution')
+      throw new OpenCodeCaptureError('native-opencode-session-mismatch')
     const children = new Map<string, typeof sessions>()
     for (const session of sessions) {
       if (!/^[a-zA-Z0-9_-]+$/u.test(session.nativeSessionId)) throw new Error('Invalid OpenCode session identity')
@@ -75,13 +111,13 @@ export async function exportBoundOpenCodeFamily(input: {
             OPENCODE_DB: db, OPENCODE_DISABLE_AUTOUPDATE: 'true' },
         })
         const [exitCode] = await once(childProcess, 'close')
-        if (exitCode !== 0) throw new Error('The bounded OpenCode export did not complete')
+        if (exitCode !== 0) throw new OpenCodeCaptureError('native-opencode-export-failed')
         bytes = await readHeldSessionFile(handle, limit, signal)
         // A live database and WAL can change between held reads. Refuse an export from an older turn.
         if (id === nativeSessionId && input.messageId) {
           const exported = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(bytes))
           if (exported.messages?.at(-1)?.info?.id !== input.messageId)
-            throw new Error('The OpenCode export does not reach the observed native message')
+            throw new OpenCodeCaptureError('native-opencode-message-mismatch')
         }
       } finally {
         try { await handle.close() }

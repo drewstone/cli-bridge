@@ -1,13 +1,14 @@
 /** Public retained API, jailed OpenCode and the real admission and subscription proxy. Only the model is local. */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { LinuxBwrapJail } from '../src/jail/index.js'
+import { exportBoundOpenCodeFamily } from '../src/executors/native-opencode-export.js'
 import { OPENCODE_ZAI_PLAN_ENDPOINT } from '../src/opencode-native-catalog.mjs'
 import { loadConfig, startServer } from '../src/server.js'
 
@@ -72,13 +73,14 @@ it.skipIf(!enabled)('retains each jailed OpenCode turn before its terminal event
         agent_profile: { name: 'worker', harness: 'opencode', prompt: { instructions: ['Acknowledge the request.'] } } })
       const captures = []
       let processId: string | undefined
+      let previousMessage: string | undefined
       for (const turn of [1, 2]) {
         const runId = 'graph-turn-' + turn
         await get('sessions/owned/turns', { run_id: runId, message: 'question-' + turn })
         expect(await get('runs/' + runId + '/events')).toContain('completed')
         const run = await get('runs/' + runId)
         expect(run.status).toEqual('done')
-        expect(run.nativeCapture).toMatchObject({ status: 'retained' })
+        expect(run.nativeCapture, run.nativeCapture?.reason).toMatchObject({ status: 'retained' })
         const bytes = await readFile(run.nativeCapture.path)
         expect(digest(bytes)).toEqual(run.nativeCapture.sha256)
         const { bridge: metadata, nativeSessions: [copy] } = JSON.parse(bytes.toString())
@@ -96,6 +98,17 @@ it.skipIf(!enabled)('retains each jailed OpenCode turn before its terminal event
         expect(payload.toString()).toContain('ack-')
         expect(payload.toString()).not.toContain(credential)
         expect(JSON.parse(payload.toString()).messages.at(-1).info.id).toBe(metadata.messageId)
+        if (previousMessage) {
+          const home = await open(cwd, 'r')
+          try {
+            await expect(exportBoundOpenCodeFamily({
+              home, uid: (await home.stat()).uid, cwd, nativeExecutable: bin,
+              relativeStore: relative(cwd, metadata.nativeStore.root), database: metadata.nativeStore.database,
+              nativeSessionId: copy.nativeSessionId, messageId: previousMessage,
+            })).rejects.toMatchObject({ reason: 'native-opencode-message-mismatch' })
+          } finally { await home.close() }
+        }
+        previousMessage = metadata.messageId
         captures.push(run.nativeCapture)
       }
       expect(captures[0].sha256).not.toBe(captures[1].sha256)
