@@ -40,9 +40,12 @@ import {
   exactAgentInteractiveSessionStart,
 } from '@tangle-network/agent-interface/environment-provider'
 import type { Config } from '../config.js'
+import { InteractiveError } from './error.js'
+export { InteractiveError } from './error.js'
 import { BRIDGE_HOLDER, buildControlClaim, buildPreparationReceipt } from './identity.js'
 import { InteractiveLaunchRefused, interactiveEnvironment, resolveInteractiveLaunch, type InteractiveLaunch } from './launch.js'
 import { ObserverCursorEvicted, SessionObserver } from './observer.js'
+import { TerminalPrompts } from './prompts.js'
 import { resolveExecutable, spawnPty, type Pty } from './pty.js'
 import { TerminalCursorEvicted, TerminalLog } from './terminal-log.js'
 
@@ -59,16 +62,9 @@ const SHUTDOWN_WAIT_MS = 3_000
 /** A handle description is good for this long; attach again to refresh it. */
 const TERMINAL_REF_TTL_MS = 24 * 60 * 60 * 1000
 const UNOPENED_CONNECTION_MS = 60_000
-const PROMPT_ENTER_MS = 150
 /** Long enough that the runner sees two sizes, so it redraws twice and ends at the right one. */
 const REDRAW_MS = 250
 const MAX_OPERATIONS = 1_024
-
-export class InteractiveError extends Error {
-  constructor(message: string, readonly status: 400 | 404 | 409 | 410 | 500 | 503, readonly code: string) {
-    super(message)
-  }
-}
 
 interface Connection {
   createdAt: number
@@ -96,9 +92,8 @@ interface Session {
   /** The one stop sequence of this session, shared by every caller that asks it to stop. */
   stopping?: Promise<void>
   exit?: { endedAt: Date; reason: 'exited' | 'stopped'; exitCode?: number; exitSignal?: string }
-  /** Prompt deliveries in order: a paste and its Enter are never split by the next prompt. */
-  typing: Promise<void>
-  /** Mutations already applied, by operation id: a retry is answered, never applied twice. */
+  /** Unlike generation-checked claims and idempotent stops, prompts must never be evicted. */
+  prompts: TerminalPrompts
   operations: Map<string, { requestDigest: string; acknowledgement: unknown }>
 }
 
@@ -184,7 +179,7 @@ export class InteractiveSessions {
       sessionId, start: request, ref, refDigest: canonicalCandidateDigest(ref),
       control: buildControlClaim(ref, now.getTime(), { generation: 1, holderId: BRIDGE_HOLDER, leaseId: `interactive-control:${incarnationId}:1` }),
       launch, cwd, pty, log, observer, createdAt: now, lastActivityAt: now,
-      connections: new Map(), streamed: false, stopRequested: false, typing: Promise.resolve(), operations: new Map(),
+      connections: new Map(), streamed: false, stopRequested: false, prompts: new TerminalPrompts(), operations: new Map(),
     }
     this.sessions.set(sessionId, session)
     observer.start()
@@ -209,9 +204,9 @@ export class InteractiveSessions {
     this.requireRef(session, request.ref)
     const base = { operationId: request.operationId, requestDigest: request.requestDigest, ref: session.ref }
     const replayed = this.replay<AgentInteractiveSessionControlClaimAcknowledgement>(session, request.operationId, request.requestDigest)
-    if (replayed === 'conflict') {
+    if (replayed?.status === 'conflict') {
       return AgentInteractiveSessionControlClaimAcknowledgementSchema.parse({ ...base, status: 'conflict', conflictReason: 'operation_reuse',
-        currentGeneration: session.control.generation, existingRequestDigest: session.operations.get(request.operationId)!.requestDigest })
+        currentGeneration: session.control.generation, existingRequestDigest: replayed.requestDigest })
     }
     if (replayed) return { ...replayed, status: 'replayed' }
     if (request.expectedGeneration !== session.control.generation) {
@@ -319,28 +314,16 @@ export class InteractiveSessions {
     const session = this.require(sessionId)
     this.requireRef(session, command.ref)
     const base = { operationId: command.operationId, requestDigest: command.requestDigest, ref: command.ref, control: command.control }
-    const replayed = this.replay<AgentInteractiveSessionPromptAcknowledgement>(session, command.operationId, command.requestDigest)
-    if (replayed === 'conflict') {
+    const other = session.operations.get(command.operationId)
+    if (other) {
       return AgentInteractiveSessionPromptAcknowledgementSchema.parse({ ...base, status: 'conflict',
-        existingRequestDigest: session.operations.get(command.operationId)!.requestDigest })
+        existingRequestDigest: other.requestDigest })
     }
-    if (replayed) return { ...replayed, status: 'replayed' }
-    this.requireControl(session, command.control)
-    if (session.exit) throw new InteractiveError('the runner has exited', 409, 'not_running')
-    // The operation is recorded before any byte is typed, so a retry during delivery cannot type it twice.
-    const acknowledgement = AgentInteractiveSessionPromptAcknowledgementSchema.parse({ ...base, status: 'accepted' })
-    this.remember(session, command.operationId, command.requestDigest, acknowledgement)
-    // A paste, then Enter: the runner takes the text as one prompt however many lines it has. A runner
-    // reads a paste before it reads the key after it, so Enter follows a moment later.
-    const safe = command.prompt.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '')
-    const delivered = session.typing.then(async () => {
-      session.pty.write(`\x1b[200~${safe}\x1b[201~`)
-      await new Promise((resolve) => setTimeout(resolve, PROMPT_ENTER_MS))
-      session.pty.write('\r')
+    const acknowledgement = await session.prompts.submit(command, session.pty, () => {
+      this.requireControl(session, command.control)
+      if (session.exit || session.stopRequested) throw new InteractiveError('the runner is stopping or exited', 409, 'not_running')
     })
-    session.typing = delivered
-    await delivered
-    session.lastActivityAt = new Date()
+    if (acknowledgement.status === 'accepted') session.lastActivityAt = new Date()
     return acknowledgement
   }
 
@@ -349,9 +332,9 @@ export class InteractiveSessions {
     this.requireRef(session, command.ref)
     const base = { operationId: command.operationId, requestDigest: command.requestDigest, ref: command.ref, control: command.control }
     const replayed = this.replay<AgentInteractiveSessionStopAcknowledgement>(session, command.operationId, command.requestDigest)
-    if (replayed === 'conflict') {
+    if (replayed?.status === 'conflict') {
       return AgentInteractiveSessionStopAcknowledgementSchema.parse({ ...base, status: 'conflict', effect: 'unknown',
-        existingRequestDigest: session.operations.get(command.operationId)!.requestDigest })
+        existingRequestDigest: replayed.requestDigest })
     }
     if (replayed) return { ...replayed, status: 'replayed', effect: session.exit ? (replayed.effect === 'not_live' ? 'not_live' : 'stopped') : replayed.effect }
     this.requireControl(session, command.control)
@@ -447,10 +430,11 @@ export class InteractiveSessions {
     }
   }
 
-  private replay<T>(session: Session, operationId: string, requestDigest: string): T | 'conflict' | undefined {
+  private replay<T>(session: Session, operationId: string, requestDigest: string): T | { status: 'conflict'; requestDigest: string } | undefined {
     const stored = session.operations.get(operationId)
-    if (!stored) return undefined
-    return stored.requestDigest === requestDigest ? stored.acknowledgement as T : 'conflict'
+    if (stored?.requestDigest === requestDigest) return stored.acknowledgement as T
+    const prior = stored?.requestDigest ?? session.prompts.digest(operationId)
+    return prior ? { status: 'conflict', requestDigest: prior } : undefined
   }
 
   private remember(session: Session, operationId: string, requestDigest: string, acknowledgement: unknown): void {

@@ -10,7 +10,8 @@ and relays bytes until the runner exits.
   fd 3  control lines, one JSON object each:
           {"resize": [cols, rows]}                 set the size; the kernel sends SIGWINCH
           {"signal": "TERM" | "KILL" | "HUP"}      signal the runner's process group
-  fd 4  one JSON line when the runner exits: {"exitCode": n} or {"exitSignal": "SIGTERM"}
+  fd 4  JSON lines: {"written": n} (total input bytes accepted by the PTY master),
+        then {"exitCode": n} or {"exitSignal": "SIGTERM"}
 
 usage: pty-host.py <cols> <rows> -- <command> [args...]
 
@@ -80,8 +81,13 @@ def main():
             os.write(2, f"cli-bridge: cannot start {command[0]}: {error.strerror}\r\n".encode())
         os._exit(127)
     os.close(slave)
+    # A large paste can fill the PTY while the runner is waiting. Keep servicing control
+    # and output until the rest of the paste fits, including a stop request during a write.
+    os.set_blocking(master, False)
 
     pending_input = bytearray()
+    written_total = 0
+    receipts_open = True
     control_buffer = b""
     stdin_open = True
     control_open = True
@@ -102,7 +108,7 @@ def main():
             readers.append(0)
         if control_open:
             readers.append(CONTROL_FD)
-        writers = [master] if pending_input else []
+        writers = [master] if pending_input and status is None else []
         try:
             readable, writable, _ = select.select(readers, writers, [], 0.2)
         except InterruptedError:
@@ -111,6 +117,8 @@ def main():
         if master in readable:
             try:
                 chunk = os.read(master, 65536)
+            except BlockingIOError:
+                chunk = None
             except OSError as error:
                 # Linux reports the last close of the terminal's other side as EIO.
                 if error.errno != errno.EIO:
@@ -125,18 +133,30 @@ def main():
                         owner_gone()
                 if drain_until is not None:
                     drain_until = time.monotonic() + 0.2
-            elif status is not None:
-                break
+            elif chunk == b"":
+                receipts_open = False
+                if status is not None:
+                    break
 
-        if master in writable and pending_input:
+        if master in writable and pending_input and status is None:
             try:
                 written = os.write(master, pending_input[:65536])
                 del pending_input[:written]
+                written_total += written
             except OSError as error:
                 if error.errno not in (errno.EAGAIN, errno.EIO):
                     raise
                 if error.errno == errno.EIO:
+                    # Never confirm a later byte count across a hole in the stream.
+                    receipts_open = False
                     pending_input.clear()
+            else:
+                if receipts_open:
+                    try:
+                        write_all(STATUS_FD, (json.dumps({"written": written_total}) + "\n").encode())
+                    except BrokenPipeError:
+                        receipts_open = False
+                        owner_gone()
 
         if 0 in readable:
             data = os.read(0, 65536)

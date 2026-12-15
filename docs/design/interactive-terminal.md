@@ -46,7 +46,7 @@ Errors use the sidecar's error envelope `{ success:false, error:{ code, message 
 | 400 | `invalid_request`, `invalid_start`, `invalid_cwd`, `invalid_cursor`, `unsupported_start` (the profile asks for more than a harness and a model; the message names the fields) |
 | 401 | bearer missing or wrong |
 | 404 | `unknown_session`, `unknown_connection` (attach again) |
-| 409 | `session_running` (a different start for a live `:sid`), `session_limit` (16 running sessions), `stale_control`, `control_expired`, `ref_mismatch`, `not_running` |
+| 409 | `session_running` (a different start for a live `:sid`), `session_limit` (16 running sessions), `stale_control`, `control_expired`, `ref_mismatch`, `not_running`, `prompt_limit`, `prompt_queue_full`, `prompt_uncertain` |
 | 410 | `cursor_evicted`; reconnect without a cursor |
 | 503 | `runner_missing` (the binary is not installed), `terminal_unavailable` |
 
@@ -103,8 +103,26 @@ data: {"type":"exit","exitCode":0}
   within one second of the query still receives it. After that second with nobody attached, the Bridge answers the
   cursor-position and device-attribute queries itself, which is what a runner blocks on, so a runner that starts or
   keeps running detached does not hang. It has no screen model, so the cursor answer is row 1, column 1.
-- Prompts: `sendPrompt` types the prompt as a bracketed paste and presses Enter 150 ms later. Deliveries to one
-  session run one at a time, in arrival order. The same `operationId` replays its acknowledgement and types nothing.
+
+## Prompt delivery
+
+`sendPrompt` reserves the operation before typing. The PTY helper reports the number of input bytes written to
+the terminal master. Once the paste reaches the master, the Bridge waits 150 ms, checks control again and
+sends Enter. `accepted` confirms both writes. It makes no claim about what the runner or model read.
+
+The operation belongs to the exact process reference across detach, reattach and control changes. Use one
+`operationId` per intended submission. Repeating the same command waits for any pending write and returns
+`replayed` on success. Reusing the ID with changed material, including a new claim, returns `conflict`.
+On an interrupted submission or missing write receipt the result is `unknown` with `retryable: true`.
+Only the exact command is safe to retry. It returns the same unknown outcome without typing again.
+Check the terminal before continuing. A new ID requests a new effect.
+
+[The per-process queue](../../src/interactive/prompts.ts) holds up to 64 pending submissions and 4 MiB of
+pending prompt text. A full queue refuses new prompts with `prompt_queue_full`. The Bridge keeps only
+digests and outcomes for up to 10,000 distinct submissions, separate from recent control and stop receipts.
+At capacity it refuses new submissions with `prompt_limit` and still handles retries. If a partial paste
+may be waiting on screen, `prompt_uncertain` prevents another automated prompt from submitting that text.
+Manual terminal control and stop remain available.
 
 ## Detach and reattach
 
