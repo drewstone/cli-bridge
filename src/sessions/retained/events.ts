@@ -2,13 +2,13 @@
  * Replay and live tailing of a retained session's durable event log.
  *
  * SQLite is the only source of events. A live canonical notification is
- * treated purely as a wake-up: the stream re-reads by cursor and dedupes by
- * event id, so a notification can never surface an uncommitted or duplicate
- * event, and a commit landing between two reads cannot open a gap.
+ * treated purely as a wake-up. SQLite enforces unique session cursors,
+ * run sequences and event IDs across pages.
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { RunRegistry } from '../../runs/registry.js'
-import type { RetainedEventRecord, SessionStore } from '../store.js'
+import { RETAINED_EVENT_PAGE_SIZE, type RetainedEventRecord, type SessionStore } from '../store.js'
 import type { RetainedSessionState } from './state.js'
 import { RetainedSessionError } from './types.js'
 
@@ -92,23 +92,26 @@ export class RetainedEvents {
     }
     const readAfter = (from: number): RetainedEventRecord[] =>
       input.runCursor
-        ? this.store.retainedEventsAfterRun(input.sessionId, input.runId!, from)
-        : this.store.retainedEventsAfter(input.sessionId, from)
+        ? this.store.retainedEventsAfterRun(input.sessionId, input.runId!, from, RETAINED_EVENT_PAGE_SIZE)
+        : this.store.retainedEventsAfter(input.sessionId, from, RETAINED_EVENT_PAGE_SIZE)
     const cursorOf = (event: RetainedEventRecord): number =>
       input.runCursor ? event.envelope.sequence : Number(event.envelope.cursor ?? event.sessionSequence)
     try {
       while (!input.signal.aborted) {
-        let progressed = false
-        for (const event of readAfter(cursor)) {
+        const page = readAfter(cursor)
+        seen.clear()
+        for (const event of page) {
           if (input.signal.aborted) return
           const eventCursor = cursorOf(event)
-          if (eventCursor <= cursor || seen.has(event.envelope.eventId)) continue
-          if (input.runId && event.envelope.runId !== input.runId) continue
+          if (!Number.isSafeInteger(eventCursor) || eventCursor <= cursor || seen.has(event.envelope.eventId)) {
+            throw new Error('Retained event does not advance the requested cursor')
+          }
+          if (input.runId && event.envelope.runId !== input.runId) throw new Error('Retained event belongs to another run')
           seen.add(event.envelope.eventId)
           cursor = eventCursor
-          progressed = true
           yield event
         }
+        if (page.length === RETAINED_EVENT_PAGE_SIZE) await nextTurn()
 
         // A live notification is only a wake-up. Re-read SQLite by cursor and
         // dedupe by event id; the notification cannot expose an uncommitted or
@@ -117,16 +120,7 @@ export class RetainedEvents {
           live.length = 0
           continue
         }
-        for (const event of readAfter(cursor)) {
-          const eventCursor = cursorOf(event)
-          if (eventCursor <= cursor || seen.has(event.envelope.eventId)) continue
-          if (input.runId && event.envelope.runId !== input.runId) continue
-          seen.add(event.envelope.eventId)
-          cursor = eventCursor
-          progressed = true
-          yield event
-        }
-        if (progressed) continue
+        if (page.length > 0) continue
 
         const active = input.runId ? this.runs.get(input.runId) : this.runs.nativeSession(input.sessionId)?.run
         if (!active || active.snapshot().terminal) {

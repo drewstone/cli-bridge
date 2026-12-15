@@ -17,6 +17,7 @@ import { legacyRequestMetadata } from '../sessions/legacy-metadata.js'
  * belt-and-suspenders fallback.
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { Context, Hono } from 'hono'
 import { z } from 'zod'
 import {
@@ -29,6 +30,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../backends/registry.js'
 import {
+  RETAINED_EVENT_PAGE_SIZE,
   SessionExecutionAbortedError,
   SessionIdentityConflictError,
   ContextTransferSessionPendingError,
@@ -1365,37 +1367,37 @@ function assertPersistedReplayCursor(
   }
 }
 
-function persistedChatDeltas(
+async function* persistedChatDeltas(
   admission: RetainedRunAdmission,
   store: Pick<SessionStore, 'retainedEventsAfterRun'>,
   afterSeq: number,
   expectedLastSeq: number | undefined,
 ): AsyncIterable<{ seq: number; delta: ChatDelta }> {
-  return {
-    async *[Symbol.asyncIterator](): AsyncIterator<{ seq: number; delta: ChatDelta }> {
-      const events = store.retainedEventsAfterRun(admission.sessionId, admission.runId, afterSeq)
-      let nextSequence = afterSeq + 1
-      for (const record of events) {
-        if (record.envelope.sequence !== nextSequence) {
-          throw new Error(
-            `persisted run ${JSON.stringify(admission.runId)} has a replay gap at sequence ${nextSequence}`,
-          )
-        }
-        const delta = chatDeltaFromRetainedEvent(record)
-        if (!delta) {
-          throw new Error(
-            `persisted run ${JSON.stringify(admission.runId)} contains a non-chat event at sequence ${record.envelope.sequence}`,
-          )
-        }
-        yield { seq: record.envelope.sequence, delta }
-        nextSequence += 1
-      }
-      if (expectedLastSeq !== undefined && nextSequence - 1 !== expectedLastSeq) {
+  let cursor = afterSeq
+  for (;;) {
+    const page = store.retainedEventsAfterRun(admission.sessionId, admission.runId, cursor, RETAINED_EVENT_PAGE_SIZE)
+    for (const record of page) {
+      if (record.envelope.sequence !== cursor + 1) {
         throw new Error(
-          `persisted run ${JSON.stringify(admission.runId)} ends at sequence ${nextSequence - 1}, expected ${expectedLastSeq}`,
+          `persisted run ${JSON.stringify(admission.runId)} has a replay gap at sequence ${cursor + 1}`,
         )
       }
-    },
+      const delta = chatDeltaFromRetainedEvent(record)
+      if (!delta) {
+        throw new Error(
+          `persisted run ${JSON.stringify(admission.runId)} contains a non-chat event at sequence ${record.envelope.sequence}`,
+        )
+      }
+      cursor = record.envelope.sequence
+      yield { seq: cursor, delta }
+    }
+    if (page.length < RETAINED_EVENT_PAGE_SIZE) break
+    await nextTurn()
+  }
+  if (expectedLastSeq !== undefined && cursor !== expectedLastSeq) {
+    throw new Error(
+      `persisted run ${JSON.stringify(admission.runId)} ends at sequence ${cursor}, expected ${expectedLastSeq}`,
+    )
   }
 }
 

@@ -85,6 +85,10 @@ export interface RetainedEventRecord {
   envelope: RuntimeEventEnvelope
 }
 
+// Each stored text delta expands to the whole part at that cursor. Readers
+// fetch one page at a time and release the SQLite statement before yielding.
+export const RETAINED_EVENT_PAGE_SIZE = 32
+
 export interface RetainedRunAdmission {
   runId: string
   owner: RunOwner
@@ -1087,18 +1091,18 @@ export class SessionStore implements RetainedInteractionPersistence {
     })
   }
 
-  retainedEventsAfter(sessionId: string, afterCursor = 0): RetainedEventRecord[] {
+  retainedEventsAfter(sessionId: string, afterCursor = 0, limit = -1): RetainedEventRecord[] {
     const rows = this.db.prepare(
-      'SELECT * FROM retained_events WHERE session_id = ? AND session_sequence > ? ORDER BY session_sequence ASC',
-    ).all(sessionId, afterCursor) as Record<string, unknown>[]
+      'SELECT * FROM retained_events WHERE session_id = ? AND session_sequence > ? ORDER BY session_sequence ASC LIMIT ?',
+    ).all(sessionId, afterCursor, limit) as Record<string, unknown>[]
     const texts = new Map<number, string>()
     return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }
 
-  retainedEventsAfterRun(sessionId: string, runId: string, afterSequence = 0): RetainedEventRecord[] {
+  retainedEventsAfterRun(sessionId: string, runId: string, afterSequence = 0, limit = -1): RetainedEventRecord[] {
     const rows = this.db.prepare(
-      'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence > ? ORDER BY sequence ASC',
-    ).all(sessionId, runId, afterSequence) as Record<string, unknown>[]
+      'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?',
+    ).all(sessionId, runId, afterSequence, limit) as Record<string, unknown>[]
     const texts = new Map<number, string>()
     return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }

@@ -4,9 +4,13 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { expect, it } from 'vitest'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
-import { SessionStore } from '../src/sessions/store.js'
+import { opencodeNativeCapabilities } from '../src/backends/opencode-native-start.js'
+import { RunRegistry } from '../src/runs/registry.js'
+import { RetainedEvents } from '../src/sessions/retained/events.js'
+import { RetainedSessionState } from '../src/sessions/retained/state.js'
+import { RETAINED_EVENT_PAGE_SIZE, SessionStore } from '../src/sessions/store.js'
 
-it('replays exact legacy and incrementally stored events after restart, interleaving, rewrites, and a failed transaction', () => {
+it('replays exact legacy and incrementally stored events after restart, interleaving, rewrites, and a failed transaction', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'retained-part-history-'))
   const dbFile = join(dir, 'sessions.sqlite')
   let store = new SessionStore(dir)
@@ -34,7 +38,7 @@ it('replays exact legacy and incrementally stored events after restart, interlea
     expect(() => add(event(4, prefix + 'discard'))).toThrow('test rollback')
     sql.exec('DROP TRIGGER fail_event')
     let text = prefix
-    const through = 31
+    const through = 2 * RETAINED_EVENT_PAGE_SIZE
     for (let i = 4; i <= through; i++) { text += 'μ'; add(event(i, text)) }
     const storage = sql.prepare(`SELECT
       (SELECT SUM(length(CAST(event_json AS BLOB))) FROM retained_events) +
@@ -48,6 +52,49 @@ it('replays exact legacy and incrementally stored events after restart, interlea
     expect(serialized(store.retainedEventsAfter('session').map(r => r.envelope))).toEqual(serialized(records))
     const tail = store.retainedEventsAfterRun('session', 'first', 20)
     expect(serialized(tail.map(r => r.envelope))).toEqual(serialized(records.filter(r => r.runId === 'first' && r.sequence > 20)))
+
+    // A bad row on the next page must not block an earlier cursor. After
+    // restoring that row, a reconnect reads exactly the unconsumed suffix.
+    const runs = new RunRegistry()
+    const replay = new RetainedEvents(store, runs, new RetainedSessionState(store, runs))
+    const read = new AbortController()
+    const observed: RuntimeEventEnvelope[] = []
+    const consume = async (after: number) => {
+      for await (const row of replay.runEvents('first', after, read.signal)) observed.push(row.envelope)
+    }
+    const key = ['session', 'first', RETAINED_EVENT_PAGE_SIZE + 1]
+    const where = 'WHERE session_id=? AND run_id=? AND sequence=?'
+    const saved = sql.prepare('SELECT event_json FROM retained_events ' + where).pluck().get(...key)
+    const replace = sql.prepare('UPDATE retained_events SET event_json=? ' + where)
+    replace.run('{', ...key)
+    await expect(consume(0)).rejects.toThrow(SyntaxError)
+    expect(observed).toHaveLength(RETAINED_EVENT_PAGE_SIZE)
+    replace.run(saved, ...key)
+    await consume(observed.at(-1)!.sequence)
+    expect(serialized(observed)).toEqual(serialized(records.filter(r => r.runId === 'first')))
+
+    // Pause a session reader while an independent writer commits. Disconnect
+    // midway through a page and resume by session cursor, not run sequence.
+    store.createRetained({ id: 'session', createRequestDigest: 'test', backend: 'opencode',
+      model: 'test', capabilities: opencodeNativeCapabilities() })
+    const client = new AbortController()
+    const session: RuntimeEventEnvelope[] = []
+    for await (const row of replay.sessionEvents('session', 0, client.signal)) {
+      session.push(row.envelope)
+      if (session.length === 1) {
+        const writer = new SessionStore(dir)
+        try { records.push(writer.appendRetainedEvent('session', event(2, 'later', 'other')).envelope) }
+        finally { writer.close() }
+      }
+      if (session.length === RETAINED_EVENT_PAGE_SIZE + 2) client.abort()
+    }
+    expect(session).toHaveLength(RETAINED_EVENT_PAGE_SIZE + 2)
+    for await (const row of replay.sessionEvents('session', Number(session.at(-1)!.cursor), read.signal)) {
+      session.push(row.envelope)
+    }
+    expect(serialized(session)).toEqual(serialized(records))
+    await runs.shutdown(1_000)
+
     const duplicate = store.appendRetainedEvent('session', event(2, prefix))
     expect(serialized([duplicate.envelope])).toEqual(serialized([records[1]!]))
     expect(() => store.appendRetainedEvent('session', event(2, prefix + 'conflict'))).toThrow(/conflicts/)
