@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The test files the commits GATE_BASE..HEAD reach, this BEELINK_GATE_SHARD's share of them, and with --run their run.
 // tangle-tools deploy/deploy-check runs `GATE_BASE=<proven base> pnpm run test:affected` in three Beelink gate shards
-// before a cli-bridge deploy rolls; a pass with nothing selected rolls.
+// before a cli-bridge deploy rolls. Every range includes trace contract conformance.
 //
 // Each changed file reaches the test files that vitest's own module graph (the walk `vitest related` does) finds
 // importing it, directly or through other modules. A module that names a reached file in a relative tsImport() or
@@ -48,7 +48,11 @@ for (const path of git('diff', '--name-only', '--no-renames', `${process.env.GAT
   if ((all = !found.length && !/\.md$|^docs\//u.test(path))) break
 }
 await vitest.close()
-const selected = (all ? tests : [...reaching].sort()).filter((file) => !readFileSync(file, 'utf8').includes('deploy-check: full run only'))
+// Conformance is mandatory even for an empty diff. Add the file once before assigning shards,
+// including when the import graph or a full run already selected it.
+const trace = 'tests/trace-emitter.test.ts'
+const affected = (all ? tests : [...reaching].sort()).filter((file) => !readFileSync(file, 'utf8').includes('deploy-check: full run only'))
+const selected = [...new Set([...affected, trace])]
 const [index, count] = (process.env.BEELINK_GATE_SHARD || '1/1').split('/').map(Number)
 const grants = 'tests/fs-jail-profile-git.integration.test.ts'
 const share = selected.map((file) => [statSync(file).size, file]).sort(([a], [b]) => b - a)
