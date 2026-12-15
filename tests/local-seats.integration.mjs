@@ -416,7 +416,11 @@ esac
 /** A fresh home, and the environment of a machine that has OpenCode and no other runner. */
 async function newMachine(context) {
   const root = await mkdtemp(join(tmpdir(), 'bridge-first-listing-'))
-  context.after(() => rm(root, { recursive: true, force: true }))
+  let bridge
+  context.after(async () => {
+    if (bridge && bridge.exitCode === null && bridge.signalCode === null) { bridge.kill('SIGKILL'); await once(bridge, 'exit') }
+    await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  })
   const home = join(root, 'home'), workspace = join(root, 'workspace'), trace = join(root, 'trace'), opencode = join(root, 'opencode-traced')
   // npm installed the Bridge, so its cache directory is in the home already; the plugin install adds nothing beside it.
   await Promise.all([mkdir(join(home, '.npm'), { recursive: true }), mkdir(workspace)])
@@ -436,23 +440,24 @@ exit $code
     const [event, id, ...args] = line.split(' ')
     return { event, id, args: args.join(' ') }
   })
-  return { workspace, env, lines, mark: (name) => appendFileSync(trace, `mark ${name}\n`) }
+  const launch = (port) => {
+    bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(port), BRIDGE_BACKENDS: 'claude,codex,opencode,pi' } })
+    let output = ''
+    bridge.stdout.on('data', (chunk) => { output += chunk })
+    bridge.stderr.on('data', (chunk) => { output += chunk })
+    return { bridge, output: () => output }
+  }
+  return { workspace, env, lines, launch, mark: (name) => appendFileSync(trace, `mark ${name}\n`) }
 }
 
 /** As Braid starts it: the `cli-bridge` command, these four backends, then `/health` until it answers. Resolves its URL. */
-async function startBridge(context, workspace, env) {
+async function startBridge(launch) {
   const port = await new Promise((accept) => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => accept(port)) }) })
-  const bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(port), BRIDGE_BACKENDS: 'claude,codex,opencode,pi' } })
-  let output = ''
-  bridge.stdout.on('data', (chunk) => { output += chunk })
-  bridge.stderr.on('data', (chunk) => { output += chunk })
-  context.after(async () => {
-    if (bridge.exitCode === null && bridge.signalCode === null) { bridge.kill('SIGKILL'); await once(bridge, 'exit') }
-  })
+  const { bridge, output } = launch(port)
   const url = `http://127.0.0.1:${port}`
   for (const deadline = Date.now() + 60_000; ;) {
-    assert.ok(bridge.exitCode === null && Date.now() < deadline, `the Bridge did not answer /health: ${output}`)
+    assert.ok(bridge.exitCode === null && Date.now() < deadline, `the Bridge did not answer /health: ${output()}`)
     if (await fetch(`${url}/health`).then((response) => response.ok, () => false)) break
     await pause(50)
   }
@@ -472,8 +477,8 @@ function rounds(lines) {
 test('a new machine\'s first listing is read at Bridge start in one round of OpenCode processes, and reused', {
   skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 180_000,
 }, async (context) => {
-  const { workspace, env, lines, mark } = await newMachine(context)
-  const url = await startBridge(context, workspace, env)
+  const { launch, lines, mark } = await newMachine(context)
+  const url = await startBridge(launch)
 
   // No client has asked for the listing yet.
   const isRead = ({ event, args }) => event === 'start' && args !== '--version'
@@ -525,8 +530,8 @@ test('a new machine\'s seat inventory reads OpenCode in one round', {
 test('a new machine\'s Bridge answers the seat inventory itself, from the listing\'s OpenCode reads', {
   skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 180_000,
 }, async (context) => {
-  const { workspace, env, lines, mark } = await newMachine(context)
-  const url = await startBridge(context, workspace, env)
+  const { workspace, env, launch, lines, mark } = await newMachine(context)
+  const url = await startBridge(launch)
   // A client's first run asks for both at once.
   const [models, seats] = await Promise.all([fetch(`${url}/v1/models`), fetch(`${url}/v1/seats`)])
   const [listing, body] = [await models.text(), await seats.text()]
@@ -552,20 +557,13 @@ test('a new machine\'s Bridge answers the seat inventory itself, from the listin
 test('a new machine\'s Bridge starts the listing\'s OpenCode reads before its server has loaded, and a start that fails leaves none running', {
   skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 120_000,
 }, async (context) => {
-  const { workspace, env, lines } = await newMachine(context)
+  const { launch, lines } = await newMachine(context)
   // Another listener holds the port, so this Bridge loads its server and fails where it would have begun to listen:
   // every OpenCode process in the trace started before then.
   const holder = createServer().listen(0, '127.0.0.1')
   await once(holder, 'listening')
   context.after(() => new Promise((closed) => holder.close(closed)))
-  const bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(holder.address().port), BRIDGE_BACKENDS: 'claude,codex,opencode,pi' } })
-  let output = ''
-  bridge.stdout.on('data', (chunk) => { output += chunk })
-  bridge.stderr.on('data', (chunk) => { output += chunk })
-  context.after(async () => {
-    if (bridge.exitCode === null && bridge.signalCode === null) { bridge.kill('SIGKILL'); await once(bridge, 'exit') }
-  })
+  const { bridge, output } = launch(holder.address().port)
   const [code] = await once(bridge, 'exit')
   const started = lines().filter(({ event }) => event === 'start')
   const running = (id) => { try { process.kill(Number(id), 0); return true } catch { return false } }
@@ -578,5 +576,5 @@ test('a new machine\'s Bridge starts the listing\'s OpenCode reads before its se
     // The reads share the host's cores with the server's load, so a host with fewer than eight starts none ahead.
     started: availableParallelism() >= 8 ? ['auth list --pure', 'debug config --pure', 'models', 'models --verbose --pure'] : [],
     stillRunning: [],
-  }, output)
+  }, output())
 })
