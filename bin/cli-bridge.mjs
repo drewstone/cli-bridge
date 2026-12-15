@@ -21,7 +21,20 @@ try {
       `${seat.harness}${seat.provider ? `/${seat.provider}` : ''}: ${seat.status} ` +
       `(${seat.authMode}${seat.credential === 'plan_key' ? ', plan key' : ''})${seat.fix ? `; run: ${seat.fix}` : ''}`).join('\n'))
   } else if (values.json) throw new Error('--json requires --seats or --retire-pools')
-  else await (await import('../index.mjs')).startServer()
+  else {
+    // The model listing's OpenCode reads take about as long as the server takes to load, so they start first and the
+    // listing's first read joins them (src/opencode-reads.ts). A start that fails stops them.
+    const { tsImport } = await import('tsx/esm/api')
+    const { startListingReads } = await tsImport('../src/opencode-reads.ts', import.meta.url)
+    const reads = new AbortController()
+    try {
+      startListingReads(reads.signal)
+      await (await import('../index.mjs')).startServer()
+    } catch (error) {
+      reads.abort()
+      throw error
+    }
+  }
 } catch (error) {
   const failure = { code: error.code ?? 'BRIDGE_START_FAILED', cause: error.message, fix: error.fix ?? 'cli-bridge --help' }
   if (process.argv.includes('--json')) console.log(JSON.stringify(failure))
