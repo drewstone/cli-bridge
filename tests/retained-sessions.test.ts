@@ -3806,7 +3806,7 @@ describe('retained Agent Interface sessions', () => {
     expect(backend.natives[0]!.prompts).toEqual(['first', 'second'])
   })
 
-  it('rejects a stale native boundary before dispatching another native turn', async () => {
+  it('rejects a native boundary the live session is not at before dispatching another native turn', async () => {
     const backend = new FakeNativeBackend()
     fixture = setup(backend)
     await fixture.app.request('/v1/sessions', { method: 'POST', body: JSON.stringify({ id: 'native-stale', model: 'pi/test' }) })
@@ -3826,10 +3826,11 @@ describe('retained Agent Interface sessions', () => {
       body: nativeContinuationBody(input),
     })
     expect(response.status).toBe(409)
+    // The refusal names where the live session is, observed for this check.
     expect(await json(response)).toMatchObject({
       acknowledgement: {
         status: 'boundary_mismatch',
-        actualBoundary: current,
+        actualBoundary: { ...current, observedAt: expect.any(String) },
       },
     })
     expect(backend.natives[0]!.prompts).toEqual(['first'])

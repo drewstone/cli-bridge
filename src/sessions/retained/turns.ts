@@ -19,12 +19,17 @@ import {
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../../backends/registry.js'
 import type { ChatRequest, NativeSession } from '../../backends/types.js'
-import { RunAdmissionClosedError, RunIdentityConflictError, type RunRegistry } from '../../runs/registry.js'
+import { RunAdmissionClosedError, RunIdentityConflictError, type Run, type RunRegistry } from '../../runs/registry.js'
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { admittedTurnInteractions, isNativeBackend } from './capabilities.js'
 import { nativeTurnOptions } from './turn-options.js'
-import { assertRetainedBoundaryMatches, verifyRetainedBoundary } from './context-boundary.js'
+import {
+  retainedBoundaryBinding,
+  staleBoundaryExpectation,
+  verifyRetainedBoundary,
+  type RetainedBoundaryBinding,
+} from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
 import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
 import { renderTurnInput, type RetainedTurnInput } from './schema.js'
@@ -212,7 +217,7 @@ export class RetainedTurnRunner {
         'invalid_state',
       )
     }
-    if (options.expectedContextBoundary) assertRetainedBoundaryMatches(retained, options.expectedContextBoundary)
+    const binding = options.expectedContextBoundary && retainedBoundaryBinding(retained, options.expectedContextBoundary)
     const prompt = renderTurnInput(input)
     const config = this.requestConfig(retained, input)
     if (config.execution?.kind === 'sandbox') {
@@ -323,20 +328,8 @@ export class RetainedTurnRunner {
       )
     }
     const existingNative = existingControl?.session ?? null
-    if (existingControl && existingNative) {
-      const inspected = await existingControl.run.inspectNativeControl(existingNative, async (native) => {
-        const proof = await verifyRetainedBoundary(native, retained, runId, {
-          provider: providerName,
-          environmentId,
-          executionId,
-          requestDigest,
-        })
-        options.onBoundaryVerified?.(proof)
-      })
-      if (!inspected) {
-        throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
-      }
-    }
+    await verifyLiveBoundary(existingControl, retained, runId,
+      { provider: providerName, environmentId, executionId, requestDigest }, binding, options.onBoundaryVerified)
     let claim: ReturnType<RunRegistry['claim']>
     try {
       claim = this.runs.claim(runId, requestDigest, {
@@ -865,4 +858,29 @@ type InteractionPolicy = NonNullable<RetainedTurnInput['interaction_policy']>
 
 function sessionInteractionPolicy(value: unknown): InteractionPolicy {
   return value === 'unattended-allow' || value === 'unattended-deny' ? value : 'interactive'
+}
+
+/**
+ * Before a turn reuses the live native session, prove that session is at the boundary the caller expects: the
+ * durable one, or another boundary of the same run that the caller named (retainedBoundaryBinding). Only the live
+ * session can confirm a boundary the durable record does not hold.
+ */
+async function verifyLiveBoundary(
+  control: { run: Run; session: NativeSession } | null,
+  retained: RetainedSessionRecord,
+  runId: string,
+  current: { provider: string; environmentId: string; executionId: string; requestDigest: string },
+  binding: RetainedBoundaryBinding | undefined,
+  onBoundaryVerified: ((proof: NativeContextBoundaryProof) => void) | undefined,
+): Promise<void> {
+  if (!control) {
+    if (binding?.named) throw staleBoundaryExpectation(binding.durable)
+    return
+  }
+  const inspected = await control.run.inspectNativeControl(control.session, async (native) => {
+    onBoundaryVerified?.(await verifyRetainedBoundary(native, retained, runId, current, binding?.named))
+  })
+  if (!inspected) {
+    throw new RetainedSessionError('native session ownership changed before continuation', 409, 'invalid_state')
+  }
 }
