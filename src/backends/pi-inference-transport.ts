@@ -976,9 +976,16 @@ export async function startScopedInferenceProxy(resolved: ScopedInferenceTarget)
     inFlightRequests: 0,
   }
   const compressedInspectionBudget: CompressedInspectionBudget = { active: 0 }
+  const active = new Map<AbortController, Promise<void>>()
+  let closing: Promise<void> | undefined
   const server = createServer((request, response) => {
+    if (closing) {
+      response.destroy()
+      return
+    }
     traffic.requests += 1
-    void forwardRequest(
+    const abort = new AbortController()
+    const exchange = forwardRequest(
       request,
       response,
       resolved,
@@ -986,7 +993,9 @@ export async function startScopedInferenceProxy(resolved: ScopedInferenceTarget)
       providerDispatchMarker,
       traffic,
       compressedInspectionBudget,
-    )
+      abort,
+    ).finally(() => active.delete(abort))
+    active.set(abort, exchange)
   })
   server.on('clientError', (_error, socket) => socket.destroy())
 
@@ -997,18 +1006,19 @@ export async function startScopedInferenceProxy(resolved: ScopedInferenceTarget)
     throw new BackendError('backend pi isolated inference proxy did not expose a TCP address', 'not_configured')
   }
 
-  let closed = false
+  // Closing sockets alone returns before waiting sends and streaming leases have settled.
+  async function stop(): Promise<void> {
+    const stopped = closeServer(server)
+    for (const request of active.keys()) request.abort()
+    server.closeAllConnections()
+    await Promise.all([stopped, ...active.values()])
+  }
   return {
     localBaseUrl: `http://127.0.0.1:${address.port}`,
     scopedApiKey,
     providerDispatchMarker,
     traffic: () => ({ ...traffic }),
-    close: async () => {
-      if (closed) return
-      closed = true
-      server.closeAllConnections()
-      await closeServer(server)
-    },
+    close: () => closing ??= stop(),
   }
 }
 
@@ -1020,6 +1030,7 @@ async function forwardRequest(
   providerDispatchMarker: string,
   traffic: PiInferenceTrafficSnapshot,
   compressedInspectionBudget: CompressedInspectionBudget,
+  abort: AbortController,
 ): Promise<void> {
   if (!request.socket.remoteAddress || !isLoopbackAddress(request.socket.remoteAddress)) {
     traffic.rejectedRequests += 1
@@ -1050,7 +1061,6 @@ async function forwardRequest(
     return
   }
 
-  const abort = new AbortController()
   const abortClientRequest = (): void => abort.abort()
   request.once('aborted', abortClientRequest)
   response.once('close', () => {
@@ -1201,7 +1211,7 @@ async function forwardRequest(
     } catch (error) {
       traffic.rejectedRequests += 1
       await admission?.finish?.(false)
-      if (error instanceof RetryLater) {
+      if (error instanceof RetryLater && !response.destroyed) {
         response.setHeader('retry-after', error.seconds)
         writeProxyError(response, 429, error.message)
       } else {

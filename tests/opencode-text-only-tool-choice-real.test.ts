@@ -435,6 +435,22 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
         await parallel.text()
         expect(forKey(key)).toHaveLength(5)
       } finally { await streaming.body?.cancel() }
+
+      // Two embedded Bridges may also share a PID. Neither may leave work running after close.
+      const sibling = await startScopedInferenceProxy(target)
+      try {
+        await (await post(local, 'Rate-limit this request.')).text()
+        const probe = await post(local, 'Keep this probe streaming.')
+        const waiting = post(sibling, 'Close while queued.').catch(() => undefined)
+        await expect.poll(() => sibling.traffic().requests).toBe(1)
+        await Promise.all([sibling.close(), sibling.close()])
+        await waiting
+        expect(sibling.traffic()).toMatchObject({ rejectedRequests: 1, generationRequests: 0 })
+        await local.close()
+        expect(local.traffic().inFlightRequests).toBe(0)
+        await probe.body?.cancel().catch(() => {})
+        expect(forKey(key)).toHaveLength(7)
+      } finally { await sibling.close() }
     } finally {
       if (!child.killed) child.kill()
       await Promise.all([exited, local.close(), other.close()])
