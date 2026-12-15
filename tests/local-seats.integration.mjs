@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
@@ -515,4 +515,36 @@ test('a new machine\'s seat inventory reads OpenCode in one round', {
   assert.deepEqual(JSON.parse(stdout).filter((seat) => seat.harness === 'opencode').map(({ provider, status, authMode, defaultModel }) => ({ provider, status, authMode, defaultModel })),
     [{ provider: 'opencode', status: 'authenticated', authMode: 'free', defaultModel: 'opencode/big-pickle' }])
   assert.deepEqual(rounds(lines()), { reads: ['auth list --pure', 'debug config --pure', 'models --verbose --pure'], startedAfterAnotherEnded: [] })
+})
+
+test('a new machine\'s Bridge starts the listing\'s OpenCode reads before its server has loaded, and a start that fails leaves none running', {
+  skip: realOpencode ? false : 'needs the real OpenCode CLI (OPENCODE_BIN)', timeout: 120_000,
+}, async (context) => {
+  const { workspace, env, lines } = await newMachine(context)
+  // Another listener holds the port, so this Bridge loads its server and fails where it would have begun to listen:
+  // every OpenCode process in the trace started before then.
+  const holder = createServer().listen(0, '127.0.0.1')
+  await once(holder, 'listening')
+  context.after(() => new Promise((closed) => holder.close(closed)))
+  const bridge = spawn(process.execPath, [resolve('bin/cli-bridge.mjs')], { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env, BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: String(holder.address().port), BRIDGE_BACKENDS: 'claude,codex,opencode,pi' } })
+  let output = ''
+  bridge.stdout.on('data', (chunk) => { output += chunk })
+  bridge.stderr.on('data', (chunk) => { output += chunk })
+  context.after(async () => {
+    if (bridge.exitCode === null && bridge.signalCode === null) { bridge.kill('SIGKILL'); await once(bridge, 'exit') }
+  })
+  const [code] = await once(bridge, 'exit')
+  const started = lines().filter(({ event }) => event === 'start')
+  const running = (id) => { try { process.kill(Number(id), 0); return true } catch { return false } }
+  assert.deepEqual({
+    code,
+    started: started.map(({ args }) => args).sort(),
+    stillRunning: started.filter(({ id }) => running(id)).map(({ args }) => args),
+  }, {
+    code: 1,
+    // The reads share the host's cores with the server's load, so a host with fewer than eight starts none ahead.
+    started: availableParallelism() >= 8 ? ['auth list --pure', 'debug config --pure', 'models', 'models --verbose --pure'] : [],
+    stillRunning: [],
+  }, output)
 })
