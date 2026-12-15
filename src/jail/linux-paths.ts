@@ -72,6 +72,9 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
     add(root, true)
     if (resolver && resolver !== '/etc/resolv.conf') add(resolver)
     const env = jailEnv(root)
+    // A denied CONNECT can keep npm rebuilding sockets after a command times out.
+    // Cache misses must fail locally. Profile provisioning and external checks run outside this home.
+    if (spec.offlineTools) env.npm_config_offline = 'true'
     if (config.global) env.GIT_CONFIG_GLOBAL = config.global
     for (const { source, destination } of resolvedAuthSources) {
       if (source.mode === 'read-only') add(source.source, false, destination)

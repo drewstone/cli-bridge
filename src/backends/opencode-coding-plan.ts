@@ -2,7 +2,7 @@ import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { configuredJailBackend } from '../config.js'
 import { selectJailBackend } from '../jail/index.js'
-import { resolveJailRoot } from '../jail/types.js'
+import { OFFLINE_SHELL, resolveJailRoot } from '../jail/types.js'
 import { nativeJson, nativeObject } from '../lib/native-state.js'
 import { openCodeDataHome, OPENCODE_NATIVE_AUTH_STORE, readOpenCodeNativeAuth } from '../lib/opencode-native-auth.js'
 import { OPENCODE_ZAI_PLAN_ENDPOINT, OPENCODE_ZAI_PLAN_PROVIDER } from '../opencode-native-catalog.mjs'
@@ -62,6 +62,7 @@ export async function openCodeCodingPlanLaunch(req: ChatRequest, model: string |
     maxRequestBytes: DEFAULT_PI_INFERENCE_MAX_REQUEST_BYTES })
   try {
     const config = nativeJson(env.OPENCODE_CONFIG_CONTENT ?? '{}')
+    if (spec.offlineTools?.isolateShell && jail.networkCapability === 'namespace') config.shell = OFFLINE_SHELL
     const provider = nativeObject(config.provider)
     const pinned = nativeObject(provider[OPENCODE_ZAI_PLAN_PROVIDER])
     config.provider = { [OPENCODE_ZAI_PLAN_PROVIDER]: { ...pinned,

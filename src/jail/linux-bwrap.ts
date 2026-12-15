@@ -1,9 +1,10 @@
 /** Linux namespace jail. The shared path policy owns filesystem grants. */
 import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { hookMounts } from './linux-hook-mounts.js'
 import { prepareEgress } from './egress.js'
 import { prepareLinuxPaths, whichPath } from './linux-paths.js'
-import type { JailBackend, JailSpec, JailWrap } from './types.js'
+import { OFFLINE_SHELL, type JailBackend, type JailSpec, type JailWrap } from './types.js'
 export { toolchainReadPaths, isSafeReadPath } from './linux-paths.js'
 const BWRAP_BIN = 'bwrap'
 
@@ -28,6 +29,10 @@ export class LinuxBwrapJail implements JailBackend {
       }
       for (const [alias, target] of mounts.links) argv.push('--symlink', target, alias)
       argv.push(...egress.bwrapArgs)
+      if (spec.offlineTools?.isolateShell) {
+        const shell = fileURLToPath(new URL('./command-shell.sh', import.meta.url))
+        argv.push('--ro-bind', shell, OFFLINE_SHELL, '--setenv', 'SHELL', OFFLINE_SHELL)
+      }
       for (const [key, value] of Object.entries({ ...egress.env, ...policy.env })) argv.push('--setenv', key, value)
       argv.push('--chdir', spec.projectDir, '--die-with-parent', ...egress.prefix, bin, ...args)
       const activeEgress = egress
