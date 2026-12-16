@@ -41,8 +41,8 @@ export const LISTING_READS_AHEAD_CORES = 8
  * a Sandbox's 13 routes took 33.7 s, past a first-run client's 10 s discovery bound. A read that timed out, was aborted
  * or did not start is not kept.
  *
- * The share is the process's, not this module's. The server is loaded through tsx, which gives each import its own copy
- * of every module, so the copy the `cli-bridge` command started reads from is not the copy the listing asks.
+ * The share is the process's, not this module's. A source run loads the server through tsx, which gives each import its
+ * own copy of every module, so the copy the `cli-bridge` command started reads from is not the copy the listing asks.
  */
 type SharedReads = Map<string, { at: number; result: Promise<NativeStatus> }>
 const SHARED_READS = Symbol.for('@tangle-network/cli-bridge/opencode-reads')

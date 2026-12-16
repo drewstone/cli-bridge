@@ -9,7 +9,7 @@
     "./native-seats": { "types": "./types/local-seats.d.ts", "import": "./native-seats.mjs" },
     "./opencode-native-catalog": { "types": "./src/opencode-native-catalog.d.mts", "import": "./src/opencode-native-catalog.mjs" }
   },
-  "files": ["index.mjs", "native-seats.mjs", "bin", "src", "types/package.d.ts", "types/config.d.ts", "types/server-options.d.ts", "types/local-seats.d.ts", "types/local-models.d.ts", "types/model-entry.d.ts", "profiles", "docker", "pnpm-lock.yaml", "README.md", "LICENSE"],
+  "files": ["index.mjs", "native-seats.mjs", "load-module.mjs", "bin", "dist", "src", "types/package.d.ts", "types/config.d.ts", "types/server-options.d.ts", "types/local-seats.d.ts", "types/local-models.d.ts", "types/model-entry.d.ts", "profiles", "docker", "pnpm-lock.yaml", "README.md", "LICENSE"],
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/drewstone/cli-bridge.git" },
   "publishConfig": { "access": "public" },
@@ -20,7 +20,8 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
-    "build": "tsc --project tsconfig.package.json && node scripts/package-types.mjs",
+    "build": "node scripts/build.mjs",
+    "build:types": "tsc --project tsconfig.package.json && node scripts/package-types.mjs",
     "test:package": "node --test tests/package.integration.mjs",
     "conformance:matrix": "tsx tests/conformance/harness-matrix.ts",
     "test:seats": "node --test tests/local-seats.integration.mjs",
@@ -44,15 +45,19 @@
     "@tangle-network/agent-trace-contract": "^2.1.0",
     "@tangle-network/harness-sessions": "1.0.24",
     "@tangle-network/hub-sdk": "^1.0.5",
-    "better-sqlite3": "^13.0.3",
     "hono": "^4.13.14",
-    "zod": "^4.6.7",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
     "tsx": "^4.23.15"
+  },
+  "peerDependenciesMeta": {
+    "tsx": { "optional": true }
   },
   "devDependencies": {
     "@openai/codex": "0.172.0",
-    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.5",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5"
   }

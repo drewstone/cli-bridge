@@ -11,7 +11,6 @@
  * count + last_used drive LRU cleanup in the maintainer task.
  */
 
-import Database from 'better-sqlite3'
 import { chmodSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import type {
@@ -37,6 +36,7 @@ import {
 import { PART_BLOCK_COLUMNS, RetainedPartText } from './retained/part-text.js'
 import { parseSafeRetainedMetadata } from './retained/contract.js'
 import { sanitizeLegacySessionMetadata } from './legacy-metadata.js'
+import { Database } from './sqlite.js'
 
 export { parseSafeRetainedMetadata } from './retained/contract.js'
 
@@ -351,7 +351,7 @@ export function clampRetainedStrings(value: unknown): unknown {
 }
 
 export class SessionStore implements RetainedInteractionPersistence {
-  private db: Database.Database
+  private db: Database
   private readonly partText!: RetainedPartText
   private readonly databasePath: string
   private readonly executionLanes = new Map<string, SessionExecutionLane>()

@@ -18,11 +18,12 @@ Supported backends:
 Personal productivity tool. Single-user by default. Loopback-only by default. No ambition to be a shared proxy.
 
 Install the published package with `npm install --global @tangle-network/cli-bridge`.
-To run a specific reviewed commit instead, install its source tarball with
-`npm install https://github.com/drewstone/cli-bridge/archive/<commit>.tar.gz`.
-The unscoped npm package `cli-bridge` belongs to another project. The package
-includes the existing TypeScript server and its runtime loader, so it needs no
-repository build or development dependencies. The `cli-bridge` command starts the normal server.
+The unscoped npm package `cli-bridge` belongs to another project. A packed release carries the server compiled to
+JavaScript in `dist/` (`pnpm build` writes it) and starts from it, with no TypeScript compiler and no native addon
+installed. The `cli-bridge` command starts the normal server.
+A commit's source tarball (`https://github.com/drewstone/cli-bridge/archive/<commit>.tar.gz`) or a checkout has no
+`dist/`. It runs the TypeScript source through `tsx`, an optional peer dependency the installing project provides,
+until `pnpm build` writes `dist/`.
 
 With `BRIDGE_BACKENDS` unset, `cli-bridge` serves the runners you are signed in to: it reads each installed runner's
 own login state (the facts `cli-bridge --seats` prints, no model turn), names the ones it chose on its first line and

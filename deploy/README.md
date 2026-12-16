@@ -61,7 +61,7 @@ sudo mkdir -p /srv/cli-bridge
 sudo chown $USER:$USER /srv/cli-bridge
 git clone https://github.com/drewstone/cli-bridge.git /srv/cli-bridge
 cd /srv/cli-bridge
-pnpm install --prod
+pnpm install
 cp .env.example .env
 # edit .env
 
@@ -106,10 +106,6 @@ sudo systemctl restart cli-bridge@$USER
 - **Claude Code auth expires periodically.** If `/health` reports the
   Claude backend as `error` after weeks of uptime, re-run `claude /login`
   on the host. The container picks up the new token on next call.
-- **better-sqlite3 native binding.** First `pnpm install` must build it;
-  if your host's glibc differs from the image's, the Docker build
-  rebuilds in-container. No action needed unless you see
-  `Could not locate the bindings file` in logs.
 - **OAuth and headless hosts.** If the box has no browser, do `claude
   /login` from a laptop, then rsync `~/.claude` to the host. The token
   is portable across machines as long as the OS type matches.

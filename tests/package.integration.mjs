@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -41,6 +42,9 @@ test('packed production install embeds isolated HTTP services and runs the exist
   await mkdir(source)
   await command('git', ['archive', '--format=tar', '--output', join(root, 'source.tar'), 'HEAD'], repo)
   await command('tar', ['-xf', join(root, 'source.tar'), '-C', source], repo)
+  // The pack carries the compiled tree, built from this commit with the repository's compiler.
+  await symlink(join(repo, 'node_modules'), join(source, 'node_modules'))
+  await command(process.execPath, ['scripts/build.mjs'], source)
   const packed = JSON.parse((await command(npm, ['pack', '--ignore-scripts', '--json', '--pack-destination', root], source)).stdout)[0]
   await writeFile(join(root, 'package.json'), '{"private":true,"type":"module"}\n')
   await command(npm, ['install', '--omit=dev', '--no-audit', '--no-fund', '--package-lock=false', join(root, packed.filename)], root)
@@ -48,8 +52,14 @@ test('packed production install embeds isolated HTTP services and runs the exist
   assert.equal(packed.name, '@tangle-network/cli-bridge')
   assert.equal(manifest.repository.url, 'git+https://github.com/drewstone/cli-bridge.git', 'npm provenance binds this exact repository')
   assert.ok(packed.files.some((file) => file.path === manifest.bin['cli-bridge'].replace(/^\.\//, '')), 'the binary ships in the tarball')
-  assert.ok(manifest.dependencies.tsx, 'the existing loader must be installed in production')
-  assert.equal(manifest.devDependencies?.tsx, undefined)
+  for (const file of ['dist/server.js', 'dist/local-seats.js', 'dist/opencode-reads.js', 'dist/sessions/durable-writer-worker.js',
+    'dist/runtime/single-instance.js', 'dist/interactive/pty-host.py', 'dist/backends/opencode-serve-socket.mjs']) {
+    assert.ok(packed.files.some((entry) => entry.path === file), `${file} ships in the tarball`)
+  }
+  // A packed install starts from compiled JavaScript: no TypeScript compiler, and no native SQLite addon, is installed.
+  for (const name of ['tsx', 'esbuild', '@esbuild', 'better-sqlite3']) {
+    assert.equal(existsSync(join(root, 'node_modules', name)), false, `${name} is not installed with the package`)
+  }
   await writeFile(join(root, 'consumer.mts'), `
     import { loadConfig, localBackends, startServer, listLocalModels, type LocalModelOptions, type ModelEntry, type BridgeServer } from '@tangle-network/cli-bridge';
     import { detectLocalSeats, type LocalSeat } from '@tangle-network/cli-bridge/native-seats';
@@ -208,6 +218,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     env: { ...process.env, PACKAGE_NATIVE_CODEX: join(repo, 'node_modules/.bin/codex') },
   })
   assert.equal(embedded.stdout.trim(), 'packed embedding PASS')
+  // node:sqlite's load-time experimental warning would print into every embedding application's stderr on Node 22.
+  assert.doesNotMatch(embedded.stderr, /SQLite is an experimental feature/u)
 
   const listener = createServer()
   listener.listen(0, '127.0.0.1')

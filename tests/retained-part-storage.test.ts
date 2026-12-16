@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import Database from 'better-sqlite3'
+import { Database } from '../src/sessions/sqlite.js'
 import { expect, it } from 'vitest'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 import { opencodeNativeCapabilities } from '../src/backends/opencode-native-start.js'
@@ -64,7 +64,7 @@ it('replays exact legacy and incrementally stored events after restart, interlea
     }
     const key = ['session', 'first', RETAINED_EVENT_PAGE_SIZE + 1]
     const where = 'WHERE session_id=? AND run_id=? AND sequence=?'
-    const saved = sql.prepare('SELECT event_json FROM retained_events ' + where).pluck().get(...key)
+    const saved = (sql.prepare('SELECT event_json FROM retained_events ' + where).get(...key) as { event_json: string }).event_json
     const replace = sql.prepare('UPDATE retained_events SET event_json=? ' + where)
     replace.run('{', ...key)
     await expect(consume(0)).rejects.toThrow(SyntaxError)
