@@ -655,7 +655,8 @@ if(process.argv.includes('--version')){console.log('fixture 1.0.0');process.exit
   const denied=await new Promise((resolve,reject)=>require('node:http').get(other,r=>{r.resume();reject(new Error('borrowed first claim'))}).on('error',e=>resolve(e.code)));
   require('node:assert/strict').equal(denied,'EACCES');fs.writeFileSync('second-denied',denied);
  }
- fs.writeFileSync(tag+'host-service-url',url);fs.writeFileSync(tag+'host-service-ready',String(result.status));
+ fs.writeFileSync(tag+'host-service-url',url);
+ const ready=tag+'host-service-ready';fs.writeFileSync(ready+'.tmp',String(result.status));fs.renameSync(ready+'.tmp',ready);
  if(process.argv.at(-1).includes('hold-service'))while(!fs.existsSync(tag+'host-service-release'))await new Promise(r=>setTimeout(r,20));
  const id=require('node:crypto').randomUUID();
  for(const event of [{type:'thread.started',thread_id:id},{type:'item.completed',item:{type:'agent_message',text:result.status+' '+text}},{type:'turn.completed',usage:{input_tokens:0,output_tokens:0}}])console.log(JSON.stringify(event));
