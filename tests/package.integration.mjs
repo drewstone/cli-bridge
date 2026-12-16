@@ -218,6 +218,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     env: { ...process.env, PACKAGE_NATIVE_CODEX: join(repo, 'node_modules/.bin/codex') },
   })
   assert.equal(embedded.stdout.trim(), 'packed embedding PASS')
+  // node:sqlite's load-time experimental warning would print into every embedding application's stderr on Node 22.
+  assert.doesNotMatch(embedded.stderr, /SQLite is an experimental feature/u)
 
   const listener = createServer()
   listener.listen(0, '127.0.0.1')

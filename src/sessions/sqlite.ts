@@ -4,7 +4,26 @@
  * body throws) and better-sqlite3's 5 s busy timeout, which the durable writer's second connection to the same file
  * waits on. The store is unencrypted, so the built-in module replaces a 28 MB native addon with nothing to install.
  */
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync as Connection } from 'node:sqlite'
+
+/**
+ * Node 22 prints "SQLite is an experimental feature" once, when node:sqlite first loads, into the stderr of the Bridge
+ * and of every application that embeds it. The store uses only its settled surface, so that one warning is withheld
+ * while the module loads; every other warning still prints.
+ */
+function loadDatabaseSync(): typeof Connection {
+  const emitWarning = process.emitWarning
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    if (typeof warning === 'string' && warning.startsWith('SQLite is an experimental feature')) return
+    Reflect.apply(emitWarning, process, [warning, ...rest])
+  }) as typeof process.emitWarning
+  try {
+    return (process.getBuiltinModule('node:sqlite') as unknown as typeof import('node:sqlite')).DatabaseSync
+  } finally {
+    process.emitWarning = emitWarning
+  }
+}
+const DatabaseSync = loadDatabaseSync()
 
 /** A prepared statement. Rows are `unknown` until a caller states their columns, as better-sqlite3's types have them. */
 export interface Statement {
@@ -16,7 +35,7 @@ export interface Statement {
 export type Transaction<A extends unknown[], R> = ((...args: A) => R) & { immediate: (...args: A) => R }
 
 export class Database {
-  private readonly connection: DatabaseSync
+  private readonly connection: Connection
   private depth = 0
   open = true
 
