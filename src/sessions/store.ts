@@ -34,7 +34,7 @@ import {
   type StoredInteractionOperation,
 } from './retained/interaction-store.js'
 import { PART_BLOCK_COLUMNS, RetainedPartText } from './retained/part-text.js'
-import { createProbeRecordSchema, PROBE_RECORD_COLUMNS, ProbeRecords } from './probe-records.js'
+import { ProbeRecords } from './probe-records.js'
 import { parseSafeRetainedMetadata } from './retained/contract.js'
 import { sanitizeLegacySessionMetadata } from './legacy-metadata.js'
 import { Database } from './sqlite.js'
@@ -262,7 +262,6 @@ const EXPECTED_SESSION_SCHEMA: Record<string, ExpectedColumn[]> = {
     { name: 'context_boundary_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
   ],
   retained_part_blocks: PART_BLOCK_COLUMNS,
-  backend_probes: PROBE_RECORD_COLUMNS,
   retained_events: [
     { name: 'session_id', type: 'TEXT', notnull: 1, defaultValue: null, pk: 1 },
     { name: 'session_sequence', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 2 },
@@ -465,7 +464,6 @@ export class SessionStore implements RetainedInteractionPersistence {
       this.migrateReleasedInteractionOperations()
       createInteractionOperationSchema(this.db)
       this.migrateRetainedRunCoordinates()
-      createProbeRecordSchema(this.db)
       this.interactionLedger = new RetainedInteractionLedger(this.db)
       this.partText = new RetainedPartText(this.db)
       this.assertRetainedSchema()
@@ -1305,10 +1303,10 @@ export class SessionStore implements RetainedInteractionPersistence {
     return null
   }
 
-  /** Backend readiness verdicts, on a connection of their own (see ProbeRecords). */
+  /** Backend readiness verdicts, in their own file beside the sessions (see ProbeRecords). */
   probeRecords(): ProbeRecords {
     if (!this.db.open) throw new Error('the session store is closed')
-    return this.probes ??= new ProbeRecords(this.databasePath)
+    return this.probes ??= new ProbeRecords(join(dirname(this.databasePath), 'probes.sqlite'))
   }
 
   close(): void {

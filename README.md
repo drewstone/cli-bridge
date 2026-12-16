@@ -1277,9 +1277,10 @@ The value is `null` when systemd scopes are unavailable, because spawns then run
 `BRIDGE_HEALTH_READY_CACHE_TTL_MS` optionally caches successful backend readiness probes for the
 specified number of milliseconds. It defaults to `0`, so readiness is rechecked on every request.
 Use a short interval only when repeated cold-start probes exceed the caller's admission deadline;
-failures are never cached. A cached verdict is also kept in the session store's `backend_probes`
-table, so a Bridge restarted on the same data directory inside the interval reuses it instead of
-running `--version` again. A cached verdict answers only for the binary file it measured.
+failures are never cached. A cached verdict is also kept in `probes.sqlite` in the Bridge's data
+directory, beside the session store, so a Bridge restarted on the same data directory inside the
+interval reuses it instead of running `--version` again. A cached verdict answers only for the
+binary file it measured. An older Bridge ignores that file.
 
 **A slot is held per live SESSION on a retained backend, not per turn.**
 For `pi`, the RPC child holds its slot from spawn to session termination, including the idle time between turns.

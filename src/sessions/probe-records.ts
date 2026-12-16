@@ -1,41 +1,43 @@
+import { chmodSync, existsSync } from 'node:fs'
 import { Database, type Statement } from './sqlite.js'
 
 /**
- * Successful backend readiness probes, kept in the session store so a Bridge that restarts inside the readiness TTL
- * (`BRIDGE_HEALTH_READY_CACHE_TTL_MS`) reuses the version its predecessor read instead of starting `<bin> --version`
- * again. A row is a cache entry: failures are never written, and a row older than the TTL is never read.
- */
-export const PROBE_RECORD_COLUMNS = [
-  { name: 'probe_key', type: 'TEXT', notnull: 1, defaultValue: null, pk: 1 },
-  { name: 'health_json', type: 'TEXT', notnull: 1, defaultValue: null, pk: 0 },
-  { name: 'probed_at', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 0 },
-]
-
-export function createProbeRecordSchema(db: Pick<Database, 'exec'>): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS backend_probes (
-    probe_key TEXT NOT NULL PRIMARY KEY, health_json TEXT NOT NULL, probed_at INTEGER NOT NULL
-  ) WITHOUT ROWID`)
-}
-
-/**
- * Its own connection to the store's file, so a probe never waits on another writer and never pays a FULL commit: the
- * main thread answers `/health`, and a durable writer holding the write lock would otherwise stall it for the 5 s busy
- * timeout. A write that finds the file locked is skipped; WAL readers do not wait for writers.
+ * Successful backend readiness probes, kept in the session store's data directory so a Bridge that restarts inside the
+ * readiness TTL (`BRIDGE_HEALTH_READY_CACHE_TTL_MS`) reuses the version its predecessor read instead of starting
+ * `<bin> --version` again. A row is a cache entry: failures are never written, and a row older than the TTL is never
+ * read.
+ *
+ * The rows live in `probes.sqlite`, not in `sessions.sqlite`. Every Bridge refuses a sessions database whose tables it
+ * does not know, so a table added there for a cache would stop an older Bridge from opening the same data directory
+ * after a rollback; an older Bridge ignores this file. Its own file also means a probe never waits on the durable
+ * writer's lock or pays the sessions database's FULL commit on the main thread, which answers `/health`. A write that
+ * finds the file locked is skipped.
  */
 export class ProbeRecords {
   private readonly db: Database
-  private readonly select: Statement
-  private readonly upsert: Statement
-  private readonly retire: Statement
+  private readonly select!: Statement
+  private readonly upsert!: Statement
+  private readonly retire!: Statement
 
-  constructor(path: string) {
+  constructor(private readonly path: string) {
     this.db = new Database(path)
-    this.db.pragma('busy_timeout = 0')
-    this.db.pragma('synchronous = NORMAL')
-    this.select = this.db.prepare('SELECT health_json, probed_at FROM backend_probes WHERE probe_key = ? AND probed_at > ?')
-    this.upsert = this.db.prepare('INSERT INTO backend_probes (probe_key, health_json, probed_at) VALUES (?, ?, ?) ' +
-      'ON CONFLICT (probe_key) DO UPDATE SET health_json = excluded.health_json, probed_at = excluded.probed_at')
-    this.retire = this.db.prepare('DELETE FROM backend_probes WHERE probed_at <= ?')
+    try {
+      this.restrict()
+      this.db.pragma('busy_timeout = 0')
+      this.db.pragma('journal_mode = WAL')
+      this.db.pragma('synchronous = NORMAL')
+      this.db.exec(`CREATE TABLE IF NOT EXISTS backend_probes (
+        probe_key TEXT NOT NULL PRIMARY KEY, health_json TEXT NOT NULL, probed_at INTEGER NOT NULL
+      ) WITHOUT ROWID`)
+      this.restrict()
+      this.select = this.db.prepare('SELECT health_json, probed_at FROM backend_probes WHERE probe_key = ? AND probed_at > ?')
+      this.upsert = this.db.prepare('INSERT INTO backend_probes (probe_key, health_json, probed_at) VALUES (?, ?, ?) ' +
+        'ON CONFLICT (probe_key) DO UPDATE SET health_json = excluded.health_json, probed_at = excluded.probed_at')
+      this.retire = this.db.prepare('DELETE FROM backend_probes WHERE probed_at <= ?')
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   /** The stored verdict for `key` measured after `since`, if any. */
@@ -60,5 +62,9 @@ export class ProbeRecords {
 
   close(): void {
     if (this.db.open) this.db.close()
+  }
+
+  private restrict(): void {
+    for (const file of [this.path, `${this.path}-wal`, `${this.path}-shm`]) if (existsSync(file)) chmodSync(file, 0o600)
   }
 }

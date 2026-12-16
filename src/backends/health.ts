@@ -15,9 +15,9 @@ const DEFAULT_READY_CACHE_TTL_MS = 0
 
 /**
  * Readiness is opt-in cached because a successful probe is safe to reuse only for a short operator-selected interval
- * (`BRIDGE_HEALTH_READY_CACHE_TTL_MS`). Failures are never cached. A Bridge keeps the cache in its session store's
- * `backend_probes` (src/sessions/probe-records.ts), so a restart inside the interval reuses its predecessor's
- * versions; a probe outside any Bridge keeps it in memory.
+ * (`BRIDGE_HEALTH_READY_CACHE_TTL_MS`). Failures are never cached. A Bridge keeps the cache beside its session store,
+ * in its data directory's `probes.sqlite` (src/sessions/probe-records.ts), so a restart inside the interval reuses its
+ * predecessor's versions; a probe outside any Bridge keeps it in memory.
  */
 export interface ProbeRecordPort {
   read(key: string, since: number): { health: unknown; probedAt: number } | undefined
