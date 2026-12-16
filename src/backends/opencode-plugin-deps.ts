@@ -10,10 +10,9 @@
  * npm, the same package.json, package-lock.json and node_modules OpenCode writes there itself, and points each turn's
  * private config directory at that install. OpenCode skips a directory whose node_modules exists and whose lock
  * holds every declared dependency (opencode core/src/npm.ts, `Npm.install`), so it installs nothing, and a profile's
- * own plugin that imports `@opencode-ai/plugin` still resolves through the link. Any failure leaves both directories
- * as they were, and OpenCode installs as before.
+ * own plugin that imports `@opencode-ai/plugin` still resolves through the link. OpenCode handles an incomplete install.
  */
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -52,58 +51,85 @@ export function pluginPackageReady(dir: string): boolean {
   return [...declared, PLUGIN_PACKAGE].every((name) => locked.has(name))
 }
 
-function run(file: string, args: readonly string[], options: { env: NodeJS.ProcessEnv; timeout: number; cwd?: string }): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, [...args], { ...options, maxBuffer: 1 << 20, windowsHide: true }, (error, stdout) => {
-      if (error) reject(error)
-      else resolve(String(stdout))
-    })
-  })
-}
-
 /** npm beside the node running the bridge first, then npm on PATH. */
 function npmCommand(): string {
   const beside = join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm')
   return existsSync(beside) ? beside : 'npm'
 }
 
-const installs = new Map<string, Promise<boolean>>()
-
-/** Installs the plugin package OpenCode wants into its global config directory, once per directory and version. */
-function ensureGlobalPluginPackage(dir: string, version: string, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const key = `${dir}\0${version}`
-  let pending = installs.get(key)
-  if (pending === undefined) {
-    pending = (async () => {
-      if (pluginPackageReady(dir)) return true
-      try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 })
-        await run(npmCommand(), ['install', '--prefix', dir, '--save-exact', '--ignore-scripts', '--no-audit', '--no-fund',
-          '--loglevel=error', `${PLUGIN_PACKAGE}@${version}`], { env: { ...env, npm_config_update_notifier: 'false' }, timeout: INSTALL_TIMEOUT_MS, cwd: dir })
-      } catch {
-        // OpenCode installs it itself, as it always has.
-      }
-      return pluginPackageReady(dir)
-    })()
-    installs.set(key, pending)
-    // A failed install is retried by the next turn rather than remembered.
-    void pending.then((ready) => { if (!ready) installs.delete(key) })
-  }
-  return pending
+interface Install {
+  ready: Promise<boolean>
+  stop: AbortController
+  listings: number
+  requested: boolean
 }
 
-const warmed = new Set<string>()
+const installs = new Map<string, Install>()
 
-/**
- * Starts the global install as soon as the health probe has read OpenCode's version, once per version, so it runs
- * while a client reads the catalog instead of inside the first turn: on a clean beelink1 home the first turn took
- * 7.3 s against 3.7 s for the next two (gate beelink1-7aeeef462725b5dd71b62b350479d8d8, 2026-12-14). A turn joins
- * the install still running and retries one that failed; this never touches a turn's private directory.
- */
-export function warmOpencodePluginPackage(version: string | undefined): void {
-  if (version === undefined || !/^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u.test(version) || warmed.has(version)) return
-  warmed.add(version)
-  void ensureGlobalPluginPackage(opencodeGlobalConfigDir(process.env), version, process.env)
+/** At most one npm writer per global directory, even when two embedded Bridges share a home. */
+function installation(dir: string, version: string, env: NodeJS.ProcessEnv): Install {
+  const previous = installs.get(dir)
+  if (previous && !previous.stop.signal.aborted) return previous
+  const stop = new AbortController()
+  async function prepare(): Promise<boolean> {
+    // A new listing can arrive while the last instance is shutting down.
+    if (previous) await previous.ready
+    if (stop.signal.aborted) return false
+    if (pluginPackageReady(dir)) return true
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      await new Promise<void>((resolve) => {
+        const npm = spawn(npmCommand(), ['install', '--prefix', dir, '--save-exact', '--ignore-scripts', '--no-audit',
+          '--no-fund', '--loglevel=error', `${PLUGIN_PACKAGE}@${version}`], {
+          env: { ...env, npm_config_update_notifier: 'false' }, timeout: INSTALL_TIMEOUT_MS, cwd: dir,
+          signal: stop.signal, windowsHide: true, stdio: 'ignore',
+        })
+        // An abort reports an error before the writer exits. Only close means the home can be removed.
+        npm.on('error', () => {})
+        npm.once('close', () => resolve())
+      })
+    } catch {
+      // OpenCode installs the package itself if npm was unavailable.
+    }
+    return !stop.signal.aborted && pluginPackageReady(dir)
+  }
+  const ready = prepare().finally(() => {
+    if (installs.get(dir)?.stop === stop) installs.delete(dir)
+  })
+  const work = { ready, stop, listings: 0, requested: false }
+  installs.set(dir, work)
+  return work
+}
+
+const versionPattern = /^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u
+
+/** Start once per home and version during model discovery. Turns and other Bridges can join the same writer. */
+export class OpencodePluginWarmup {
+  private readonly listings = new Map<string, Install>()
+  private closing?: Promise<void>
+
+  start(version: string | undefined): void {
+    if (this.closing || version === undefined || !versionPattern.test(version)) return
+    const dir = opencodeGlobalConfigDir(process.env)
+    const key = `${dir}\0${version}`
+    if (this.listings.has(key)) return
+    const work = installation(dir, version, process.env)
+    work.listings++
+    this.listings.set(key, work)
+  }
+
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    const pending: Promise<boolean>[] = []
+    for (const work of this.listings.values()) {
+      if (--work.listings !== 0) continue
+      if (!work.requested) work.stop.abort()
+      pending.push(work.ready)
+    }
+    this.listings.clear()
+    this.closing = Promise.all(pending).then(() => undefined)
+    return this.closing
+  }
 }
 
 /**
@@ -112,10 +138,12 @@ export function warmOpencodePluginPackage(version: string | undefined): void {
  * to it. Returns whether OpenCode will find nothing to install in either. An unknown version changes nothing.
  */
 export async function prepareOpencodePluginPackage(version: string | undefined, childEnv: NodeJS.ProcessEnv): Promise<boolean> {
-  if (version === undefined || !/^\d+\.\d+\.\d+(?:[-+][\w.]+)?$/u.test(version)) return false
+  if (version === undefined || !versionPattern.test(version)) return false
   const env = { ...process.env, ...childEnv }
   const global = opencodeGlobalConfigDir(env)
-  if (!(await ensureGlobalPluginPackage(global, version, env))) return false
+  const work = installation(global, version, env)
+  work.requested = true
+  if (!(await work.ready)) return false
   const own = env.OPENCODE_CONFIG_DIR?.trim()
   if (!own || own === global || !existsSync(own)) return true
   // A directory that already declares or installs dependencies is the profile's; OpenCode installs those itself.

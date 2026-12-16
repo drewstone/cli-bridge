@@ -68,7 +68,7 @@ import { OpencodeStandbyPool, opencodeSessionLaunchKey, opencodeSessionLaunchReq
 import { hostRequestJail } from '../jail/host-request.js'
 import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv, RETRY_WAIT_LIMIT_MS } from './opencode-coding-plan.js'
-import { prepareOpencodePluginPackage, warmOpencodePluginPackage } from './opencode-plugin-deps.js'
+import { OpencodePluginWarmup, prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
   OPENCODE_NATIVE_IMPORT_VERSIONS,
   OpencodeContextTransfer,
@@ -146,6 +146,7 @@ export class OpencodeBackend implements NativeSessionBackend {
   readonly textOnlyToolChoice = true
   private readonly spawner: Spawner
   private installedVersion: string | undefined
+  private readonly plugins = new OpencodePluginWarmup()
   private nativeImportProtocolQualified = false
   /** Servers started for the next stateless turn of a launch already seen (opencode-standby.ts). */
   private readonly standbys = new OpencodeStandbyPool()
@@ -172,7 +173,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     this.installedVersion = health.version
     this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedOpenCodeVersion(health.version) !== undefined
     // Only the real host runner: a test's spawner reports versions no npm install should follow.
-    if (health.state === 'ready' && this.spawner === scopedHostSpawner) warmOpencodePluginPackage(health.version)
+    if (!this.closed && health.state === 'ready' && this.spawner === scopedHostSpawner) this.plugins.start(health.version)
     return health
   }
 
@@ -233,7 +234,7 @@ export class OpencodeBackend implements NativeSessionBackend {
   /** Stops the servers no turn or session claimed. */
   async close(): Promise<void> {
     this.closed = true
-    await Promise.all([this.standbys.close(), this.sessionServers.close()])
+    await Promise.all([this.standbys.close(), this.sessionServers.close(), this.plugins.close()])
   }
 
   /**

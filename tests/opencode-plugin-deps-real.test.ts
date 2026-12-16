@@ -11,10 +11,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } f
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, type ChildProcess } from 'node:child_process'
+import { channel } from 'node:diagnostics_channel'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
-import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
+import { OpencodeBackend } from '../src/backends/opencode.js'
+import { pluginPackageReady, prepareOpencodePluginPackage } from '../src/backends/opencode-plugin-deps.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -113,4 +115,46 @@ describe.skipIf(!ENABLED)('a profiled opencode turn on a clean config home', () 
       await bridge.close()
     }
   }, 300_000)
+
+  it('finishes the last listing’s install before its home goes away and leaves a shared turn intact', async () => {
+    const previous = process.env.XDG_CONFIG_HOME
+    const writer = channel('child_process')
+    const installs: ChildProcess[] = []
+    const closed = new Set<ChildProcess>()
+    const observe = (message: unknown) => {
+      const child = (message as { process: ChildProcess }).process
+      child.once('close', () => closed.add(child))
+      // Node publishes the child just before it assigns the arguments.
+      queueMicrotask(() => {
+        if (child.spawnargs?.some(arg => arg.startsWith('@opencode-ai/plugin@'))) installs.push(child)
+      })
+    }
+    writer.subscribe(observe)
+    try {
+      for (const turn of [false, true]) {
+        process.env.XDG_CONFIG_HOME = mkdtempSync(join(scratch, 'listing-'))
+        const backend = () => new OpencodeBackend({ bin: BIN, timeoutMs: 30_000 })
+        const a = backend()
+        const b = backend()
+        const start = installs.length
+        try {
+          const [first, second] = await Promise.all([a.health(), b.health()])
+          expect([first.state, second.state]).toEqual(['ready', 'ready'])
+          expect(installs.length - start, 'one installer for the new home').toBe(1)
+          await a.close()
+          const ready = turn && prepareOpencodePluginPackage(second.version, process.env)
+          await Promise.all([b.close(), b.close()])
+          expect(closed.has(installs[start]!), 'npm still writing to the released home').toBe(true)
+          if (turn) expect(await ready).toBe(true)
+          expect(installs.length - start).toBe(1)
+        } finally {
+          await Promise.all([a.close(), b.close()])
+        }
+      }
+    } finally {
+      writer.unsubscribe(observe)
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = previous
+    }
+  }, 150_000)
 })
