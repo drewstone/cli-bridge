@@ -88,7 +88,7 @@ export interface RetainedSessionServiceOptions {
   rawCaptureDir?: string | null
   observeJournal?: import('../../backends/types.js').RetainedLaunchCapture['observe']
   admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
-  prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string) => Promise<() => void>
+  prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<() => void>
   /** Resolve the host jail before runner setup or a command-list read. */
   resolveNativeJail?: (request: import('../../backends/types.js').ChatRequest, backend: string) => import('../../backends/types.js').ChatRequest['jailSpec']
   store: SessionStore

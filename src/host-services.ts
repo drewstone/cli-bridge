@@ -1,11 +1,11 @@
 /** Trusted host scopes grant routes; authored profiles and HTTP requests cannot register one. */
 import { configuredJailBackend, JAIL_HOST_EGRESS_ENV, type LinuxJailBackend } from './config.js'
-import type { AgentProfileMcpServer } from '@tangle-network/agent-interface'
+import type { AgentProfileMcpServer, AgentProfileSecretProvider } from '@tangle-network/agent-interface'
 import { BackendError, type ChatRequest, type McpServerSpec } from './backends/types.js'
 import { claimTcpHostService, claimTrustedHostService, registerTrustedHostService, type TrustedHostServiceOwner } from './jail/egress-relay.js'
 import { CALLER_TOOLS_SERVER } from './caller-tools.js'
 import { selectJailBackend } from './jail/index.js'
-import { privateMcpCredentials, protectExecutionValues, resolvePrivateMcpValue } from './private-mcp.js'
+import { preparePrivateMcp, privateMcpCredentials, protectExecutionValues, resolvePrivateMcpValue } from './private-mcp.js'
 import { isSafeWireIdentifier } from './runs/identifiers.js'
 import { RUNTIME_COORDINATION_ENV_NAME } from './sessions/retained/contract.js'
 import type { JailSpec } from './jail/types.js'
@@ -155,6 +155,22 @@ export function createHostServiceBindings(bearerRequired: boolean, quiet = false
       audit('register', [input.runId], input.url)
       return revoke
     },
+    /** A turn and a long-lived native runner take the same grants, released by their respective owners. */
+    async prepareMcp(request: ChatRequest, backend: string, provider: AgentProfileSecretProvider | undefined, signal: AbortSignal, retained = false): Promise<() => void> {
+      const registered = (url: string) => bearerRequired && !closed && /^http:/iu.test(url) && privateEndpoints.has(url)
+      const releaseSecrets = await preparePrivateMcp(request, provider, backend, signal, retained ? registered : undefined)
+      let releaseCoordination: (() => void) | undefined
+      try {
+        releaseCoordination = await this.prepareCoordination(request, backend, retained && request.runtimeCoordinationBearer !== undefined)
+        const releaseEndpoints = await this.preparePrivateEndpoints(request, backend, retained && !!releaseSecrets)
+        return () => {
+          try { releaseEndpoints() } finally { try { releaseCoordination?.() } finally { releaseSecrets?.() } }
+        }
+      } catch (error) {
+        try { releaseCoordination?.() } finally { releaseSecrets?.() }
+        throw error
+      }
+    },
     async prepareCoordination(request: ChatRequest, backend: string, requirePrivateRelay = false): Promise<() => void> {
       const attachments = Object.entries(request.runtime_attachments?.mcp ?? {}).filter(([, server]) =>
         Object.values(server.headers ?? {}).some((value) => value.kind === 'secret-ref' && value.key === RUNTIME_COORDINATION_ENV_NAME))
@@ -176,7 +192,7 @@ export function createHostServiceBindings(bearerRequired: boolean, quiet = false
       })
     },
     /** Claims come only from this authenticated request's runtime_attachments, carrying only its own resolved secret-refs. */
-    async preparePrivateEndpoints(request: ChatRequest, backend: string): Promise<() => void> {
+    async preparePrivateEndpoints(request: ChatRequest, backend: string, requireRelay = false): Promise<() => void> {
       // bwrap unshares the network, so an authored loopback URL could only hang; only an attachment claims a registered route.
       // A sandbox request carries no jailSpec unless the sandbox backend runs it, whose loopback is its own.
       const authored = Object.entries(request.agent_profile?.mcp ?? {}).find(([, server]) => URL.canParse(server.url ?? '')
@@ -188,6 +204,7 @@ export function createHostServiceBindings(bearerRequired: boolean, quiet = false
       const attachments = Object.entries(request.runtime_attachments?.mcp ?? {})
         .filter(([alias, server]) => /^http:/iu.test(server.url ?? '') && !bound?.has(alias))
       const spec = attachments.length ? await relaySpec(request, backend, backendChoice) : undefined
+      if (!spec && requireRelay) return refused('Retained MCP credentials require an authenticated private relay')
       if (!spec) return () => {}
       if (!bearerRequired) return refused('Private MCP routing requires a bearer-authenticated Bridge')
       const destination = { backend, privateMcpConfig: true, secrets: privateMcpCredentials(request) }

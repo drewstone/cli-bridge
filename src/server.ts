@@ -1,6 +1,6 @@
 import { DurableRunWriter } from './sessions/durable-writer.js'
 import { privateCopyRedactor } from './executors/raw-capture.js'
-import { preparePrivateMcp, type PrivateRunRedactionObserver } from './private-mcp.js'
+import type { PrivateRunRedactionObserver } from './private-mcp.js'
 import { captureTerminalNativeFamily } from './executors/native-capture.js'
 import { createHostServiceBindings } from './host-services.js'
 import { hostRequestJail } from './jail/host-request.js'
@@ -264,9 +264,9 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       onRunRedaction(Object.freeze({ runId, requestDigest, sessionId, profileDigest, cwd, redact: redactor.redact }))
       observedJournals.set(sessionId, binding)
     }),
-    prepareNativeCoordination: (request, backend) => {
+    prepareNativeCoordination: (request, backend, signal) => {
       request.jailSpec = hostRequestJail(request, backend, jailEnv)
-      return hostServices.prepareCoordination(request, backend, true)
+      return hostServices.prepareMcp(request, backend, mcpSecrets, signal, true)
     },
     admitSubscription: async (request, backend, signal) => {
       await nativeCatalog.admit(request, backend, signal)
@@ -391,16 +391,19 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       await nativeCatalog.admit(request, backend, signal)
       await resolveProfileResources(request, resolveAgentProfile(request, null), backend, signal)
       const releaseHub = await hub?.prepare(request, signal, backend)
-      let releasePrivate: (() => void) | undefined, releaseServices: (() => void) | undefined, releaseCaller: (() => void) | undefined
+      let releaseCaller: (() => void) | undefined
       try {
-        releaseCaller = await hostServices.prepareCallerTools(request, backend); releasePrivate = await preparePrivateMcp(request, mcpSecrets, backend, signal)
-        releaseServices = await hostServices.prepareCoordination(request, backend)
-        const releaseEndpoints = await hostServices.preparePrivateEndpoints(request, backend)
+        releaseCaller = await hostServices.prepareCallerTools(request, backend)
+        const releaseMcp = await hostServices.prepareMcp(request, backend, mcpSecrets, signal)
         return () => {
-          try { releaseRunRedaction(request) } finally { try { releaseEndpoints() } finally {
-            try { releaseServices?.() } finally { try { releasePrivate?.() } finally { try { releaseHub?.() } finally { releaseCaller?.() } } } } }
+          try { releaseRunRedaction(request) } finally {
+            try { releaseMcp() } finally { try { releaseHub?.() } finally { releaseCaller?.() } }
+          }
         }
-      } catch (error) { try { releaseServices?.() } finally { try { releasePrivate?.() } finally { try { releaseHub?.() } finally { releaseCaller?.() } } }; throw error }
+      } catch (error) {
+        try { releaseHub?.() } finally { releaseCaller?.() }
+        throw error
+      }
     },
     trace: new TraceEmitter({
       sink: config.trace.enabled ? new JsonlSpanSink(config.trace) : nullSpanSink,

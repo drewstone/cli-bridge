@@ -425,16 +425,19 @@ export class RetainedTurnRunner {
         nativeSessionId: () => this.store.getRetained(id)?.internalId ?? run.nativeSession()?.providerSessionId() ?? null,
       }, run)
       try {
-        const coordination = request.runtimeCoordinationBearer === undefined ? undefined : canonicalCandidateDigest({
-          bearer: request.runtimeCoordinationBearer,
+        // Bind the live child to its host endpoints even when no coordinator is present.
+        const hasEndpoint = Object.values(request.runtime_attachments?.mcp ?? {}).some(server => /^http:/iu.test(server.url ?? ''))
+        const needsBinding = request.runtimeCoordinationBearer !== undefined || (hasEndpoint && this.prepareNativeCoordination)
+        const coordination = needsBinding ? canonicalCandidateDigest({
+          bearer: request.runtimeCoordinationBearer ?? null,
           attachments: request.runtime_attachments ?? null,
-        })
+        }) : undefined
         if (!native) {
           if (coordination !== undefined) {
             if (!this.prepareNativeCoordination) {
               throw new RetainedSessionError('retained Runtime coordination is unavailable', 501, 'capability_denied')
             }
-            releaseCoordination = await this.prepareNativeCoordination(request, backend.name)
+            releaseCoordination = await this.prepareNativeCoordination(request, backend.name, run.signal)
           }
           const journal = backend.name === 'codex' || backend.name === 'claude-code'
           if (journal) request.jailSpec ??= this.resolveNativeJail?.(request, backend.name)
