@@ -38,6 +38,7 @@ import { SandboxBackend } from './backends/sandbox.js'
 import { createProfileCatalog, type ProfileCatalog } from './profiles/loader.js'
 import { mountChatCompletions } from './routes/chat-completions.js'
 import { mountHealth } from './routes/health.js'
+import { bindProbeRecords } from './backends/health.js'
 import { mountModels } from './routes/models.js'
 import { createNativeCatalog } from './native-catalog.js'
 import { mountProfiles } from './routes/profiles.js'
@@ -123,6 +124,13 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   config = { ...config }
   const sessions = new SessionStore(config.dataDir)
   const extras: BuildAppExtras = { shutdownHooks: [] }
+  // Successful runner probes outlive a restart inside BRIDGE_HEALTH_READY_CACHE_TTL_MS; the connection opens on first use.
+  // A store that cannot answer is an empty cache, never a probe failure.
+  const unbindProbeRecords = bindProbeRecords({
+    read: (key, since) => { try { return sessions.probeRecords().read(key, since) } catch { return undefined } },
+    write: (key, health, probedAt, retiredBefore) => { try { sessions.probeRecords().write(key, health, probedAt, retiredBefore) } catch {} },
+  })
+  extras.shutdownHooks.push(async () => unbindProbeRecords())
   // One entry per live run, released when its job ends; a conversation keeps only its latest protected run,
   // whose authority the next turn must match. Externally issued redactors live until server close.
   type RedactionBinding = Parameters<PrivateRunRedactionObserver>[0]

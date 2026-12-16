@@ -34,6 +34,7 @@ import {
   type StoredInteractionOperation,
 } from './retained/interaction-store.js'
 import { PART_BLOCK_COLUMNS, RetainedPartText } from './retained/part-text.js'
+import { createProbeRecordSchema, PROBE_RECORD_COLUMNS, ProbeRecords } from './probe-records.js'
 import { parseSafeRetainedMetadata } from './retained/contract.js'
 import { sanitizeLegacySessionMetadata } from './legacy-metadata.js'
 import { Database } from './sqlite.js'
@@ -261,6 +262,7 @@ const EXPECTED_SESSION_SCHEMA: Record<string, ExpectedColumn[]> = {
     { name: 'context_boundary_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
   ],
   retained_part_blocks: PART_BLOCK_COLUMNS,
+  backend_probes: PROBE_RECORD_COLUMNS,
   retained_events: [
     { name: 'session_id', type: 'TEXT', notnull: 1, defaultValue: null, pk: 1 },
     { name: 'session_sequence', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 2 },
@@ -356,6 +358,7 @@ export class SessionStore implements RetainedInteractionPersistence {
   private readonly databasePath: string
   private readonly executionLanes = new Map<string, SessionExecutionLane>()
   private readonly interactionLedger!: RetainedInteractionLedger
+  private probes: ProbeRecords | undefined
 
   constructor(dataDir: string) {
     const privateDataDir = ensurePrivateDataDirectory(dataDir)
@@ -462,6 +465,7 @@ export class SessionStore implements RetainedInteractionPersistence {
       this.migrateReleasedInteractionOperations()
       createInteractionOperationSchema(this.db)
       this.migrateRetainedRunCoordinates()
+      createProbeRecordSchema(this.db)
       this.interactionLedger = new RetainedInteractionLedger(this.db)
       this.partText = new RetainedPartText(this.db)
       this.assertRetainedSchema()
@@ -1301,7 +1305,14 @@ export class SessionStore implements RetainedInteractionPersistence {
     return null
   }
 
+  /** Backend readiness verdicts, on a connection of their own (see ProbeRecords). */
+  probeRecords(): ProbeRecords {
+    if (!this.db.open) throw new Error('the session store is closed')
+    return this.probes ??= new ProbeRecords(this.databasePath)
+  }
+
   close(): void {
+    this.probes?.close()
     for (const lane of this.executionLanes.values()) {
       for (const waiter of lane.waiters.splice(0)) {
         if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)

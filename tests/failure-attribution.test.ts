@@ -335,11 +335,11 @@ describe('/health cannot present a remembered verdict as a fresh one', () => {
       return { name: 'opencode', state: 'ready', version: '1.18.9' }
     }, () => clock)
 
-    const first = await (await app.request('/health')).json() as any
+    const first = await (await app.request('/health?ready=1')).json() as any
     expect(first.cached_verdicts).toBe(false)
 
     clock += 11_000
-    const second = await (await app.request('/health')).json() as any
+    const second = await (await app.request('/health?ready=1')).json() as any
     expect(probes).toBe(1)
     expect(second.cached_verdicts).toBe(true)
     // The response is fresh; the verdict behind it is 11 s old and says so.

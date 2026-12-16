@@ -1236,7 +1236,7 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry().register(new FakeBackend('claude'))
     mountHealth(app, { registry })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(200)
     const body = await res.json() as { status: string; backends: Array<{ state: string }> }
     expect(body.status).toBe('ok')
@@ -1247,7 +1247,7 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry()
     mountHealth(app, { registry })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(503)
     const body = await res.json() as { status: string }
     expect(body.status).toBe('degraded')
@@ -1269,9 +1269,9 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
-    await app.request('/health')
-    await app.request('/health')
+    await app.request('/health?ready=1')
+    await app.request('/health?ready=1')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
   })
 
@@ -1286,7 +1286,7 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
+    await app.request('/health?ready=1')
     await app.request('/health?force=1')
     expect(probeCalls).toBe(2)
   })
@@ -1304,13 +1304,13 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
     nowValue += 4_000 // within TTL
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
     nowValue += 2_000 // total +6s, past 5s TTL
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(2)
   })
 
@@ -1329,7 +1329,7 @@ describe('GET /health', () => {
       .register(new FakeBackend('claude')) // one healthy
     mountHealth(app, { registry }, { probeTimeoutMs: 100, cacheMs: 0 })
     const started = Date.now()
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     const elapsed = Date.now() - started
     // The endpoint must NOT block on the wedged probe.
     expect(elapsed).toBeLessThan(500)
@@ -1349,7 +1349,7 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry().register(new ThrowingBackend('codex'))
     mountHealth(app, { registry }, { cacheMs: 0 })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(503) // no healthy backends
     const body = await res.json() as { backends: Array<{ name: string; state: string; detail?: string }> }
     expect(body.backends[0]!.state).toBe('error')

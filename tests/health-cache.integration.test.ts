@@ -16,7 +16,7 @@ async function until(check: () => boolean) {
   while (!check()) { if (Date.now() > deadline) throw new Error('real health observation deadline exceeded'); await delay(5) }
 }
 
-test('real HTTP health caches faults, shares pending native probes, recovers and obeys force/cache-disabled controls', async () => {
+test('real HTTP readiness caches faults, shares pending native probes, recovers and obeys force/cache-disabled controls', async () => {
   const keys = ['BRIDGE_HEALTH_CACHE_MS', 'BRIDGE_HEALTH_NEGATIVE_CACHE_MS', 'BRIDGE_HEALTH_PROBE_TIMEOUT_MS', 'BRIDGE_HEALTH_READY_CACHE_TTL_MS'] as const
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
   Object.assign(process.env, { BRIDGE_HEALTH_CACHE_MS: '1000', BRIDGE_HEALTH_NEGATIVE_CACHE_MS: '200',
@@ -34,7 +34,7 @@ test('real HTTP health caches faults, shares pending native probes, recovers and
     servers.push(server)
     if (!server.listening) await once(server, 'listening')
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/health`
-    return { forces: () => forced, get: async (query = '') => {
+    return { forces: () => forced, get: async (query = '?ready=1') => {
       const response = await fetch(url + query)
       const body = await response.json() as { backends: Array<{ state: string; cached: boolean; probed_at: string; version?: string }> }
       return { status: response.status, health: body.backends[0]! }

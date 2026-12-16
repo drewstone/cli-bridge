@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs'
+import { delimiter, join, resolve } from 'node:path'
 import {
   describeCliExit,
   formatExecutorFindings,
@@ -11,9 +13,94 @@ const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 3_500
 const DEFAULT_RETAINED_HEALTH_PROBE_TIMEOUT_MS = 15_000
 const DEFAULT_READY_CACHE_TTL_MS = 0
 
-// Readiness is opt-in cached because a successful probe is safe to reuse only
-// for a short operator-selected interval. Failures are never cached.
-const readyCache = new Map<string, { health: BackendHealth; expiresAt: number }>()
+/**
+ * Readiness is opt-in cached because a successful probe is safe to reuse only for a short operator-selected interval
+ * (`BRIDGE_HEALTH_READY_CACHE_TTL_MS`). Failures are never cached. A Bridge keeps the cache in its session store's
+ * `backend_probes` (src/sessions/probe-records.ts), so a restart inside the interval reuses its predecessor's
+ * versions; a probe outside any Bridge keeps it in memory.
+ */
+export interface ProbeRecordPort {
+  read(key: string, since: number): { health: unknown; probedAt: number } | undefined
+  write(key: string, health: unknown, probedAt: number, retiredBefore: number): void
+}
+
+function memoryProbeRecords(): ProbeRecordPort {
+  const rows = new Map<string, { health: unknown; probedAt: number }>()
+  return {
+    read: (key, since) => { const row = rows.get(key); return row && row.probedAt > since ? row : undefined },
+    write: (key, health, probedAt, retiredBefore) => {
+      rows.set(key, { health, probedAt })
+      for (const [stale, row] of rows) if (row.probedAt <= retiredBefore) rows.delete(stale)
+    },
+  }
+}
+const inMemory = memoryProbeRecords()
+let probeRecords: ProbeRecordPort = inMemory
+
+/** The Bridge's session store keeps successful probes; the returned function unbinds it. */
+export function bindProbeRecords(records: ProbeRecordPort): () => void {
+  probeRecords = records
+  return () => { if (probeRecords === records) probeRecords = inMemory }
+}
+
+/**
+ * A cached verdict answers only for the binary it measured: a host runner is identified by the file its name resolves
+ * to, so an upgrade between two probes inside the TTL is measured again rather than reported at the old version.
+ */
+function probeKey(name: string, bin: string, args: readonly string[], spawner: Spawner): string {
+  let file = 'unresolved'
+  if (spawner.executionEnvironment === 'host') {
+    const candidates = bin.includes('/') ? [resolve(bin)]
+      : (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((directory) => join(directory, bin))
+    for (const candidate of candidates) {
+      try {
+        const found = statSync(candidate)
+        if (!found.isFile()) continue
+        file = `${candidate}:${found.ino}:${found.size}:${found.mtimeMs}`
+        break
+      } catch { /* not this directory */ }
+    }
+  }
+  return JSON.stringify([name, bin, args, spawner.executionEnvironment ?? 'unknown', file])
+}
+
+function storedReadyHealth(value: unknown, name: string): BackendHealth | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const health = value as Record<string, unknown>
+  if (health.name !== name || health.state !== 'ready') return undefined
+  if (health.version !== undefined && typeof health.version !== 'string') return undefined
+  if (health.detail !== undefined && typeof health.detail !== 'string') return undefined
+  return { name, state: 'ready', ...(health.version !== undefined ? { version: health.version } : {}),
+    ...(health.detail !== undefined ? { detail: health.detail } : {}) }
+}
+
+/**
+ * The last verdict any caller observed for a backend: the model listing's probes, retained admission's, and
+ * `/health?ready=1`'s. `/health` reports these without measuring, so its answer never waits on a runner.
+ */
+export interface RememberedVerdict {
+  health: BackendHealth
+  /** When the probe behind this verdict started. */
+  probedAt: number
+  completedAt: number
+}
+const rememberedVerdicts = new WeakMap<Backend, RememberedVerdict>()
+
+/** The latest observation wins: a verdict replaces one that completed no later than it did. */
+export function rememberVerdict(backend: Backend, verdict: RememberedVerdict): void {
+  const prior = rememberedVerdicts.get(backend)
+  if (!prior || prior.completedAt <= verdict.completedAt) rememberedVerdicts.set(backend, verdict)
+}
+
+export function rememberedVerdict(backend: Backend): RememberedVerdict | undefined {
+  return rememberedVerdicts.get(backend)
+}
+
+/** Whether a shared probe of `backend` is running now. */
+export function probeInFlight(backend: Backend): boolean {
+  const active = activeBackendProbes.get(backend)
+  return active !== undefined && !active.settled
+}
 
 function readyCacheTtlMs(): number {
   const raw = process.env.BRIDGE_HEALTH_READY_CACHE_TTL_MS
@@ -54,6 +141,12 @@ export async function boundedProbe(
   }
 
   active.waiters += 1
+  const probedAt = Date.now()
+  const remember = (health: BackendHealth): BackendHealth => {
+    // A caller that gave up learned nothing about the backend.
+    if (!signal?.aborted) rememberVerdict(backend, { health, probedAt, completedAt: Date.now() })
+    return health
+  }
   let waiterReleased = false
   const releaseWaiter = (): void => {
     if (waiterReleased) return
@@ -69,7 +162,7 @@ export async function boundedProbe(
 
   if (timeoutMs <= 0 && !signal) {
     try {
-      return await active.promise
+      return remember(await active.promise)
     } finally {
       releaseWaiter()
     }
@@ -94,7 +187,7 @@ export async function boundedProbe(
     }
   })
   try {
-    return await Promise.race([active.promise, interruption])
+    return remember(await Promise.race([active.promise, interruption]))
   } finally {
     if (timer) clearTimeout(timer)
     if (onAbort) signal?.removeEventListener('abort', onAbort)
@@ -178,10 +271,12 @@ export async function versionHealth(
   probe: { args: readonly string[]; reportsVersion: boolean } = { args: ['--version'], reportsVersion: true },
 ): Promise<BackendHealth> {
   const ttl = readyCacheTtlMs()
-  const key = `${name}\u0000${bin}\u0000${probe.args.join(' ')}`
-  const cached = ttl > 0 ? readyCache.get(key) : undefined
-  if (cached && cached.expiresAt > Date.now() && !signal?.aborted) return cached.health
-  if (cached) readyCache.delete(key)
+  const key = ttl > 0 ? probeKey(name, bin, probe.args, spawner) : ''
+  if (ttl > 0 && !signal?.aborted) {
+    const stored = probeRecords.read(key, Date.now() - ttl)
+    const health = stored && storedReadyHealth(stored.health, name)
+    if (health) return health
+  }
   let release = (): void => {}
   try {
     // The request path, taken first: a request that cannot resolve a cwd or
@@ -241,7 +336,10 @@ export async function versionHealth(
         version,
         ...(readyDetail ? { detail: readyDetail } : {}),
       }
-      if (ttl > 0) readyCache.set(key, { health, expiresAt: Date.now() + ttl })
+      if (ttl > 0) {
+        const now = Date.now()
+        probeRecords.write(key, health, now, now - ttl)
+      }
       return health
     }
     return {

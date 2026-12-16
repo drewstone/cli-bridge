@@ -18,7 +18,7 @@ describe('bridge capability advertisement', () => {
     })
     const built = await buildApp(config, dataDir)
     try {
-      const response = await built.app.request('/health')
+      const response = await built.app.request('/health?ready=1')
       expect(response.status).toBe(503)
       const result = await response.json() as { backends: { name: string; state: string }[] }
       expect(result.backends.map((backend: { name: string }) => backend.name).sort())
