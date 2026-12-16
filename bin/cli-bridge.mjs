@@ -23,8 +23,9 @@ try {
   else {
     // The model listing's OpenCode reads take about as long as the server takes to load, so they start first and the
     // listing's first read joins them (src/opencode-reads.ts). A start that fails stops them.
-    const { tsImport } = await import('tsx/esm/api')
-    const { startListingReads } = await tsImport('../src/opencode-reads.ts', import.meta.url)
+    const { loadModule } = await import('../load-module.mjs')
+    const { startListingReads } = await loadModule(new URL('../dist/opencode-reads.js', import.meta.url),
+      new URL('../src/opencode-reads.ts', import.meta.url))
     const reads = new AbortController()
     try {
       startListingReads(reads.signal)

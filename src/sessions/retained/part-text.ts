@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3'
+import type { Database, Statement } from '../sqlite.js'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 
 type Event = RuntimeEventEnvelope['event']
@@ -17,10 +17,10 @@ export const PART_BLOCK_COLUMNS = [
  * bounds each incremental SQLite write even for long, Unicode-heavy provider turns. */
 export class RetainedPartText {
   private readonly active = new Map<string, Tail>()
-  private readonly put: Database.Statement
-  private readonly blocks: Database.Statement
+  private readonly put: Statement
+  private readonly blocks: Statement
 
-  constructor(db: Database.Database) {
+  constructor(db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS retained_part_blocks (
       session_id TEXT NOT NULL, stream INTEGER NOT NULL, block INTEGER NOT NULL, text_json TEXT NOT NULL,
       PRIMARY KEY (session_id, stream, block)

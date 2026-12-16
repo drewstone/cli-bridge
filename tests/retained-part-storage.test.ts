@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import Database from 'better-sqlite3'
+import { Database } from '../src/sessions/sqlite.js'
 import { expect, it } from 'vitest'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 import { opencodeNativeCapabilities } from '../src/backends/opencode-native-start.js'

@@ -29,16 +29,18 @@ export class DurableRunWriter {
       this.readyResolve = resolve
       this.readyReject = reject
     })
-    // The service runs TypeScript directly; register the same maintained loader inside its worker.
-    this.worker = new Worker(
-      `const { workerData } = require('node:worker_threads');
-       import('tsx/esm/api').then(({ tsImport }) => tsImport(workerData.module, workerData.parent));`,
-      { eval: true, workerData: {
-        dataDir,
-        module: new URL('./durable-writer-worker.ts', import.meta.url).href,
-        parent: import.meta.url,
-      } },
-    )
+    // The compiled service starts its compiled worker. Source runs (tests, `pnpm start`) register tsx inside the worker.
+    this.worker = import.meta.url.endsWith('.js')
+      ? new Worker(new URL('./durable-writer-worker.js', import.meta.url), { workerData: { dataDir } })
+      : new Worker(
+        `const { workerData } = require('node:worker_threads');
+         import('tsx/esm/api').then(({ tsImport }) => tsImport(workerData.module, workerData.parent));`,
+        { eval: true, workerData: {
+          dataDir,
+          module: new URL('./durable-writer-worker.ts', import.meta.url).href,
+          parent: import.meta.url,
+        } },
+      )
     this.worker.on('message', (message: { ready?: boolean; id?: number; error?: string }) => {
       if (message.ready) { this.readyResolve(); return }
       const entry = message.id === undefined ? undefined : this.pending.get(message.id)
