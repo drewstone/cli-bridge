@@ -21,7 +21,7 @@ cp .env.example .env
 claude /login
 
 docker compose -f docker/compose.yml up -d --build
-curl -fsS http://127.0.0.1:3344/health
+curl -fsS 'http://127.0.0.1:3344/health?ready=1'
 ```
 
 ## Remote: Hetzner box behind Caddy
@@ -77,7 +77,7 @@ sudo journalctl -u cli-bridge@$USER -f
 
 ```bash
 # Health
-curl -fsS http://127.0.0.1:3344/health
+curl -fsS 'http://127.0.0.1:3344/health?ready=1'
 
 # Model catalog
 curl -fsS http://127.0.0.1:3344/v1/models | jq
@@ -103,7 +103,7 @@ sudo systemctl restart cli-bridge@$USER
 
 ## Gotchas
 
-- **Claude Code auth expires periodically.** If `/health` reports the
+- **Claude Code auth expires periodically.** If `/health?ready=1` reports the
   Claude backend as `error` after weeks of uptime, re-run `claude /login`
   on the host. The container picks up the new token on next call.
 - **OAuth and headless hosts.** If the box has no browser, do `claude
@@ -146,7 +146,7 @@ its own confinement with `execution.jail.mode=fs-jail` and a scratch root.
 Use the registered deployer's idle check before replacing the service: admitted
 and queued requests, executor work, and retained sessions must be drained by
 their owner. Retain the prior binary and configuration for rollback. The
-checkout revision, selected binary, and `/health` version are deployment
+checkout revision, selected binary, and `/health?ready=1` version are deployment
 evidence; they do not prove a retained turn completed.
 
 Before claiming adoption, run two owned handled inputs through the retained

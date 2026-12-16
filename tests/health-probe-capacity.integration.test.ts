@@ -54,7 +54,7 @@ const wait = setInterval(() => { if (!fs.existsSync(${JSON.stringify(hold)})) { 
   const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 })
   try {
     if (!server.listening) await once(server, 'listening')
-    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/health`
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/health?ready=1`
     const health = async () => (await (await fetch(url)).json()) as {
       backends: Array<{ state: string; cached: boolean }>
       executor: { in_flight: number; max: number; queued: number; probes_in_flight?: number }
@@ -117,7 +117,7 @@ setInterval(() => {}, 1000)
   const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 })
   try {
     if (!server.listening) await once(server, 'listening')
-    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/health`
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/health?ready=1`
     let maxProbes = 0
     for (let i = 0; i < 5; i += 1) {
       const body = (await (await fetch(url)).json()) as {

@@ -676,14 +676,26 @@ Lists model ids each ready backend claims, with which harness serves them.
 
 ### `GET /health`
 
+`GET /health` is liveness. It answers at once and never starts or waits on a
+runner's `--version`. Each backend row is the last verdict any probe observed
+(the model listing's, admission's, or a readiness read's) with its `probed_at`
+and `cached: true`. A runner no probe has reached yet reads `state: "unknown"`.
+`status` is `degraded` with HTTP 503 only when every backend has a verdict and
+none is ready; otherwise it is `ok` with 200.
+
+`GET /health?ready=1` is readiness: it measures, and answers what `/health`
+answered before liveness was split from it. Read this form whenever you act on
+backend states or versions. A Bridge that predates the split ignores the query
+and measures, so the same request works against older and newer Bridges.
 Healthy probes use `BRIDGE_HEALTH_CACHE_MS`. Failed probes keep their original
 `probed_at` with `cached: true`; `BRIDGE_HEALTH_NEGATIVE_CACHE_MS` bounds how
 soon another request starts a shared background refresh. Warm failures return
-immediately while that refresh runs. `?force=1` waits for a fresh shared probe;
-setting `BRIDGE_HEALTH_CACHE_MS=0` disables caching. Defaults live in
-[src/routes/health.ts](src/routes/health.ts).
+immediately while that refresh runs. `?force=1` waits for a fresh shared probe
+and implies `ready=1`; setting `BRIDGE_HEALTH_CACHE_MS=0` disables caching.
+Defaults live in [src/routes/health.ts](src/routes/health.ts).
 
-JSON report per backend — ready / unavailable / error with detail.
+Both forms report per backend — ready / unavailable / error with detail, or
+`unknown` in liveness only.
 
 When host admission is configured, the report carries an `admission` object.
 Read `active` against `live` first:
@@ -1265,7 +1277,10 @@ The value is `null` when systemd scopes are unavailable, because spawns then run
 `BRIDGE_HEALTH_READY_CACHE_TTL_MS` optionally caches successful backend readiness probes for the
 specified number of milliseconds. It defaults to `0`, so readiness is rechecked on every request.
 Use a short interval only when repeated cold-start probes exceed the caller's admission deadline;
-failures are never cached.
+failures are never cached. A cached verdict is also kept in `probes.sqlite` in the Bridge's data
+directory, beside the session store, so a Bridge restarted on the same data directory inside the
+interval reuses it instead of running `--version` again. A cached verdict answers only for the
+binary file it measured. An older Bridge ignores that file.
 
 **A slot is held per live SESSION on a retained backend, not per turn.**
 For `pi`, the RPC child holds its slot from spawn to session termination, including the idle time between turns.
