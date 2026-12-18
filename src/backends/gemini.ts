@@ -350,7 +350,9 @@ export class GeminiBackend implements NativeSessionBackend {
         yield { finish_reason: 'error' }
         return
       }
-      await assertSuccessfulHarnessExit(spawned, 'gemini', () => stderr.render())
+      // A failed turn names its cause in the stream's `result` error; stderr holds only banners
+      // (conformance run 50401967233: exit 147 with "Ripgrep is not available." as its whole stderr).
+      await assertSuccessfulHarnessExit(spawned, 'gemini', () => (sawError ? `${sawError}; ${stderr.render()}` : stderr.render()))
       if (sawError) throw new BackendError(`gemini: ${sawError}`, 'upstream')
       if (nativeProtocol && !terminalResult) {
         throw new BackendError('gemini stream ended without a terminal result', 'upstream')

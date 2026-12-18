@@ -42,7 +42,9 @@ export class LinuxBwrapJail implements JailBackend {
         )
       }
       for (const [key, value] of Object.entries({ ...egress.env, ...policy.env })) argv.push('--setenv', key, value)
-      argv.push('--chdir', spec.projectDir, '--die-with-parent', ...egress.prefix, bin, ...args)
+      // The resolved path the jail mounted, not a bare name the jailed PATH must find again: a bare `pi`
+      // under the egress shim failed `spawn pi ENOENT` in a Tangle box (conformance run 50401967233).
+      argv.push('--chdir', spec.projectDir, '--die-with-parent', ...egress.prefix, whichPath(bin) ?? bin, ...args)
       const activeEgress = egress
       // --unshare-pid makes bwrap the reaper of the command, which runs as PID 2 and
       // reaches the Bridge only as bwrap's exit status: 134 for a SIGABRT death.
