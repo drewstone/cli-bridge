@@ -56,6 +56,12 @@ export async function prepareLinuxPaths(bin: string, spec: JailSpec, samePaths =
       const tools = toolchainReadPaths(bin, spec.projectDir)
       if (tools.some((path) => path.startsWith('/nix/store/'))) tools.push('/nix/store')
       for (const path of [...SYSTEM_RO_PATHS, ...tools]) add(path, false, path, true)
+      // The jailed command finds `bin` by name on the PATH it inherits. When that PATH entry is a symlinked
+      // directory, the canonical mount above leaves the entry itself absent in the jail, so the same content
+      // also appears at the entry's own path (`spawn pi ENOENT` in a Tangle box, conformance run 50401967233).
+      const entry = whichPath(bin)
+      const literal = entry ? dirname(entry) : null
+      if (literal && canonicalizeJailPath(literal) !== literal) add(canonicalizeJailPath(literal), false, literal, true)
       for (const path of hooks!.paths) {
         const rule = { source: path, destination: path, writable: false, optional: true }
         paths.push(rule)
