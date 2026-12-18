@@ -57,7 +57,11 @@ const only = flag('--harness')?.split(',')
 const rows = localBackends.filter((row) => !only || only.includes(row.name) || only.includes(row.harness))
 const marker = (label: string) => `${label}-${randomBytes(4).toString('hex')}`
 const green = (detail: string): Cell => ({ state: 'green', detail })
-const red = (detail: string): Cell => ({ state: 'red', detail: detail.replace(/\s+/gu, ' ').slice(0, 240) })
+// A CLI's own error usually ends its output, after banners and warnings, so a long cause keeps its head and tail.
+const red = (detail: string): Cell => {
+  const flat = detail.replace(/\s+/gu, ' ')
+  return { state: 'red', detail: flat.length <= 600 ? flat : `${flat.slice(0, 160)} … ${flat.slice(-420)}` }
+}
 
 function harnessModel(harness: string): string {
   return process.env[`CONFORMANCE_MODEL_${harness.toUpperCase().replace(/-/gu, '_')}`] ?? harness

@@ -118,6 +118,7 @@ import {
   resolvePromptMessages,
 } from './profile-prompt.js'
 import { contentToText, extractImageAttachments } from './content.js'
+import { OPERATOR_TRANSPORT_ENV_KEYS } from '../executors/host.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { readProcessLines, waitForHarnessExit } from './process-lines.js'
@@ -197,6 +198,10 @@ const PRIME_INHERITED_ENV_KEYS: readonly string[] = [
   'FORCE_COLOR',
   'NVM_DIR',
   'PNPM_HOME',
+  // The host's proxy and trusted CAs: behind a TLS-inspecting egress (a Tangle box) prime's first model
+  // call otherwise fails as `Connection error.` (cli-bridge conformance run 50395971939, eu1). A confined
+  // spawn still drops them: the executor passes them only to an unconfined child (spawnPassthroughKeys).
+  ...OPERATOR_TRANSPORT_ENV_KEYS,
   ...PRIME_KERNEL_ENV_PASSTHROUGH,
 ]
 
