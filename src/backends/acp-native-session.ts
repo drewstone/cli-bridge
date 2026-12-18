@@ -32,6 +32,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { NativeSession } from './types.js'
 import { BackendError } from './types.js'
+import { AcpMcpReady } from './acp-mcp-ready.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
 
@@ -202,6 +203,8 @@ export interface AcpNativeSessionOptions {
   cumulativeUsage?: boolean
   /** The agent's own record of its token counts, for an agent whose ACP answers carry none. */
   usageSource?: AcpUsageSource
+  /** The agent's MCP-loaded notification; a session with servers waits for it before its first turn. */
+  mcpReady?: string
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   /** The profile's session `_meta` and config options, for an agent with session controls. */
@@ -246,7 +249,10 @@ export class AcpNativeSession implements NativeSession {
   /** Whether `usageTotals` holds the usage source's totals as the session opened. */
   private usageBaselined = false
 
+  private readonly mcpReady: AcpMcpReady | null
+
   constructor(spawned: Awaited<ReturnType<Spawner>>, private readonly options: AcpNativeSessionOptions) {
+    this.mcpReady = options.mcpReady && options.mcpServers.length > 0 ? new AcpMcpReady(options.mcpReady, `${options.name} acp`) : null
     this.capabilities = options.capabilities
     this.life = new NativeChild(spawned, {
       names: { process: `${options.name} acp`, session: `${options.name} native session` },
@@ -287,6 +293,7 @@ export class AcpNativeSession implements NativeSession {
       opened = created
     }
     this.sessionId = sessionId
+    await this.mcpReady?.wait(sessionId)
     if (setup?.config.length) {
       await applyAcpSessionConfig(this.options.name, (method, params) =>
         this.call(method, params, 'session configuration', this.options.requestTimeoutMs, signal), sessionId, opened, setup.config)
@@ -534,6 +541,7 @@ export class AcpNativeSession implements NativeSession {
   }
 
   private observe(message: Record<string, unknown>): void {
+    this.mcpReady?.observe(message)
     const method = typeof message.method === 'string' ? message.method : null
     const rpcId = typeof message.id === 'number' || typeof message.id === 'string' ? message.id : null
     if (!method && typeof rpcId === 'number') {

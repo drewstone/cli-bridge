@@ -23,7 +23,8 @@
  *   them. `session/set_config_option` (`model`, `reasoning_effort`, a bare string value) selects the session's
  *   model from the ones its `configOptions` list and that model's effort; an unlisted model is refused. It
  *   reports usage as `_meta.usage` on the prompt result, naming reasoning `reasoningTokens` and cache writes
- *   `cacheCreationTokens`. A second `session/prompt` waits behind the running one (`_x.ai/queue/changed`),
+ *   `cacheCreationTokens`. It connects a session's MCP servers after answering `session/new` and says so with
+ *   `_x.ai/mcp_initialized`, which a session that mounts servers waits for. A second `session/prompt` waits behind the running one (`_x.ai/queue/changed`),
  *   so a steer cancels the running prompt first. `--always-approve` runs every tool without asking.
  * - DeepSeek Harness 0.2.2-rc.1 (`dsh --profile acp`) takes its provider route and model from a profile
  *   patch, such as `~/.dsh/cordis.patch.yml`, and mounts stdio and HTTP MCP servers from `session/new`.
@@ -43,7 +44,7 @@ import { cursorEnvironment } from '../lib/cursor-auth.js'
 
 export type AcpAgentLaunch = Pick<AcpBackendOptions,
   'acpArgs' | 'unattendedArgs' | 'env' | 'envPassthroughKeys' | 'credentials' | 'mcpConfigArgs' | 'cumulativeUsage' | 'usageSource'
-  | 'steer' | 'aliases' | 'session'>
+  | 'steer' | 'aliases' | 'session' | 'mcpReady'>
 
 export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
   hermes: { acpArgs: ['acp'], steer: { command: '/steer' } },
@@ -80,6 +81,8 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
     // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
     aliases: ['cursor'],
     session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
+    // Loads MCP servers after answering session/new (acp-mcp-ready.ts).
+    mcpReady: '_x.ai/mcp_initialized',
     steer: 'interrupt',
   },
 }

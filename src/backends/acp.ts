@@ -26,6 +26,7 @@
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
+import { AcpMcpReady } from './acp-mcp-ready.js'
 import {
   AcpNativeSession, acpChunkUsage, acpPromptUsage, acpUsageSince, applyAcpSessionConfig,
   type AcpSessionControls, type AcpSessionSetup, type AcpSteer, type AcpUsage, type AcpUsageSource,
@@ -77,6 +78,11 @@ export interface AcpBackendOptions {
   cumulativeUsage?: boolean
   /** The agent's own record of its token counts, for an agent whose ACP answers carry none. */
   usageSource?: AcpUsageSource
+  /**
+   * The notification by which the agent says a session's MCP servers are loaded (acp-mcp-ready.ts). A session
+   * that mounts servers waits for it before its first prompt; without it the prompt goes at once.
+   */
+  mcpReady?: string
   /** Operator fallback when the caller omits `execution.timeoutMs`; zero means none. */
   timeoutMs: number
   /** Subprocess spawner; defaults to the scoped host spawner. */
@@ -144,6 +150,7 @@ export class AcpBackend implements NativeSessionBackend {
   private readonly mcpConfigArgs: ((path: string) => string[]) | null
   private readonly cumulativeUsage: boolean
   private readonly usageSource: AcpUsageSource | null
+  private readonly mcpReady: string | null
   private readonly spawner: Spawner
   private readonly steer: AcpSteer | null
   private readonly jailEnv: NodeJS.ProcessEnv | undefined
@@ -163,6 +170,7 @@ export class AcpBackend implements NativeSessionBackend {
     this.mcpConfigArgs = opts.mcpConfigArgs ?? null
     this.cumulativeUsage = opts.cumulativeUsage ?? false
     this.usageSource = opts.usageSource ?? null
+    this.mcpReady = opts.mcpReady ?? null
     this.spawner = opts.spawner ?? scopedHostSpawner
     this.steer = opts.steer ?? null
     this.jailEnv = opts.jailEnv
@@ -249,6 +257,7 @@ export class AcpBackend implements NativeSessionBackend {
       steer: this.steer,
       cumulativeUsage: this.cumulativeUsage,
       ...(this.usageSource ? { usageSource: this.usageSource } : {}),
+      ...(this.mcpReady ? { mcpReady: this.mcpReady } : {}),
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
       cleanup: () => mcp.file?.cleanup(),
     })
@@ -343,6 +352,7 @@ export class AcpBackend implements NativeSessionBackend {
       let prompting = false
       const chunkUsage: Record<string, unknown>[] = []
       const push = (d: ChatDelta): void => { queue.push(d); wake?.() }
+      const mcpReady = this.mcpReady && mcpServers.length > 0 ? new AcpMcpReady(this.mcpReady, `${this.name} acp`) : null
 
       const rpc = attachNdjsonRpc({
         child,
@@ -350,6 +360,7 @@ export class AcpBackend implements NativeSessionBackend {
         stdin,
         stdout,
         onMessage: (m: JsonRpcMessage) => {
+          mcpReady?.observe(m)
           // Before the prompt is sent, updates are the agent replaying a resumed session's history.
           if (m.method === 'session/update' && !prompting) return
           if (m.method === 'session/update') {
@@ -399,6 +410,7 @@ export class AcpBackend implements NativeSessionBackend {
         const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers, setup)
         acpSessionId = sessionId
         cancel = () => rpc.notify('session/cancel', { sessionId })
+        await mcpReady?.wait(sessionId)
         if (signal.aborted) throw new BackendError(`${this.name} acp turn was cancelled`, 'aborted')
         push({ internal_session_id: sessionId })
         // A resumed session's totals already hold its earlier turns.
