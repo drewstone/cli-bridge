@@ -12,7 +12,8 @@ export function observeWarmServers() {
     const socket = request.socketPath
     if (!socket?.includes('/.cli-bridge-ocs-')) return
     if (request.path === '/config' && response.statusCode === 200) ready.add(socket)
-    if (request.path.endsWith('/prompt_async') && response.statusCode === 204) prompts.push(socket)
+    // The shared opencode-http driver sends a prompt as `POST /session/:id/message` (sdk-cli-runner wire/opencode).
+    if (request.method === 'POST' && /^\/session\/[^/?]+\/message(?:\?|$)/u.test(request.path) && response.statusCode === 200) prompts.push(socket)
   }
   replies.subscribe(observe)
   return {

@@ -176,6 +176,51 @@ function acpErrorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/**
+ * OpenCode's events, each text or reasoning delta joined with the deltas of its kind queued right behind it.
+ *
+ * Each delta becomes a canonical event that carries the part's whole text, and the Bridge checks and stores that
+ * text per event, so an event costs more as the part grows. A turn that reasons at length outruns it: one 145,738
+ * character part (Tangle Sandbox, 2026-12-15) cost about 33 ms an event against OpenCode's 10 to 25 ms a delta. The
+ * driver's events are read as they arrive and deltas queue only while the Bridge is behind, so joining them keeps it
+ * level with OpenCode and costs a turn that keeps up nothing: a run of one kind is one part to every turn reader,
+ * and the joined delta is what the separate ones would have appended.
+ */
+async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterable<WireEvent> {
+  const events = source[Symbol.asyncIterator]()
+  const queue: WireEvent[] = []
+  // Written by the reader below, which runs ahead of this generator's consumer.
+  const pump: { ended: { error?: unknown } | null; wake: (() => void) | null; stopped: boolean } = { ended: null, wake: null, stopped: false }
+  void (async () => {
+    try {
+      for (let next = await events.next(); !next.done && !pump.stopped; next = await events.next()) { queue.push(next.value); pump.wake?.() }
+      pump.ended = {}
+    } catch (error) {
+      pump.ended = { error }
+    }
+    pump.wake?.()
+  })()
+  try {
+    for (;;) {
+      const first = queue.shift()
+      if (!first) {
+        const ended = pump.ended
+        if (ended) { if ('error' in ended) throw ended.error; return }
+        await new Promise<void>((resolve) => { pump.wake = resolve })
+        pump.wake = null
+        continue
+      }
+      if (first.kind !== 'text' && first.kind !== 'reasoning') { yield first; continue }
+      let delta = first.delta
+      while (queue[0]?.kind === first.kind) delta += (queue.shift() as typeof first).delta
+      yield delta === first.delta ? first : { ...first, delta }
+    }
+  } finally {
+    pump.stopped = true
+    if (!pump.ended) void events.return?.()?.catch(() => {})
+  }
+}
+
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
   const { child } = spawned
@@ -395,7 +440,8 @@ export class LiveNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       try {
-        for await (const event of this.withServerRequests(live.prompt({ blocks: await this.blocks(prompt, options), turnControls }, signal))) {
+        const events = live.prompt({ blocks: await this.blocks(prompt, options), turnControls }, signal)
+        for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
           yield* state.steered.splice(0)
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'steer') {
