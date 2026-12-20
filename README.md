@@ -874,6 +874,8 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 
 Plan turns (`provider_options: { "permissionMode": "plan" }`) are refused with 501 `capability_denied` while Claude Code and Codex run on the shared wire drivers, which do not yet carry a per-turn plan mode; `GET /v1/capabilities` lists no `plan` interaction for either.
 `POST /v1/sessions/:id/controls` with `{ "mode": "plan" }` or `{ "mode": "default" }` switches a Claude Code session's mode for its later turns; no other mode is accepted, since one that skips the asks would bypass the interaction policy.
+`POST /v1/sessions/:id/fork`, `/compact` and `/controls` hold the session's lane as a turn does: a turn posted while one runs waits for it, and a control posted during a running turn is refused with 409 `active_run`.
+A fork is refused with 501 for Codex in the isolated host configuration and for Pi, which keep a session's native state in a directory keyed by the Bridge session; the runner would write the fork beside its parent, where the fork's own runner does not look.
 A turn receives a kind only when its `interactions` map admits it, and a turn that omits the map admits every kind `GET /v1/capabilities` lists.
 On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question.
 `BRIDGE_INTERACTION_POLICY=unattended-allow` or `unattended-deny` makes that the operator's decision for every retained session on the Bridge, whatever a session or a turn asks, for a Bridge nobody watches.

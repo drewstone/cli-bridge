@@ -23,7 +23,7 @@ import {
   ContextTransferSessionPendingError,
   type SessionStore,
 } from './store.js'
-import { readyBackendCapabilities, readyNativeBackend } from './retained/capabilities.js'
+import { isNativeBackend, readyBackendCapabilities, readyNativeBackend } from './retained/capabilities.js'
 import { RUNNER_CONTROLS_KEY, RetainedSessionState, recordedRunnerControls } from './retained/state.js'
 import {
   parseCancel,
@@ -87,6 +87,8 @@ export class RetainedSessionService {
   private readonly nativeContinuation: RetainedNativeContinuation
   private readonly contextTransfers: RetainedContextTransfers
   private readonly closures = new Set<string>()
+  /** Per-session lanes: a turn and a session control (fork, compact, controls) each hold the session's lane in turn. */
+  private readonly lanes: TurnLanes
 
   constructor(options: RetainedSessionServiceOptions) {
     this.store = options.store
@@ -106,6 +108,7 @@ export class RetainedSessionService {
     if (!Number.isFinite(this.healthProbeTimeoutMs) || this.healthProbeTimeoutMs < 0) {
       throw new Error(`invalid retained health probe timeout: ${this.healthProbeTimeoutMs}`)
     }
+    this.lanes = new TurnLanes(maxDepth, timeoutMs)
 
     this.state = new RetainedSessionState(this.store, this.runs)
     this.interactions = new RetainedInteractions(this.store, this.runs)
@@ -119,7 +122,7 @@ export class RetainedSessionService {
       registry: this.registry,
       runs: this.runs,
       state: this.state,
-      lanes: new TurnLanes(maxDepth, timeoutMs),
+      lanes: this.lanes,
       isClosing: (id) => this.closures.has(id),
       answerInteraction: (input, decision) => this.interactions.answerInteraction(input, decision),
       contextTransfers: this.contextTransfers,
@@ -464,36 +467,54 @@ export class RetainedSessionService {
    * one's history, and the new retained session's first turn continues it. This session is unchanged.
    */
   async fork(id: string, forkId: string): Promise<RetainedSessionView> {
-    const { record, session } = this.idleRunner(id, 'fork')
-    if (!session.fork) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot fork its runner's session`, 501, 'capability_denied')
-    if (this.store.getRetained(forkId)) throw new RetainedSessionError(`retained session ${JSON.stringify(forkId)} already exists`, 409, 'session_identity_conflict')
-    const { nativeSessionId } = await session.fork()
-    let created: RetainedSessionRecord
-    try {
-      created = this.store.createRetained({
-        id: forkId,
-        createRequestDigest: canonicalCandidateDigest({ fork_of: id, parent: record.createRequestDigest, native_session_id: nativeSessionId }),
-        backend: record.backend,
-        model: record.model,
-        cwd: record.cwd,
-        metadata: { ...record.metadata, fork_of: id },
-        capabilities: record.capabilities,
-        profileMaterializationReceipt: record.profileMaterializationReceipt,
-      })
-    } catch (error) {
-      if (error instanceof SessionIdentityConflictError || (error instanceof Error && /already exists|UNIQUE constraint/u.test(error.message)))
-        throw new RetainedSessionError(error.message, 409, 'session_identity_conflict')
-      throw error
+    const parent = this.state.require(id), keyed = this.nativeStatePerSession(parent)
+    if (keyed) {
+      // The runner writes the fork beside its parent, in the parent's state directory; the fork's own runner would
+      // look for it in a directory keyed by the fork's id and not find it.
+      throw new RetainedSessionError(`backend ${JSON.stringify(parent.backend)} keeps its native session state in a directory keyed by the `
+        + `Bridge session${keyed === 'isolated' ? ' under the isolated host configuration' : ''}, so a fork's next turn could not find the forked session`,
+      501, 'capability_denied')
     }
-    return this.state.view(this.store.updateRetained(forkId, { internalId: nativeSessionId }) ?? created)
+    return await this.withIdleRunner(id, 'fork', async (record, session) => {
+      if (!session.fork) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot fork its runner's session`, 501, 'capability_denied')
+      if (this.store.getRetained(forkId)) throw new RetainedSessionError(`retained session ${JSON.stringify(forkId)} already exists`, 409, 'session_identity_conflict')
+      const { nativeSessionId } = await session.fork()
+      let created: RetainedSessionRecord
+      try {
+        created = this.store.createRetained({
+          id: forkId,
+          createRequestDigest: canonicalCandidateDigest({ fork_of: id, parent: record.createRequestDigest, native_session_id: nativeSessionId }),
+          backend: record.backend,
+          model: record.model,
+          cwd: record.cwd,
+          metadata: { ...record.metadata, fork_of: id },
+          capabilities: record.capabilities,
+          profileMaterializationReceipt: record.profileMaterializationReceipt,
+        })
+      } catch (error) {
+        if (error instanceof SessionIdentityConflictError || (error instanceof Error && /already exists|UNIQUE constraint/u.test(error.message)))
+          throw new RetainedSessionError(error.message, 409, 'session_identity_conflict')
+        throw error
+      }
+      return this.state.view(this.store.updateRetained(forkId, { internalId: nativeSessionId }) ?? created)
+    })
+  }
+
+  /** Whether the session's backend keys its native state by the Bridge session id, and under which configuration. */
+  private nativeStatePerSession(record: RetainedSessionRecord): 'always' | 'isolated' | null {
+    const backend = this.registry.resolve(record.model)
+    const keyed = backend && isNativeBackend(backend) ? backend.nativeStatePerSession : undefined
+    if (keyed === 'always') return 'always'
+    return keyed === 'isolated' && record.metadata.host_configuration !== 'user' ? 'isolated' : null
   }
 
   /** Compact the runner's context between turns. */
   async compact(id: string): Promise<RetainedSessionView> {
-    const { record, session } = this.idleRunner(id, 'compact')
-    if (!session.compact) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot compact its runner's context`, 501, 'capability_denied')
-    await session.compact()
-    return this.get(id)
+    return await this.withIdleRunner(id, 'compact', async (record, session) => {
+      if (!session.compact) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot compact its runner's context`, 501, 'capability_denied')
+      await session.compact()
+      return this.get(id)
+    })
   }
 
   /**
@@ -514,19 +535,39 @@ export class RetainedSessionService {
       throw new RetainedSessionError('this Bridge admits subscriptions only, and a runner\'s subscription is admitted for the model it was launched with; '
         + `open a new session with model ${JSON.stringify(controls.model)} instead`, 409, 'subscription_required')
     }
-    const { record, session } = this.idleRunner(id, 'change controls')
-    if (!session.set) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot change its runner's controls mid-session`, 501, 'capability_denied')
-    const applied: Partial<Record<NativeSessionControl, string>> = Object.fromEntries(recordedRunnerControls(record.metadata))
-    try {
-      for (const control of changes) {
-        await session.set(control, controls[control]!)
-        applied[control] = controls[control]!
+    return await this.withIdleRunner(id, 'change controls', async (record, session) => {
+      if (!session.set) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot change its runner's controls mid-session`, 501, 'capability_denied')
+      const applied: Partial<Record<NativeSessionControl, string>> = Object.fromEntries(recordedRunnerControls(record.metadata))
+      try {
+        for (const control of changes) {
+          await session.set(control, controls[control]!)
+          applied[control] = controls[control]!
+        }
+      } finally {
+        // What the runner took is recorded even when a later control was refused: the next runner must match this one.
+        this.store.updateRetained(id, { metadata: { ...record.metadata, [RUNNER_CONTROLS_KEY]: applied } })
       }
+      return this.get(id)
+    })
+  }
+
+  /**
+   * Run a session control on the session's idle runner while holding the session's lane, as a turn does. A turn
+   * posted meanwhile waits in the lane for the control to end, so a control's own model call (Claude's `/compact`)
+   * is never overlapped by a turn. A control refuses a running turn as before, and waits out the lane only while the
+   * last turn's finalization commits.
+   */
+  private async withIdleRunner<T>(id: string, action: string,
+    run: (record: RetainedSessionRecord, session: NativeSession) => Promise<T>): Promise<T> {
+    this.idleRunner(id, action)
+    const ticket = await this.lanes.acquire(id, { queue: true })
+    try {
+      // Checked again with the lane held: a turn queued ahead of this control has run by now.
+      const { record, session } = this.idleRunner(id, action)
+      return await run(record, session)
     } finally {
-      // What the runner took is recorded even when a later control was refused: the next runner must match this one.
-      this.store.updateRetained(id, { metadata: { ...record.metadata, [RUNNER_CONTROLS_KEY]: applied } })
+      ticket.release()
     }
-    return this.get(id)
   }
 
   /** The session's live runner between turns: a session control needs one, and never races a turn. */

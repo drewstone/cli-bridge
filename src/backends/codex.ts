@@ -125,6 +125,8 @@ function codexThread(readOnly: boolean, config?: Record<string, unknown>): Recor
 
 export class CodexBackend implements NativeSessionBackend {
   readonly userHostConfiguration = true
+  /** An isolated session's CODEX_HOME, with its thread store, is stateDir/sha256(session id) (`nativeHome`). */
+  readonly nativeStatePerSession = 'isolated'
   readonly nativeResume = true
   readonly nativeImageInput = true
   readonly name = 'codex'

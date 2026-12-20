@@ -276,6 +276,8 @@ export class LiveNativeSession implements NativeSession {
   private connection: AcpConnection | null = null
   private live: LiveSession | null = null
   private turnState: TurnState | null = null
+  /** The session control running between turns, if any: a turn does not start on the wire until it ends. */
+  private controlling: string | null = null
   private completedTurns = 0
   /** The update just read was a steer command's reply, not model text. */
   private receipt = false
@@ -378,6 +380,7 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
+    if (this.controlling) throw new BackendError(`${this.options.name} native session is running ${this.controlling}; the turn waits for it to end`, 'upstream')
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
     const source = this.options.usageSource
@@ -579,6 +582,8 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session has a running turn; ${name} waits for it to end`, 'upstream')
+    if (this.controlling) throw new BackendError(`${this.options.name} native session is running ${this.controlling}; ${name} waits for it to end`, 'upstream')
+    this.controlling = name
     try {
       return await call(live)
     } catch (error) {
@@ -590,6 +595,8 @@ export class LiveNativeSession implements NativeSession {
         throw new BackendError(`${this.options.name} refused ${name}: ${this.publicDetail(error.message)}`, 'not_configured', undefined, { providerDispatch: 'not_started' })
       }
       throw new BackendError(`${this.options.name} ${name} failed: ${this.publicDetail(acpErrorDetail(error))}${this.stderrTail()}`, 'upstream')
+    } finally {
+      this.controlling = null
     }
   }
 
