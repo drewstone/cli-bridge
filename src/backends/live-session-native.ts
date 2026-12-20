@@ -4,7 +4,7 @@
  * hands the driver the process's stdio (or an HTTP wire's address) as a `Transport`; the driver speaks the wire.
  * Every native session the Bridge runs on a shared driver opens here, on the same clients the Sandbox uses: the
  * ACP agents (`wireAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts), Claude (`claude-stream`), Codex
- * (`codex-app-server`), Pi (`pi-rpc`) and Exo (`exo-serve`).
+ * (`codex-app-server`), Pi (`pi-rpc`), Exo (`exo-serve`) and OpenCode (`opencode-http`, opencode-serve.ts).
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
  * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
@@ -26,8 +26,10 @@ import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } fr
 import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { codexAppServerDriver } from '@tangle-network/sdk-cli-runner/wire/codex-app-server'
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
+import { opencodeHttpDriver } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
-import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type SessionStart, type Transport, type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
+import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type PermissionRule, type SessionStart, type Transport,
+  type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
 import { readFile } from 'node:fs/promises'
 import type { NativeRunnerCommand, NativeSession, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
@@ -39,13 +41,14 @@ import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
 /** A launch of a wire that keeps one session in one process; the per-turn `exec` wire is not one. */
-export type NativeLaunch = Exclude<WireLaunch, { kind: 'exec' | 'opencode-http' }>
+export type NativeLaunch = Exclude<WireLaunch, { kind: 'exec' }>
 
 /** The shared driver for each session wire other than ACP, which the Bridge opens itself for its MCP servers. */
 const DRIVERS = {
   'claude-stream': claudeStreamDriver,
   'codex-app-server': codexAppServerDriver,
   'exo-serve': exoServeDriver,
+  'opencode-http': opencodeHttpDriver,
   'pi-rpc': piRpcDriver,
 } as const
 
@@ -174,6 +177,51 @@ function acpErrorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/**
+ * OpenCode's events, each text or reasoning delta joined with the deltas of its kind queued right behind it.
+ *
+ * Each delta becomes a canonical event that carries the part's whole text, and the Bridge checks and stores that
+ * text per event, so an event costs more as the part grows. A turn that reasons at length outruns it: one 145,738
+ * character part (Tangle Sandbox, 2026-12-15) cost about 33 ms an event against OpenCode's 10 to 25 ms a delta. The
+ * driver's events are read as they arrive and deltas queue only while the Bridge is behind, so joining them keeps it
+ * level with OpenCode and costs a turn that keeps up nothing: a run of one kind is one part to every turn reader,
+ * and the joined delta is what the separate ones would have appended.
+ */
+async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterable<WireEvent> {
+  const events = source[Symbol.asyncIterator]()
+  const queue: WireEvent[] = []
+  // Written by the reader below, which runs ahead of this generator's consumer.
+  const pump: { ended: { error?: unknown } | null; wake: (() => void) | null; stopped: boolean } = { ended: null, wake: null, stopped: false }
+  void (async () => {
+    try {
+      for (let next = await events.next(); !next.done && !pump.stopped; next = await events.next()) { queue.push(next.value); pump.wake?.() }
+      pump.ended = {}
+    } catch (error) {
+      pump.ended = { error }
+    }
+    pump.wake?.()
+  })()
+  try {
+    for (;;) {
+      const first = queue.shift()
+      if (!first) {
+        const ended = pump.ended
+        if (ended) { if ('error' in ended) throw ended.error; return }
+        await new Promise<void>((resolve) => { pump.wake = resolve })
+        pump.wake = null
+        continue
+      }
+      if (first.kind !== 'text' && first.kind !== 'reasoning') { yield first; continue }
+      let delta = first.delta
+      while (queue[0]?.kind === first.kind) delta += (queue.shift() as typeof first).delta
+      yield delta === first.delta ? first : { ...first, delta }
+    }
+  } finally {
+    pump.stopped = true
+    if (!pump.ended) void events.return?.()?.catch(() => {})
+  }
+}
+
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 /** The longest Claude stream-json line the Bridge holds to read its message id (a tool result can be large). */
 const CLAUDE_WIRE_LINE_MAX = 64 * 1024 * 1024
@@ -205,8 +253,15 @@ export interface OpenNativeSessionOptions {
   afterOpen?: (live: AcpSession) => Promise<void>
   /** The usage row of a non-ACP launch: the harness row's `events.usage`, which reads the wire's own records. */
   usageRow?: UsageRow | null
-  /** Where an HTTP wire's server listens (exo-serve); a stdio wire speaks on the spawned process's pipes. */
-  http?: { baseUrl: string; authorization?: string }
+  /** Where an HTTP wire's server listens (exo-serve; OpenCode on a Unix socket); a stdio wire speaks on the spawned process's pipes. */
+  http?: { baseUrl: string; authorization?: string; socketPath?: string }
+  /** Native permission rules a new session is created with, on a wire that fixes them then (OpenCode). */
+  permission?: readonly PermissionRule[]
+  /**
+   * The turn control that runs a `toolChoice: 'none'` turn with no tools (OpenCode's text-only agent), or the
+   * reason the launch cannot; without it the wire has no such turn and the choice is not applied.
+   */
+  toolChoiceNone?: { method: string; params: unknown } | BackendError
   /** Open by forking `resumeSessionId` instead of continuing it. */
   fork?: boolean
   /** What each turn's prompt carries for the row's controls (Codex's model, a `turn/start` field). */
@@ -282,6 +337,8 @@ export class LiveNativeSession implements NativeSession {
   /** The session control running between turns, if any: a turn does not start on the wire until it ends. */
   private controlling: string | null = null
   private completedTurns = 0
+  /** The newest native message id a turn reported (OpenCode's), its context boundary. */
+  private nativeMessageId: string | null = null
   /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
   private readonly claudeWire = { line: '', lastUuid: null as string | null, selfTurn: false, unreadable: 0 }
   /** The update just read was a steer command's reply, not model text. */
@@ -316,6 +373,12 @@ export class LiveNativeSession implements NativeSession {
   }
 
   providerSessionId(): string | null { return this.live?.nativeSessionId ?? null }
+  /** Only a fully consumed turn can name its committed native message boundary. */
+  get capturedMessageId(): string | null { return this.turnState ? null : this.nativeMessageId }
+  /** The wire this session speaks. */
+  get wire(): NativeLaunch['kind'] { return this.launch.kind }
+  /** A wire that reports what became of each steer in the turn itself (OpenCode). */
+  private get reportsSteers(): boolean { return this.launch.kind === 'opencode-http' }
   isClosed(): boolean { return this.life.closed }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
@@ -323,7 +386,8 @@ export class LiveNativeSession implements NativeSession {
   /** Initialize the agent, then open the session: continue the given one, or create one with its setup. */
   async start(signal?: AbortSignal): Promise<void> {
     const { name, cwd, mcpServers, resumeSessionId, setup, requestTimeoutMs } = this.options
-    const start: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId } : { mode: 'new', cwd }
+    const start: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId }
+      : { mode: 'new', cwd, ...(this.options.permission ? { permission: this.options.permission } : {}) }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
     const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
     const launch = this.launch
@@ -381,7 +445,7 @@ export class LiveNativeSession implements NativeSession {
     return publicErrorText(this.options.publicText?.(text) ?? text, maxChars)
   }
 
-  async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
@@ -391,6 +455,9 @@ export class LiveNativeSession implements NativeSession {
       throw new BackendError(`${this.options.name} is running a turn it started itself (a background task ended); the turn waits for it to end`,
         'upstream', undefined, { providerDispatch: 'not_started' })
     }
+    const textOnly = toolChoice === 'none' ? this.options.toolChoiceNone : undefined
+    if (textOnly instanceof BackendError) throw textOnly
+    const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
     const source = this.options.usageSource
@@ -401,10 +468,20 @@ export class LiveNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       try {
-        for await (const event of this.withServerRequests(live.prompt({ blocks: await this.blocks(prompt, options), turnControls: [...(this.options.turnControls ?? [])] }, signal))) {
+        const events = live.prompt({ blocks: await this.blocks(prompt, options), turnControls }, signal)
+        for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
           yield* state.steered.splice(0)
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
-          if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
+          if (event.kind === 'steer') {
+            yield { type: 'steer', ...(event.operationId ? { operationId: event.operationId } : {}), state: event.state }
+            continue
+          }
+          if (event.kind === 'usage') {
+            usage = this.decode(event.record, usage)
+            // OpenCode's step receipts are each one model call's own record, which its turn reader reads.
+            if (this.launch.kind === 'opencode-http') yield { type: LIVE_WIRE_EVENT, event }
+            continue
+          }
           if (event.kind === 'stop') { stop = event; continue }
           yield { type: LIVE_WIRE_EVENT, event }
         }
@@ -419,13 +496,17 @@ export class LiveNativeSession implements NativeSession {
       yield* state.steered.splice(0)
       state.settled = true
       if (stop?.reason !== 'error') this.completedTurns += 1
+      const opencode = this.launch.kind === 'opencode-http'
+      if (opencode && typeof stop?.native?.messageID === 'string') this.nativeMessageId = stop.native.messageID
       yield {
         type: LIVE_TURN_SETTLED,
         stopReason: stop?.reason ?? 'end',
         ...(counted(usage) ? { usage } : {}),
-        // The structured value a schema-bound turn ends with (Claude's `result.structured_output`).
-        ...(this.outputSchemaDigest !== undefined && stop?.native ? { structured: stop.native.structured_output } : {}),
+        // The structured value a schema-bound turn ends with (Claude's `result.structured_output`, OpenCode's `structured`).
+        ...(this.outputSchemaDigest !== undefined && stop?.native ? { structured: stop.native.structured_output ?? stop.native.structured } : {}),
         ...(stop?.reason === 'error' ? { error: this.publicDetail(stop.error ?? 'the agent failed the turn', 1_000) } : {}),
+        // OpenCode's own record of the turn's end: its typed failure, for the turn reader.
+        ...(opencode && stop?.native ? { native: stop.native } : {}),
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
@@ -482,7 +563,8 @@ export class LiveNativeSession implements NativeSession {
     if (command) state.receipts += 1
     try {
       const { applied } = await live.steer(await this.blocks(prompt), operationId ?? '')
-      if (!state.settled) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
+      // A wire that reports each steer's outcome in the turn has nothing to report at admission.
+      if (!state.settled && !this.reportsSteers) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
     } catch (error) {
       if (command) state.receipts = Math.max(0, state.receipts - 1)
       throw new BackendError(`${this.options.name} ${this.launch.kind} did not take the steer: ${this.publicDetail(error instanceof Error ? error.message : String(error))}`, 'upstream')
@@ -639,6 +721,19 @@ export class LiveNativeSession implements NativeSession {
   }
 
   /**
+   * End the running turn from the Bridge's side and keep the process: the wire cancels its prompt, and the turn
+   * settles with the failure the Bridge recorded. A wire that does not answer is stopped instead.
+   */
+  async interruptTurn(): Promise<void> {
+    if (this.life.closed || !this.live || !this.turnState) return
+    try {
+      await this.live.cancel()
+    } catch {
+      await this.abort()
+    }
+  }
+
+  /**
    * Claude's stream-json lines, read beside the driver: the last message id Claude wrote, including the turns it starts
    * itself after a background task ends, which the driver drops between the Bridge's turns. A message between turns
    * opens such a turn, and its result closes it.
@@ -670,15 +765,18 @@ export class LiveNativeSession implements NativeSession {
 
   /**
    * The agent session and its revision, read only between turns. Claude's revision is the last message id on its
-   * stream, so a turn Claude started itself moves it; another wire's is the turns this process has completed.
+   * stream, so a turn Claude started itself moves it; OpenCode's is its newest message id, which names the same
+   * committed history whichever process continues it; another wire's is the turns this process has completed.
    */
   async contextBoundary(input: {
     runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string
   }): Promise<NativeContextBoundaryProof | null> {
     const sessionId = this.live?.nativeSessionId
-    if (this.life.closed || this.turnState || this.claudeWire.selfTurn || !sessionId || this.completedTurns === 0) return null
+    if (this.life.closed || this.turnState || this.claudeWire.selfTurn || !sessionId) return null
+    const opencode = this.launch.kind === 'opencode-http'
+    if (opencode ? !this.nativeMessageId : this.completedTurns === 0) return null
     const position = this.launch.kind === 'claude-stream' ? this.claudeWire.lastUuid ?? `turns-${this.completedTurns}` : this.completedTurns
-    const revision = `${this.launch.kind}:${sessionId}:${position}`
+    const revision = opencode ? `opencode:${sessionId}:${this.nativeMessageId}` : `${this.launch.kind}:${sessionId}:${position}`
     return {
       ...input,
       requestDigest: input.requestDigest as `sha256:${string}`,
