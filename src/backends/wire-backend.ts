@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
 import { USAGE_ROWS, decodeUsage, usageState, type UsageRow } from '@tangle-network/harness-sessions'
 import type { WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, McpServerSpec, NativeSession, NativeSessionBackend, NativeSessionControl, NativeTurnOptions } from './types.js'
@@ -30,7 +31,7 @@ import { terminateSpawned } from '../executors/process-tree.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { contentToText } from './content.js'
-import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile } from './profile-mcp.js'
+import { buildAcpMcpServers, buildSessionMcpServers, resolveMcpServers, writeMcpConfigFile } from './profile-mcp.js'
 import { companionReach, startCompanion } from './wire-companion.js'
 import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
@@ -135,13 +136,19 @@ export function rowLaunch<K extends NativeLaunch['kind']>(row: HarnessRow, kind:
 
 /**
  * Where a launch takes the turn's MCP servers: inline in ACP's `session/new`, a private config file its args
- * name, a private copy of the agent's own configuration (its hooks' `configFile`), or nowhere the Bridge can
+ * name, the session start of a wire that opens with them (Droid's), a private copy of the agent's own configuration
+ * (its hooks' `configFile`), or nowhere the Bridge can
  * reach (an ACP agent that reads only its own config file and has no such hook, and every other wire, whose
  * driver opens a session without servers).
  */
-type McpRoute = { kind: 'session' } | { kind: 'file'; args: (path: string) => string[] } | { kind: 'agent-config' } | { kind: 'none' }
+type McpRoute = { kind: 'session' } | { kind: 'start' } | { kind: 'file'; args: (path: string) => string[] } | { kind: 'agent-config' }
+  | { kind: 'none' }
+
+/** Wires whose shared client takes the turn's MCP servers and the first turn's settings when its session opens. */
+const OPENS_WITH_SETTINGS: ReadonlySet<NativeLaunch['kind']> = new Set(['droid-jsonrpc'])
 
 function mcpRoute(launch: NativeLaunch, hooks: WireAgentHooks): McpRoute {
+  if (OPENS_WITH_SETTINGS.has(launch.kind)) return { kind: 'start' }
   if (launch.kind === 'acp' && launch.mcp === 'config-file' && hooks.configFile) return { kind: 'agent-config' }
   if (launch.kind !== 'acp' || launch.mcp === 'config-file') return { kind: 'none' }
   if (launch.mcp === 'session') return { kind: 'session' }
@@ -309,6 +316,7 @@ export class WireBackend implements NativeSessionBackend {
   private async open(req: ChatRequest, session: SessionRecord | null, args: string[], mode: { retained: boolean },
     signal?: AbortSignal): Promise<LiveNativeSession> {
     const opening = this.opening(req, session, mode.retained)
+    const calls = this.startCalls(opening)
     const companion = this.launch.kind === 'acp' ? this.launch.companion : undefined
     const reach = companion ? await companionReach(companion) : {}
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
@@ -345,6 +353,7 @@ export class WireBackend implements NativeSessionBackend {
       cwd,
       mcpServers: mcp.inline,
       resumeSessionId: session?.internalId || null,
+      ...(calls.length > 0 ? { calls } : {}),
       ...(opening.setup ? { setup: opening.setup } : {}),
       ...(opening.controls.length > 0 ? { controls: opening.controls } : {}),
       ...(usageRow ? { usageRow } : {}),
@@ -375,6 +384,7 @@ export class WireBackend implements NativeSessionBackend {
       return none
     }
     if (this.mcp.kind === 'session') return { ...none, inline: buildAcpMcpServers(specs) }
+    if (this.mcp.kind === 'start') return { ...none, inline: buildSessionMcpServers(specs) }
     const file = writeMcpConfigFile(specs, req.session_id, { typedStdio: true })
     return { ...none, args: file ? this.mcp.args(file.configPath) : [], ...(file ? { cleanup: () => file.cleanup() } : {}) }
   }
@@ -425,6 +435,20 @@ export class WireBackend implements NativeSessionBackend {
    * control runs the model its own configuration names, so a named model is refused instead of being dropped
    * while the configured one answers. `<name>/default` keeps the configured model.
    */
+  /**
+   * The first turn's model and effort as the row resolves them for a wire that takes its settings when its session
+   * opens (Droid's `initialize_session`); a control the row refuses there is refused before anything starts.
+   */
+  private startCalls(opening: SessionOpening): ResolvedControls['calls'] {
+    if (!OPENS_WITH_SETTINGS.has(this.launch.kind) || !this.row) return []
+    const value = (control: string): string | undefined => opening.controls.find((entry) => entry.control === control)?.value
+    const model = value('model'), effort = value('effort')
+    const resolved = resolveControls(this.row, this.launch.kind, { ...(model ? { model } : {}), ...(effort ? { effort } : {}) })
+    const refused = resolved.refused[0]
+    if (refused) throw new BackendError(`${this.name}: ${refused.detail}`, 'capability_denied', undefined, { providerDispatch: 'not_started' })
+    return resolved.calls
+  }
+
   private sessionModel(model: string): string | null {
     const prefix = this.aliases.find((id) => model === id || model.startsWith(`${id}/`))
     const named = prefix && model !== prefix ? model.slice(prefix.length + 1) : ''
@@ -499,6 +523,9 @@ export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = 
     const launch = wireAgentLaunch[name]
     return launch.kind === 'acp' && launch.usage === 'session-store' && row ? [[name, { usageSource: storeUsageSource(row) }]] : []
   })),
+  // Droid runs the custom models its own settings name (`~/.factory/settings.json` `customModels`), requested as
+  // `factory-droids/custom:<id>`; the bare id runs Droid's default. Its home may be moved by FACTORY_HOME_OVERRIDE.
+  droid: { session: { models: true }, envPassthrough: ['FACTORY_HOME_OVERRIDE'] },
   // OpenClaw's Gateway and MCP servers come from its own configuration (openclaw-config.ts).
   openclaw: { configFile: openclawConfigFile },
   grok: {

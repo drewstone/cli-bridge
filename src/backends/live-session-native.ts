@@ -25,6 +25,7 @@ import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, t
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
 import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { codexAppServerDriver } from '@tangle-network/sdk-cli-runner/wire/codex-app-server'
+import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-jsonrpc'
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
 import { opencodeHttpDriver } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
@@ -47,6 +48,7 @@ export type NativeLaunch = Exclude<WireLaunch, { kind: 'exec' }>
 const DRIVERS = {
   'claude-stream': claudeStreamDriver,
   'codex-app-server': codexAppServerDriver,
+  'droid-jsonrpc': droidJsonRpcDriver,
   'exo-serve': exoServeDriver,
   'opencode-http': opencodeHttpDriver,
   'pi-rpc': piRpcDriver,
@@ -241,7 +243,13 @@ export interface OpenNativeSessionOptions {
   name: string
   capabilities: AgentEnvironmentCapabilities
   cwd: string
+  /**
+   * The turn's MCP servers in the wire's shape: ACP's `session/new` servers, or, on a wire that takes them when its
+   * session opens (Droid), the shared client's `SessionMcpServer`s.
+   */
   mcpServers: ReadonlyArray<Record<string, unknown>>
+  /** The first turn's resolved controls, for a wire that takes its settings when its session opens (Droid). */
+  calls?: SessionStart['calls']
   /** An agent session id to continue; null opens a new one. */
   resumeSessionId: string | null
   setup?: AcpSessionSetup
@@ -386,8 +394,13 @@ export class LiveNativeSession implements NativeSession {
   /** Initialize the agent, then open the session: continue the given one, or create one with its setup. */
   async start(signal?: AbortSignal): Promise<void> {
     const { name, cwd, mcpServers, resumeSessionId, setup, requestTimeoutMs } = this.options
-    const start: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId }
+    const opened: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId }
       : { mode: 'new', cwd, ...(this.options.permission ? { permission: this.options.permission } : {}) }
+    const start: SessionStart = this.launch.kind === 'acp' ? opened : {
+      ...opened,
+      ...(mcpServers.length > 0 ? { mcpServers: mcpServers as unknown as NonNullable<SessionStart['mcpServers']> } : {}),
+      ...(this.options.calls?.length ? { calls: this.options.calls } : {}),
+    }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
     const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
     const launch = this.launch

@@ -30,7 +30,6 @@ import { WireBackend, wireAgentHooks, wireAgentLaunch } from './backends/wire-ba
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { OneShotBackend } from './backends/one-shot.js'
-import { DroidBackend } from './backends/droid.js'
 import { ExoBackend } from './backends/exo.js'
 import { oneShotAgents } from './backends/one-shot-agents.js'
 import { PrimeBackend } from './backends/prime.js'
@@ -220,8 +219,6 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     } else if (kind === 'one-shot') {
       registry.register(new OneShotBackend({ name: harness, alias: name, bin: config[`${name}Bin`], agent: oneShotAgents[name],
         timeoutMs: config.cliTimeoutMsDefault }))
-    } else if (kind === 'droid') {
-      registry.register(new DroidBackend({ bin: config.droidBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'exo') {
       registry.register(new ExoBackend({ bin: config.exoBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'prime') {
