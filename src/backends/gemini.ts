@@ -39,7 +39,7 @@ import {
   materializeMcpServersForGemini,
   resolveMcpServers,
 } from './profile-mcp.js'
-import { contentToText } from './content.js'
+import { flattenMessages } from './content.js'
 import { hostSpawner } from '../executors/host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { versionHealth } from './health.js'
@@ -375,7 +375,7 @@ export class GeminiBackend implements NativeSessionBackend {
     // `.gemini/system.md` by provisionProfileWorkspace. Adding it to the
     // request text as well applies the same instruction twice and demotes one
     // copy to user content. Request messages remain independent input.
-    const flat = this.flattenPrompt(req.messages)
+    const flat = flattenMessages(req.messages)
     return wantsJsonObject(req) ? `${JSON_MODE_DIRECTIVE}\n\n${flat}` : flat
   }
 
@@ -404,11 +404,6 @@ export class GeminiBackend implements NativeSessionBackend {
       return rest.length > 0 ? rest : null
     }
     return null
-  }
-
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 }
 

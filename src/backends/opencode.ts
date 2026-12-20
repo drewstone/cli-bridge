@@ -45,7 +45,7 @@ import { createPrivateTemporaryRoot } from '../runtime/private-temporary.js'
 import { dirname, join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { contentToText, toolResult } from './content.js'
+import { flattenMessages, toolResult } from './content.js'
 import { scopedHostExecutorSnapshot, scopedHostSpawner } from '../executors/scoped-host.js'
 import { outsideRunCapture } from '../executors/raw-capture.js'
 import { hostExecutorSnapshot } from '../executors/host.js'
@@ -373,7 +373,7 @@ export class OpencodeBackend implements NativeSessionBackend {
 
     // OpenCode's --format json frames runner events. The answer format belongs to this turn,
     // whether the prompt goes to stdin, a waiting server or a resumed session.
-    const task = this.flattenPrompt(resolvePromptMessages(req, session, 'opencode'))
+    const task = flattenMessages(resolvePromptMessages(req, session, 'opencode'))
     const prompt = wantsJsonObject(req) ? `${JSON_MODE_DIRECTIVE}\n\n${task}` : task
     const model = opencodeModelSpec(req.model)
 
@@ -818,11 +818,6 @@ export class OpencodeBackend implements NativeSessionBackend {
       // Stops the process, then removes its private config directory and MCP config and frees its executor slot.
       await standby.close().catch(() => {})
     }
-  }
-
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 
 }

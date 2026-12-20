@@ -56,7 +56,7 @@ import {
 import {
   resolvePromptMessages,
 } from './profile-prompt.js'
-import { contentToText } from './content.js'
+import { flattenMessages } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForProcessClose } from './process-lines.js'
@@ -453,7 +453,7 @@ export class KimiBackend implements NativeSessionBackend {
    * spawning a real subprocess.
    */
   buildPrompt(req: ChatRequest, session: SessionRecord | null): string {
-    const flat = this.flattenPrompt(resolvePromptMessages(req, session, 'kimi-code'))
+    const flat = flattenMessages(resolvePromptMessages(req, session, 'kimi-code'))
     const preambles: string[] = []
     if (wantsJsonObject(req)) preambles.push(JSON_MODE_DIRECTIVE)
     return preambles.length > 0 ? `${preambles.join('\n\n')}\n\n${flat}` : flat
@@ -471,11 +471,6 @@ export class KimiBackend implements NativeSessionBackend {
     // configured default instead.
     if (lower.startsWith(this.prefix)) return fullModel
     return null
-  }
-
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 }
 

@@ -45,13 +45,16 @@ import {
 import {
   renderLocalHarnessProfilePreamble,
 } from './profile-prompt.js'
-import { contentToText, toolResult } from './content.js'
+import { contentToText, encodeMessages, toolResult } from './content.js'
 import { registerJailReadable } from '../jail/index.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { claudeUserMessage } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
+import type { EncodedInput } from '@tangle-network/sdk-cli-runner/wire/content'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { codexExecOutputSchema } from './codex.js'
@@ -114,6 +117,8 @@ export interface ClaudeNativeUsage {
 
 const MAX_UPSTREAM_ERROR_DETAIL_CHARS = 512
 export const CLAUDE_ARGV_LIMIT_BYTES = 120 * 1024
+/** What Claude's wire carries itself, from its registry row: images as base64. */
+const CLAUDE_CONTENT = HARNESS_ROWS['claude-code'].content
 
 /** Claude Code computes this amount locally from token prices, not a billing receipt.
  * https://code.claude.com/docs/en/costs#using-the-usage-command */
@@ -410,8 +415,10 @@ export class ClaudeBackend implements Backend {
     try {
     const provisioned = launch.profile
     const stdinInput = this.composeStdinInput(req, session)
-    const userText = stdinInput.messages[0]?.content ?? ''
-    const userFitsInArgv = Buffer.byteLength(userText, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
+    const userText = stdinInput.text
+    // An image reaches Claude only as a stream-json block, so a turn that carries one goes through stdin.
+    const userFitsInArgv = stdinInput.blocks.every((block) => block.type === 'text')
+      && Buffer.byteLength(userText, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES
     const findingsSchema = codexExecOutputSchema(req)
     const args = this.buildArgs(req, session, mode, launch.mcp, {
       userTextForArgv: userFitsInArgv ? userText : undefined,
@@ -504,7 +511,7 @@ export class ClaudeBackend implements Backend {
         if (!child.stdin) {
           throw new BackendError('claude subprocess has no stdin pipe', 'upstream')
         }
-        const writeResult = await writeStdinPayload(child.stdin, stdinInput.messages)
+        const writeResult = await writeStdinPayload(child.stdin, [{ role: 'user', content: claudeUserMessage(stdinInput.blocks) }], { format: 'raw' })
         if (!writeResult.ok) {
           throw new BackendError(`claude stdin write failed: ${writeResult.error}`, 'upstream')
         }
@@ -795,15 +802,12 @@ export class ClaudeBackend implements Backend {
     return args
   }
 
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
-  }
-
-  /** System instructions are delivered exclusively by the native prompt flags. */
-  composeStdinInput(req: ChatRequest, _session: SessionRecord | null): { messages: Array<{ role: 'user'; content: string }> } {
-    const content = this.flattenPrompt((req.messages ?? []).filter((message) => message.role !== 'system'))
-    return { messages: [{ role: 'user', content }] }
+  /**
+   * The user input of a turn, encoded for Claude's stream-json wire: inline images ride as base64 blocks.
+   * System instructions are delivered exclusively by the native prompt flags.
+   */
+  composeStdinInput(req: ChatRequest, _session: SessionRecord | null): EncodedInput {
+    return encodeMessages((req.messages ?? []).filter((message) => message.role !== 'system'), CLAUDE_CONTENT)
   }
 
   private extractModel(fullModel: string): string | null {

@@ -1131,21 +1131,20 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
   it('stdin carries ONLY user content when system fits in argv (default path)', () => {
     // JSON mode directive fits in argv, so stdin should contain only
     // the user message — no [SYSTEM INSTRUCTIONS] wrapper.
-    const { messages } = b.composeStdinInput(
+    const { text, blocks } = b.composeStdinInput(
       { ...baseReq, responseFormat: { type: 'json_object' } },
       null,
     )
-    expect(messages).toHaveLength(1)
-    expect(messages[0]?.role).toBe('user')
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('[SYSTEM INSTRUCTIONS]')
-    expect(messages[0]?.content).not.toContain('single JSON object')
+    expect(blocks).toEqual([{ type: 'text', text: 'summarize' }])
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('[SYSTEM INSTRUCTIONS]')
+    expect(text).not.toContain('single JSON object')
   })
 
   it('stdin user content is unwrapped when no system content present', () => {
-    const { messages } = b.composeStdinInput(baseReq, null)
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('[SYSTEM INSTRUCTIONS]')
+    const { text } = b.composeStdinInput(baseReq, null)
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('[SYSTEM INSTRUCTIONS]')
   })
 
   it('agent_profile preamble routes to argv, NOT stdin', () => {
@@ -1155,9 +1154,9 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
       ...baseReq,
       agent_profile: { name: 'x', permissions: { edit: 'allow' } } as any,
     }
-    const { messages } = b.composeStdinInput(profiled, null)
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('permission posture')
+    const { text } = b.composeStdinInput(profiled, null)
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('permission posture')
     // The profile surface summary goes to --append-system-prompt. Note what is
     // NOT here: prompt.systemPrompt. It REPLACES claude-code's own prompt, so
     // it rides --system-prompt (see tests/prompt-intent.test.ts) and can never
@@ -1180,7 +1179,7 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
     expect(args[args.indexOf('--append-system-prompt-file') + 1]).toBe('append.md')
     expect(values.get('system') === 'replace ' + text).toBe(true)
     expect(values.get('append')?.startsWith('append\n\n' + text)).toBe(true)
-    expect(b.composeStdinInput(req, null).messages[0]?.content).toBe('summarize')
+    expect(b.composeStdinInput(req, null).text).toBe('summarize')
   })
 
 })

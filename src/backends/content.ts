@@ -1,15 +1,65 @@
+import type { InputPart } from '@tangle-network/agent-interface'
+import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import { encodeInput, type EncodedInput } from '@tangle-network/sdk-cli-runner/wire/content'
 import type { ChatDelta, ChatMessage, ChatMessageContent, ChatContentPart } from './types.js'
 
-export interface ImageAttachment {
-  data: Buffer
-  mediaType: string
+/** What a route that sends only text accepts: every attachment stays a marker in the text. */
+export const TEXT_ONLY: HarnessRow['content'] = { image: 'none', file: 'none', mediaTypes: [] }
+
+/**
+ * One chat content part as the shared `InputPart`. An image whose bytes ride inline becomes a `data:` URL, the
+ * form the shared encoder carries as base64, and is labelled by its media type so its marker never prints the bytes.
+ */
+function toInputPart(part: ChatContentPart): InputPart {
+  if (part.type === 'text') return { type: 'text', text: part.text }
+  if (part.type === 'file') {
+    const { filename, mediaType, url, path, content } = part
+    return { type: 'file', ...defined({ filename, mediaType, url, path, content }) }
+  }
+  // A tool result can hold parts of other shapes (an MCP image carries `data`); those keep a bare marker.
+  const linked = part.type === 'image' ? undefined : (part as { image_url?: string | { url?: string } }).image_url
+  const value = part.type === 'image' ? part.image ?? part.url : typeof linked === 'string' ? linked : linked?.url
+  const declared = part.type === 'image' ? part.mediaType ?? part.mimeType : undefined
+  const url = value === undefined || /^[a-z][a-z0-9+.-]*:/i.test(value) ? value : `data:${declared ?? 'image/jpeg'};base64,${value}`
+  const mediaType = declared ?? (url === undefined ? undefined : /^data:([^;,]+)/i.exec(url)?.[1])
+  const { filename, path } = part.type === 'image' ? part : { filename: undefined, path: undefined }
+  const label = filename ?? (path === undefined && url?.startsWith('data:') ? mediaType ?? 'image' : undefined)
+  return { type: 'image', ...defined({ filename: label, mediaType, url, path }) }
 }
 
-export function flattenMessages(messages: ChatMessage[], options: { includeSystem?: boolean } = {}): string {
+function defined<T extends Record<string, string | undefined>>(fields: T): { [K in keyof T]?: string } {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as { [K in keyof T]?: string }
+}
+
+export function toInputParts(content: ChatMessageContent): InputPart[] {
+  if (content === null) return []
+  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : []
+  return content.map(toInputPart)
+}
+
+/**
+ * The messages of one turn, encoded for a route that accepts `accepts` (a registry row's `content`). One message
+ * is its own parts; several are each led by their `[role]`. Every attachment the route cannot carry stays in the
+ * text as its marker and is listed in `withheld`.
+ */
+export function encodeMessages(messages: readonly ChatMessage[], accepts: HarnessRow['content']): EncodedInput {
+  if (messages.length === 1) return encodeInput(toInputParts(messages[0]!.content), accepts)
+  return encodeInput(messages.flatMap((message) => {
+    const parts = toInputParts(message.content)
+    const first = parts.findIndex((part) => part.type === 'text')
+    if (first < 0) return [{ type: 'text' as const, text: `[${message.role}]` }, ...parts]
+    return parts.map((part, index) => index === first && part.type === 'text' ? { ...part, text: `[${message.role}] ${part.text}` } : part)
+  }), accepts)
+}
+
+export function flattenMessages(messages: readonly ChatMessage[], options: { includeSystem?: boolean } = {}): string {
   const includeSystem = options.includeSystem ?? true
-  const visibleMessages = includeSystem ? messages : messages.filter((m) => m.role !== 'system')
-  if (visibleMessages.length === 1) return contentToText(visibleMessages[0]?.content ?? '')
-  return visibleMessages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
+  return encodeMessages(includeSystem ? messages : messages.filter((m) => m.role !== 'system'), TEXT_ONLY).text
+}
+
+/** One message's content as the text a model reads, every attachment a marker. */
+export function contentToText(content: ChatMessageContent): string {
+  return encodeInput(toInputParts(content), TEXT_ONLY).text
 }
 
 /**
@@ -47,71 +97,8 @@ export function toolResult(id: string, name: string, isError: boolean, content: 
   return isError ? { id, name, status: 'error', ...(text ? { error: text } : {}) } : { id, name, status: 'completed', ...(text === undefined ? {} : { output: text }) }
 }
 
-export function contentToText(content: ChatMessageContent): string {
-  if (content === null) return ''
-  if (typeof content === 'string') return content
-  return content.map((part) => {
-    if (part.type === 'text') return part.text
-    if (part.type === 'file') {
-      return `[File attachment: ${part.path ?? part.filename ?? part.url ?? 'file attachment'}]`
-    }
-    if (part.type === 'image' && part.image === undefined) {
-      return `[Image attachment: ${part.path ?? part.filename ?? part.url ?? imagePartMediaType(part)}]`
-    }
-    return `[Image attachment: ${imagePartMediaType(part)}]`
-  }).filter(Boolean).join('\n')
-}
-
-export function extractImageAttachments(messages: ChatMessage[]): ImageAttachment[] {
-  const images: ImageAttachment[] = []
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) continue
-    for (const part of message.content) {
-      const image = imagePartValue(part)
-      if (!image) continue
-      const parsed = parseImageValue(image, imagePartMediaType(part))
-      if (parsed) images.push(parsed)
-    }
-  }
-  return images
-}
-
-function imagePartValue(part: ChatContentPart): string | undefined {
-  if (part.type === 'image_url' || part.type === 'input_image') {
-    return typeof part.image_url === 'string' ? part.image_url : part.image_url.url
-  }
-  if (part.type === 'image') return part.image ?? part.url
-  return undefined
-}
-
-function imagePartMediaType(part: ChatContentPart): string {
-  if (part.type === 'image') return part.mediaType ?? part.mimeType ?? 'image/jpeg'
-  const value = imagePartValue(part)
-  return mediaTypeFromDataUrl(value) ?? 'image/jpeg'
-}
-
-function parseImageValue(value: string, fallbackMediaType: string): ImageAttachment | null {
-  const dataUrl = /^data:([^;,]+)?(?:;[^,]*)?;base64,(.+)$/i.exec(value)
-  if (dataUrl) {
-    const base64 = dataUrl[2]
-    if (!base64) return null
-    return {
-      mediaType: dataUrl[1] || fallbackMediaType,
-      data: Buffer.from(base64, 'base64'),
-    }
-  }
-
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length > 64) {
-    return {
-      mediaType: fallbackMediaType,
-      data: Buffer.from(value, 'base64'),
-    }
-  }
-
-  return null
-}
-
-function mediaTypeFromDataUrl(value?: string): string | undefined {
-  if (!value) return undefined
-  return /^data:([^;,]+)/i.exec(value)?.[1]
+/** The inline images of `messages` as the shared encoder carries them to a wire that takes base64. */
+export function extractImageAttachments(messages: readonly ChatMessage[]): { data: Buffer; mediaType: string }[] {
+  return messages.flatMap((message) => encodeInput(toInputParts(message.content), { image: 'base64', file: 'none', mediaTypes: [] }).blocks)
+    .flatMap((block) => block.type === 'image' ? [{ data: Buffer.from(block.data, 'base64'), mediaType: block.mediaType }] : [])
 }

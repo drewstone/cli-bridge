@@ -268,6 +268,10 @@ Model id routes via harness prefix.
 The OpenAI-compatible default is non-streaming; pass `stream: true` for SSE.
 Session resume uses the `session_id` body field or `X-Session-Id` header.
 
+Message content may be a string or an array of `text`, `file`, `image`, `image_url` and `input_image` parts.
+Every backend describes an attachment to the model with the same text, the shared encoder's: the message text, then `Attached files:` and one `[Image: <path, filename or url>]` or `[File: <path, filename or url>]` line per attachment (an inline image is named by its media type).
+An image whose bytes are inline (a `data:` URL or a bare base64 string) also reaches the runner as image input when its registry row says its wire takes base64: Claude Code (a stream-json image block) and Prime (its rpc `images` field).
+
 When the bridge can verify a Kimi provider failure in the submitted turn's native record, `error.type` carries the native provider code. The optional `error.status` and `error.retryable` fields carry the provider’s reported HTTP status and retry decision. A response that already delivered content keeps that content with its terminal error.
 
 Extra fields this bridge accepts beyond vanilla OpenAI:
