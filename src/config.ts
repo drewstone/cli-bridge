@@ -52,6 +52,7 @@ export const wireHarnesses = [
   wireHarness('grok', 'grok', 'acp'),
   wireHarness('dsh', 'deepseek-harness', 'acp'),
   wireHarness('goose', 'goose', 'acp'),
+  wireHarness('amp', 'amp', 'claude-stream'),
 ] as const
 export type WireHarnessName = typeof wireHarnesses[number][0]
 

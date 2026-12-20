@@ -13,7 +13,7 @@ export declare const localHarnesses: readonly [readonly ['claude', 'claude-code'
  * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
  * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind.
  */
-export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp']];
+export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['amp', 'amp', string, 'claude-stream']];
 export type WireHarnessName = typeof wireHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
@@ -36,8 +36,8 @@ export declare const localBackends: readonly [...({
     harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
-    name: "copilot" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
-    harness: "deepseek-harness" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
+    name: "amp" | "copilot" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
+    harness: "amp" | "deepseek-harness" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
     kind: 'wire';
 } | {
     name: "nanocode";
