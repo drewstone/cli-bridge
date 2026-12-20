@@ -62,12 +62,14 @@ export interface WireAgentHooks {
 
 /**
  * The registry row's launch variables the Bridge lays over the operator's environment on its host: only those that
- * turn off the agent's own telemetry or self-update. A row's other launch variables are the Sandbox's box setup
- * (Copilot's offline provider route, goose's `openai` provider without its keyring, Grok's folder trust); on the
- * Bridge the operator's environment and the user's own CLI configuration and login decide those, so the Bridge
- * does not set them. The row's native variable names still pass the operator's own value.
+ * turn off the agent's own telemetry or self-update, or make it load the session's MCP servers before it answers
+ * (Qwen's). A row's other launch variables are the Sandbox's box setup (Copilot's offline provider route, goose's
+ * `openai` provider without its keyring, Grok's folder trust); on the Bridge the operator's environment and the
+ * user's own CLI configuration and login decide those, so the Bridge does not set them. The row's native variable
+ * names still pass the operator's own value.
  */
-const BRIDGE_ROW_ENV: ReadonlySet<string> = new Set(['COPILOT_AUTO_UPDATE', 'DSH_TELEMETRY_MODE', 'GOOSE_TELEMETRY_OFF'])
+const BRIDGE_ROW_ENV: ReadonlySet<string> = new Set(['COPILOT_AUTO_UPDATE', 'DSH_TELEMETRY_MODE', 'GOOSE_TELEMETRY_OFF',
+  'QWEN_CODE_LEGACY_MCP_BLOCKING'])
 
 /**
  * Variables that grant an agent trust in a workspace's own configuration, never passed to a Bridge host agent, not

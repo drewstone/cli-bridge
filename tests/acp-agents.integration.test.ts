@@ -269,7 +269,8 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
     const capabilities = await fetch(`${bridge.url}/v1/capabilities?model=goose`, { signal: AbortSignal.timeout(15_000) })
     const document = await capabilities.json() as Record<string, any>
     expect(capabilities.status, JSON.stringify(document)).toBe(200)
-    expect(document.interactions?.kinds).toEqual([])
+    // No interaction kind is claimed: the document omits interactions, which the contract reads as none.
+    expect(document.interactions).toBeUndefined()
   }, 40_000)
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {

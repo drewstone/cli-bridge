@@ -669,8 +669,9 @@ export function acpNativeCapabilities(backend: string, controls: AcpSessionContr
     },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: [...kinds], answerFieldTypes: kinds.some((kind) => kind === 'question') ? ['select', 'text'] : ['select'], responseScopes: ['interaction'],
-      secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
+    // No kind offered is no interactions at all: absence is how the contract says a backend raises none.
+    ...(kinds.length > 0 ? { interactions: { kinds: [...kinds], answerFieldTypes: kinds.some((kind) => kind === 'question') ? ['select', 'text'] : ['select'],
+      responseScopes: ['interaction'], secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true } } : {}),
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
 }
