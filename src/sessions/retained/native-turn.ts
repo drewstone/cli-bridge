@@ -11,6 +11,8 @@ import {
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
+  CONTRACT_MAX_JSON_BYTES,
+  CONTRACT_MAX_STRING_LENGTH,
   interactionRequestDigest,
   permissionAnswerSpec,
   type AgentEnvironmentEvent,
@@ -442,16 +444,21 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
 }
 
 /**
- * The envelope contract's bound on one string (agent-interface CONTRACT_MAX_STRING_LENGTH, which the package root does not
- * re-export), which `part.state.error` takes. A command that exits non-zero with its whole output as the error passed it:
- * on 2026-12-20 four boxed codex lanes ended mid-work on outputs of 17,973 to 66,192 characters, the event refused as
- * `too_big` and the run failed. Over the bound the error keeps the tail, where a failure is reported, and says what was cut.
+ * A failed tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
+ * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
+ * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
+ * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
+ * characters (six bytes each once escaped) still fits. Both keep the tail, where a failure is reported, and say what was cut.
  */
-const TOOL_ERROR_BOUND = 16_384
+const TOOL_OUTPUT_CHARS = Math.floor(CONTRACT_MAX_JSON_BYTES / 8)
 
-function toolErrorTail(error: string): string {
-  const head = `[${error.length} chars, cut to the tail; output holds the whole text] …`
-  return head + error.slice(error.length - (TOOL_ERROR_BOUND - head.length))
+function tail(text: string, max: number, where: string): string {
+  if (text.length <= max) return text
+  const head = `[${text.length} chars, cut to the tail${where}] …`
+  let start = text.length - (max - head.length)
+  const unit = text.charCodeAt(start)
+  if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
+  return head + text.slice(start)
 }
 
 function toolPart(
@@ -480,13 +487,14 @@ function toolPart(
     }
   } else {
     const error = String(event?.error ?? event?.result ?? 'tool failed')
-    const cut = error.length > TOOL_ERROR_BOUND
+    const cut = error.length > CONTRACT_MAX_STRING_LENGTH
+    // More of the text stays in output when only the error carried it.
+    const output = event?.result ?? (cut ? error : undefined)
     state = {
       status: 'error',
       input,
-      error: cut ? toolErrorTail(error) : error,
-      // The whole text stays in output, whose bound is the event's serialized size, when only the error carried it.
-      output: event?.result ?? (cut ? error : undefined),
+      error: tail(error, CONTRACT_MAX_STRING_LENGTH, cut && event?.result === undefined ? '; output holds more' : ''),
+      output: typeof output === 'string' ? tail(output, TOOL_OUTPUT_CHARS, '') : output,
       time: { start: now, end: now },
     }
   }
