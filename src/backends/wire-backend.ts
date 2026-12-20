@@ -130,6 +130,47 @@ function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined
   return Object.fromEntries(Object.entries(fields).filter(([, count]) => count !== undefined)) as ChatDelta['usage']
 }
 
+/**
+ * One one-shot turn on a live session, as the chat stream: its text, usage and finish reason. An interaction is
+ * refused, since a one-shot turn has no one to answer it. The session is closed when the turn ends.
+ */
+export async function* liveChat(native: LiveNativeSession, prompt: string, signal: AbortSignal, name: string, wire: string):
+  AsyncIterable<ChatDelta> {
+  try {
+    const id = native.providerSessionId()
+    if (id) yield { internal_session_id: id }
+    for await (const frame of native.turn(prompt, signal)) {
+      const record = frame as Record<string, unknown>
+      if (record.type === LIVE_WIRE_EVENT) {
+        const event = record.event as WireEvent
+        // Reasoning, plans and tool calls stay off the OpenAI content stream.
+        if (event.kind === 'text' && event.delta) yield { content: event.delta }
+        else if (event.kind === 'interaction') {
+          // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
+          await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
+          throw new BackendError(`${name} ${event.ask} requests require a retained native session; cli-bridge cannot answer this request safely`,
+            'capability_denied')
+        }
+      } else if (record.type === LIVE_TURN_SETTLED) {
+        if (typeof record.error === 'string') {
+          yield { finish_reason: 'error' }
+          throw new BackendError(`${name} ${wire}: ${record.error.slice(0, 300)}`, 'upstream')
+        }
+        const usage = chatUsage(record.usage as LiveUsage | undefined)
+        if (usage) yield { usage }
+        yield { finish_reason: signal.aborted ? 'error' : record.stopReason === 'max_tokens' ? 'length' : 'stop' }
+        return
+      }
+    }
+    if (signal.aborted) throw new BackendError(`${name} ${wire} turn was cancelled`, 'aborted')
+  } catch (error) {
+    if (error instanceof BackendError) throw error
+    throw new BackendError(`${name} ${wire}: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
+  } finally {
+    await native.close().catch(() => {})
+  }
+}
+
 /** What a session of this backend opens with: ACP's `session/new` setup, or the wire settings it applies after opening. */
 interface SessionOpening {
   setup?: AcpSessionSetup
@@ -197,40 +238,7 @@ export class WireBackend implements NativeSessionBackend {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
     // The turn's signal cancels through the agent, then stops the process; it is not the spawn's.
     const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])])
-    const wire = this.launch.kind
-    try {
-      const id = native.providerSessionId()
-      if (id) yield { internal_session_id: id }
-      for await (const frame of native.turn(prompt, signal)) {
-        const record = frame as Record<string, unknown>
-        if (record.type === LIVE_WIRE_EVENT) {
-          const event = record.event as WireEvent
-          // Reasoning, plans and tool calls stay off the OpenAI content stream.
-          if (event.kind === 'text' && event.delta) yield { content: event.delta }
-          else if (event.kind === 'interaction') {
-            // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
-            await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
-            throw new BackendError(`${this.name} ${event.ask} requests require a retained native session; cli-bridge cannot answer this request safely`,
-              'capability_denied')
-          }
-        } else if (record.type === LIVE_TURN_SETTLED) {
-          if (typeof record.error === 'string') {
-            yield { finish_reason: 'error' }
-            throw new BackendError(`${this.name} ${wire}: ${record.error.slice(0, 300)}`, 'upstream')
-          }
-          const usage = chatUsage(record.usage as LiveUsage | undefined)
-          if (usage) yield { usage }
-          yield { finish_reason: signal.aborted ? 'error' : record.stopReason === 'max_tokens' ? 'length' : 'stop' }
-          return
-        }
-      }
-      if (signal.aborted) throw new BackendError(`${this.name} ${wire} turn was cancelled`, 'aborted')
-    } catch (error) {
-      if (error instanceof BackendError) throw error
-      throw new BackendError(`${this.name} ${wire}: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
-    } finally {
-      await native.close().catch(() => {})
-    }
+    yield* liveChat(native, prompt, signal, this.name, this.launch.kind)
   }
 
   /** Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. */

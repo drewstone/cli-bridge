@@ -26,7 +26,8 @@ import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-js
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
 import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type SessionStart, type Transport, type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
-import type { NativeRunnerCommand, NativeSession, NativeSessionControl } from './types.js'
+import { readFile } from 'node:fs/promises'
+import type { NativeRunnerCommand, NativeSession, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
 import type { SpawnResult } from '../executors/types.js'
@@ -199,6 +200,8 @@ export interface OpenNativeSessionOptions {
   http?: { baseUrl: string; authorization?: string }
   /** Open by forking `resumeSessionId` instead of continuing it. */
   fork?: boolean
+  /** What each turn's prompt carries for the row's controls (Codex's model, a `turn/start` field). */
+  turnControls?: Array<{ method: string; params: unknown }>
   /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort). */
   controls?: Array<{ control: NativeSessionControl; value: string }>
   /** Bound on every request except a prompt. */
@@ -280,7 +283,8 @@ export class LiveNativeSession implements NativeSession {
   async start(signal?: AbortSignal): Promise<void> {
     const { name, cwd, mcpServers, resumeSessionId, setup, requestTimeoutMs } = this.options
     const start: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId } : { mode: 'new', cwd }
-    const session = { meta: resumeSessionId ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
+    // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
+    const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
     const launch = this.launch
     const opening = launch.kind !== 'acp' ? openDriver(launch, this.transport, start, session) : (async () => {
       this.connection = await connectAcp(this.transport, { timeoutMs: requestTimeoutMs })
@@ -326,7 +330,7 @@ export class LiveNativeSession implements NativeSession {
     return tail ? ` (${tail})` : ''
   }
 
-  async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
@@ -340,7 +344,7 @@ export class LiveNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       try {
-        for await (const event of live.prompt({ blocks: this.blocks(prompt), turnControls: [] }, signal)) {
+        for await (const event of live.prompt({ blocks: await this.blocks(prompt, options), turnControls: [...(this.options.turnControls ?? [])] }, signal)) {
           yield* state.steered.splice(0)
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
@@ -371,8 +375,12 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
-  private blocks(prompt: string): ContentBlock[] {
-    return this.options.promptBlocks?.(prompt) ?? [{ type: 'text', text: prompt }]
+  /** The turn's text, and its images as the runner's own image input (base64 blocks the wire encodes). */
+  private async blocks(prompt: string, options?: NativeTurnOptions): Promise<ContentBlock[]> {
+    const text = this.options.promptBlocks?.(prompt) ?? [{ type: 'text' as const, text: prompt }]
+    const images = await Promise.all((options?.images ?? []).map(async (image): Promise<ContentBlock> =>
+      ({ type: 'image', mediaType: image.mediaType, data: (await readFile(image.path)).toString('base64') })))
+    return [...text, ...images]
   }
 
   /** One usage record of the turn, through the launch's usage row. Counters it cannot read leave it unreported. */
@@ -410,7 +418,7 @@ export class LiveNativeSession implements NativeSession {
     const command = this.launch.kind === 'acp' && typeof this.launch.steer === 'object' && 'command' in this.launch.steer
     if (command) state.receipts += 1
     try {
-      const { applied } = await live.steer(this.blocks(prompt), operationId ?? '')
+      const { applied } = await live.steer(await this.blocks(prompt), operationId ?? '')
       if (!state.settled) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
     } catch (error) {
       if (command) state.receipts = Math.max(0, state.receipts - 1)
@@ -536,12 +544,16 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
-  /** Close the session, end stdin so the agent exits on its own, then stop what remains. */
+  /**
+   * Close the session, then end the process: a stdio agent's stdin ends so it exits on its own before what remains
+   * is stopped; a service (an HTTP wire) has no stdin and is stopped.
+   */
   async close(): Promise<void> {
     if (!this.life.closed) {
       await this.live?.close().catch(() => {})
       this.connection?.close()
-      await new Promise<void>((resolve) => {
+      if (this.transport.kind === 'http') await this.life.terminate().catch(() => {})
+      else await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, CLOSE_GRACE_MS)
         timer.unref?.()
         this.life.onClose(() => { clearTimeout(timer); resolve() })

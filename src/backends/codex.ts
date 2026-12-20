@@ -33,7 +33,7 @@ import {
   resolvePromptMessages,
 } from './profile-prompt.js'
 import { codexFileChanges, codexMcpArguments, codexToolOutput } from './codex-tool-result.js'
-import { contentToText, toolResult } from './content.js'
+import { flattenMessages, toolResult } from './content.js'
 import { validateUpstreamBaseUrl } from './pi-inference-transport.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { sanitizeHostEnv } from '../executors/host.js'
@@ -48,9 +48,12 @@ import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentC
 import { CODEX_NATIVE_IMPORT_VERSIONS, CodexContextTransfer, validateCodexContextTransfer } from './codex-context-transfer.js'
 import { CODEX_DISABLED_FEATURE_ARGS, assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
-import { CodexNativeSession } from './codex-native-session.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
+import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
+import { acpNativeCapabilities, openNativeSession } from './live-session-native.js'
+import { rowLaunch } from './wire-backend.js'
 import { hostRequestJail } from '../jail/host-request.js'
-import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 
 export interface CodexBackendOptions {
   bin: string
@@ -90,11 +93,23 @@ export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown>
   return schema as Record<string, unknown>
 }
 
+const CODEX_ROW = HARNESS_ROWS.codex
+const CODEX_LAUNCH = rowLaunch(CODEX_ROW, 'codex-app-server')
+const CODEX_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[CODEX_ROW.events.usage] ?? null
+
+/**
+ * A thread's launch settings (`thread/start`, `thread/resume`): approval policy `untrusted`, so every approval Codex
+ * asks for reaches the Bridge, which answers it by the turn's interaction policy; the profile's sandbox, kept
+ * inside the Bridge jail; and, on the user's own Codex home, the request's MCP servers as config overrides.
+ */
+function codexThread(readOnly: boolean, config?: Record<string, unknown>): Record<string, unknown> {
+  return { approvalPolicy: 'untrusted', sandbox: readOnly ? 'read-only' : 'danger-full-access', ...(config ? { config } : {}) }
+}
+
 export class CodexBackend implements NativeSessionBackend {
   readonly userHostConfiguration = true
   readonly nativeResume = true
   readonly nativeImageInput = true
-  readonly nativePlanMode = true
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
@@ -215,45 +230,37 @@ export class CodexBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    const generic = genericCliBridgeCapabilities(this.name)
-    return {
-      ...generic,
-      sessions: { continue: true, list: true, messages: true },
-      nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-      interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
-        secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
-      workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
-    }
+    return acpNativeCapabilities(this.name, {}, CODEX_ROW)
   }
 
   /**
-   * A retained thread on `codex app-server` (codex-native-session.ts), which takes input mid-turn. It starts as a
+   * A retained thread on `codex app-server` (the shared codex-app-server wire client), which takes input mid-turn. It starts as a
    * one-shot turn does: the same jail, profile workspace, per-session CODEX_HOME with the turn's MCP servers, Router
    * route and subscription admission.
    */
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture } = await this.launch(req, session, signal ?? new AbortController().signal, {
-      head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
-    const native = new CodexNativeSession(spawned, {
+    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, turnControls } = await this.launch(req, session,
+      signal ?? new AbortController().signal, { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
+    const cleanup = capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState
+    if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); void cleanup() })
+      throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
+    }
+    req.subscriptionAdmission?.require()
+    const native = await openNativeSession(CODEX_LAUNCH, spawned, {
+      name: this.name,
       capabilities: this.nativeCapabilities(),
       cwd: cwd ?? process.cwd(),
-      resumeThreadId: session?.internalId || null,
-      readOnly,
-      ...(threadConfig ? { threadConfig } : {}),
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      setup: { meta: codexThread(readOnly, threadConfig), config: [] },
+      ...(turnControls.length > 0 ? { turnControls } : {}),
+      ...(CODEX_USAGE ? { usageRow: CODEX_USAGE } : {}),
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
-      cleanup: capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState,
-    })
-    try {
-      req.subscriptionAdmission?.require()
-      if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout)
-        throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
-      await native.start(signal)
-    } catch (error) {
-      await native.close().catch(() => {})
-      throw error
-    }
+      cleanup,
+    }, signal)
     return Object.assign(native, {
       ...(capture && { captureTurn: capture.bind(native) }),
       ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
@@ -267,7 +274,7 @@ export class CodexBackend implements NativeSessionBackend {
 
   /**
    * The command list of a short-lived app-server started the way a session's runner starts. It opens no thread
-   * and calls no model. A session with a live runner asks that runner instead (`CodexNativeSession.commands`):
+   * and calls no model. A session with a live runner asks that runner instead (its session's `commands`):
    * an unconfined subscription runner holds the account queue for its whole life, so a second process waits
    * behind it, and this one gives up after {@link COMMANDS_TIMEOUT_MS}.
    */
@@ -275,13 +282,17 @@ export class CodexBackend implements NativeSessionBackend {
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
     const stop = AbortSignal.any([AbortSignal.timeout(COMMANDS_TIMEOUT_MS), ...(signal ? [signal] : [])])
     const { cwd, spawned, releaseState } = await this.launch({ ...req, acquireDeadlineMs: COMMANDS_SLOT_WAIT_MS }, null, stop,
-      { head: ['app-server', '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
-    const native = new CodexNativeSession(spawned, { capabilities: this.nativeCapabilities(), cwd: cwd ?? process.cwd(),
-      resumeThreadId: null, readOnly: true, requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState })
+      { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
+    if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); releaseState() })
+      throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
+    }
+    // An ephemeral, read-only thread: nothing is written to the thread store and no model is called.
+    const native = await openNativeSession(CODEX_LAUNCH, spawned, { name: this.name, capabilities: this.nativeCapabilities(),
+      cwd: cwd ?? process.cwd(), mcpServers: [], resumeSessionId: null, setup: { meta: { ...codexThread(true), ephemeral: true }, config: [] },
+      requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState }, stop)
     try {
-      if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout)
-        throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
-      return await native.commands(stop)
+      return await native.commands()
     } finally {
       await native.close().catch(() => {})
     }
@@ -311,7 +322,7 @@ export class CodexBackend implements NativeSessionBackend {
       // `codex exec resume <id> <prompt>` if we have one, else `codex exec <prompt>`. --json emits JSONL events.
       head,
       ...(session?.internalId ? { resume: session.internalId } : {}),
-      tail: () => ['--', this.flattenPrompt(resolvePromptMessages(req, session, 'codex'))],
+      tail: () => ['--', flattenMessages(resolvePromptMessages(req, session, 'codex'))],
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     } catch (error) {
@@ -518,7 +529,9 @@ export class CodexBackend implements NativeSessionBackend {
   ): Promise<{ cwd: string | undefined; spawned: Awaited<ReturnType<Spawner>>; releaseState: () => void;
     invocation: NativeSubscriptionInvocation; readOnly: boolean; capture?: ReturnType<typeof retainedNativeCapture>
     /** `thread/start` config overrides: the request's MCP servers when the thread runs on the user's own Codex home. */
-    threadConfig?: Record<string, unknown> }> {
+    threadConfig?: Record<string, unknown>
+    /** What the row's controls ask of each turn on the app-server wire (its model, as a `turn/start` field). */
+    turnControls: ResolvedControls['calls'] }> {
     // The host user's configuration is the user's own Codex home: its config.toml with their MCP servers, AGENTS.md,
     // skills, prompts, hooks and thread store. The Bridge reads it in place and writes nothing there, so no private
     // home is made and the request's MCP servers travel as thread config overrides.
@@ -539,13 +552,19 @@ export class CodexBackend implements NativeSessionBackend {
     const routerArgs = plainRouterArgs(this.extractModel(req.model))
 
     const args: string[] = [...command.head]
+    // The provider is the Bridge's split of a model id; the model and effort are the row's controls, the resolver the Sandbox uses.
     if (splitProvider && splitProvider !== this.name) args.push('-c', `model_provider="${splitProvider}"`)
-    if (modelArg) args.push('-c', `model="${modelArg}"`)
     const reasoningEffort = nativeReasoningControl(
       'codex',
       resolveRequestedReasoningEffort(req, session),
     )
-    if (reasoningEffort) args.push('-c', `model_reasoning_effort="${reasoningEffort}"`)
+    const controls = resolveControls(CODEX_ROW, command.head[0] === 'exec' ? 'exec' : 'codex-app-server', {
+      ...(modelArg ? { model: modelArg } : {}),
+      ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+    })
+    const refused = controls.refused[0]
+    if (refused) throw new BackendError(`codex: ${refused.detail}`, 'capability_denied')
+    args.push(...controls.launch.args)
 
     if (command.resume) {
       args.splice(1, 0, 'resume', command.resume)
@@ -732,7 +751,7 @@ export class CodexBackend implements NativeSessionBackend {
       throw error
     }
     const threadConfig = userSetup ? codexMcpThreadConfig(mcpServers) : undefined
-    return { cwd, spawned, releaseState, invocation, readOnly, capture, ...(threadConfig ? { threadConfig } : {}) }
+    return { cwd, spawned, releaseState, invocation, readOnly, capture, turnControls: controls.calls, ...(threadConfig ? { threadConfig } : {}) }
   }
 
   private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {
@@ -758,11 +777,6 @@ export class CodexBackend implements NativeSessionBackend {
     } finally {
       if (onAbort) signal.removeEventListener('abort', onAbort)
     }
-  }
-
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
   }
 
   private extractModel(fullModel: string): string | null {
