@@ -32,6 +32,7 @@ import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-cont
 import { OneShotBackend } from './backends/one-shot.js'
 import { ExoBackend } from './backends/exo.js'
 import { oneShotAgents } from './backends/one-shot-agents.js'
+import { OpenclawBackend } from './backends/openclaw.js'
 import { PrimeBackend } from './backends/prime.js'
 import { SandboxBackend } from './backends/sandbox.js'
 import { createProfileCatalog, type ProfileCatalog } from './profiles/loader.js'
@@ -221,6 +222,8 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
         timeoutMs: config.cliTimeoutMsDefault }))
     } else if (kind === 'exo') {
       registry.register(new ExoBackend({ bin: config.exoBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
+    } else if (kind === 'openclaw') {
+      registry.register(new OpenclawBackend({ bin: config.openclawBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'prime') {
       registry.register(new PrimeBackend({
         bin: config.primeBin,
