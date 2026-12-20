@@ -24,5 +24,5 @@ allowBuilds:
   esbuild: true
 
 overrides:
-  '@tangle-network/agent-interface': 5.10.53
+  '@tangle-network/agent-interface': 5.10.56
   zod: 4.6.7

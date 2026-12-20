@@ -1,10 +1,13 @@
 /**
- * How each runner's own terminal UI is started.
+ * How each runner's own terminal UI is started: from the harness registry's rows, the same rows the
+ * sandbox sidecar launches from, so one start request means the same thing in both places.
  *
- * The bare binary is the terminal UI; a subcommand or a print flag is the headless form the other
- * backends use. An opening prompt is passed the way the runner's own command line takes one, so the
- * runner submits it when it is ready and nothing races its input. This is the same table the sandbox
- * sidecar launches from, so one start request means the same thing in both places.
+ * A row with a terminal launch (`row.tui`) names the arguments that open the UI and the ones that seed an
+ * opening prompt, which the runner submits itself when it is ready, so nothing races its input. Its
+ * binary is `row.names.binary`, or the one this Bridge is configured with for that backend. A runner
+ * whose headless launch takes a caller's session id (`session.contract.identity`) is given one here too,
+ * which makes its record exact to find; that holds where the bare binary is the UI, not where the UI is
+ * a subcommand with arguments of its own. The model is the row's model flag under the same rule.
  *
  * The runner starts with the Bridge user's own environment: home, login, settings, skills, hooks,
  * MCP servers and memory files. Nothing from the profile is written anywhere.
@@ -12,47 +15,55 @@
 
 import { randomUUID } from 'node:crypto'
 import type { AgentProfile, HarnessType } from '@tangle-network/agent-interface'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { Control, ControlSlot, HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import type { Config } from '../config.js'
 
-export type InteractiveRunner = 'claude-code' | 'codex' | 'pi' | 'opencode'
+/** A harness whose registry row declares a terminal launch. */
+export type InteractiveRunner = HarnessRow['names']['id']
+
+type TerminalLaunch = Extract<HarnessRow['tui'], { promptArgv: unknown }>
 
 interface RunnerLaunch {
-  bin: (config: Config) => string
-  /** Arguments for the terminal UI, the opening prompt last. */
-  args: (input: { prompt?: string; model?: string; nativeSessionId?: string }) => string[]
-  /** True when the runner lets the caller choose its session id, which makes its record exact to find. */
-  choosesSessionId: boolean
+  row: HarnessRow
+  tui: TerminalLaunch
+  /** Arguments that hand the runner the session id the Bridge chose, with `{id}` to fill. */
+  sessionIdArgs: readonly string[] | null
+  /** Arguments that select the model, with `{model}` to fill. */
+  modelArgs: readonly string[] | null
 }
 
-const RUNNERS: Record<InteractiveRunner, RunnerLaunch> = {
-  'claude-code': {
-    bin: (config) => config.claudeBin,
-    args: ({ prompt, model, nativeSessionId }) => [
-      ...(nativeSessionId ? ['--session-id', nativeSessionId] : []),
-      ...(model ? ['--model', model] : []),
-      ...(prompt ? [prompt] : []),
-    ],
-    choosesSessionId: true,
-  },
-  codex: {
-    bin: (config) => config.codexBin,
-    args: ({ prompt, model }) => [...(model ? ['--model', model] : []), ...(prompt ? [prompt] : [])],
-    choosesSessionId: false,
-  },
-  pi: {
-    bin: (config) => config.piBin,
-    args: ({ prompt, model, nativeSessionId }) => [
-      ...(nativeSessionId ? ['--session-id', nativeSessionId] : []),
-      ...(model ? ['--model', model] : []),
-      ...(prompt ? ['--', prompt] : []),
-    ],
-    choosesSessionId: true,
-  },
-  opencode: {
-    bin: (config) => config.opencodeBin,
-    args: ({ prompt, model }) => [...(model ? ['--model', model] : []), ...(prompt ? ['--prompt', prompt] : [])],
-    choosesSessionId: false,
-  },
+const flagArgs = (control: Control | undefined): readonly string[] | null => control?.via === 'flag' ? control.args : null
+
+/** A control's flag: the one every wire takes, else the one-shot launch's, which the same binary reads. */
+function slotFlag(slot: ControlSlot): readonly string[] | null {
+  return 'via' in slot ? flagArgs(slot) : flagArgs(slot.exec)
+}
+
+function runnerLaunch(row: HarnessRow): RunnerLaunch | null {
+  if ('via' in row.tui) return null
+  // Flags of the bare binary do not carry over to a subcommand that is the UI (`openclaw tui`).
+  const bare = row.tui.args.length === 0
+  const identity = row.session.kind === 'native' ? row.session.contract.identity : null
+  return {
+    row,
+    tui: row.tui,
+    sessionIdArgs: bare && identity?.kind === 'pre-minted' ? identity.args : null,
+    modelArgs: bare ? slotFlag(row.controls.model) : null,
+  }
+}
+
+const RUNNERS: ReadonlyMap<string, RunnerLaunch> = new Map(Object.values(HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)
+  .flatMap((row) => { const launch = runnerLaunch(row); return launch ? [[row.names.id, launch] as const] : [] }))
+
+/**
+ * The binary of a runner: the one this Bridge is configured with for the row's backend (`<NAME>_BIN`),
+ * else the row's own.
+ */
+export function interactiveBinary(config: Config, runner: InteractiveRunner): string {
+  const row = RUNNERS.get(runner)?.row
+  const configured = row?.names.bridge ? (config as unknown as Record<string, unknown>)[`${row.names.bridge}Bin`] : undefined
+  return typeof configured === 'string' && configured.length > 0 ? configured : row?.names.binary ?? runner
 }
 
 /** Profile fields a terminal session can honour: identity, and the model as a launch argument. */
@@ -70,11 +81,11 @@ const PARENT_SESSION_ENV_KEYS = [
 export class InteractiveLaunchRefused extends Error {}
 
 export function interactiveRunners(): InteractiveRunner[] {
-  return Object.keys(RUNNERS) as InteractiveRunner[]
+  return [...RUNNERS.keys()] as InteractiveRunner[]
 }
 
 export function isInteractiveRunner(harness: HarnessType | string | undefined): harness is InteractiveRunner {
-  return typeof harness === 'string' && Object.hasOwn(RUNNERS, harness)
+  return typeof harness === 'string' && RUNNERS.has(harness)
 }
 
 export interface InteractiveLaunch {
@@ -98,12 +109,26 @@ export function resolveInteractiveLaunch(config: Config, profile: AgentProfile, 
       `a terminal session runs with the Bridge user's own setup and does not apply profile field(s): ${unapplied.join(', ')}`)
   }
   const model = typeof profile.model?.default === 'string' && profile.model.default.length > 0 ? profile.model.default : undefined
-  const launch = RUNNERS[runner]
-  const nativeSessionId = launch.choosesSessionId ? randomUUID() : undefined
+  const launch = RUNNERS.get(runner)!
+  if (model && !launch.modelArgs) {
+    throw new InteractiveLaunchRefused(
+      `the terminal launch of ${runner} takes no model argument; start it without profile.model and select the model in ${runner} itself`)
+  }
+  if (prompt && !launch.tui.promptArgv) {
+    throw new InteractiveLaunchRefused(`the terminal launch of ${runner} takes no opening prompt; start it without one and type the prompt`)
+  }
+  const nativeSessionId = launch.sessionIdArgs ? randomUUID() : undefined
+  // One pass per argument, so a prompt or a model that spells a placeholder is never read as one.
+  const fill = (args: readonly string[], name: string, value: string): string[] => args.map((arg) => arg.replaceAll(`{${name}}`, () => value))
   return {
     runner,
-    command: launch.bin(config),
-    args: launch.args({ ...(prompt ? { prompt } : {}), ...(model ? { model } : {}), ...(nativeSessionId ? { nativeSessionId } : {}) }),
+    command: interactiveBinary(config, runner),
+    args: [
+      ...launch.tui.args,
+      ...(nativeSessionId && launch.sessionIdArgs ? fill(launch.sessionIdArgs, 'id', nativeSessionId) : []),
+      ...(model && launch.modelArgs ? fill(launch.modelArgs, 'model', model) : []),
+      ...(prompt && launch.tui.promptArgv ? fill(launch.tui.promptArgv, 'prompt', prompt) : []),
+    ],
     ...(model ? { model } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
   }

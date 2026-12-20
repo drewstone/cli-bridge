@@ -20,7 +20,7 @@ import {
   TerminalResizeSchema,
 } from '@tangle-network/agent-interface/environment-provider'
 import type { Config } from '../config.js'
-import { interactiveRunners } from '../interactive/launch.js'
+import { interactiveBinary, interactiveRunners } from '../interactive/launch.js'
 import { resolveExecutable } from '../interactive/pty.js'
 import { InteractiveError, InteractiveSessions } from '../interactive/sessions.js'
 
@@ -45,10 +45,8 @@ export function mountInteractive(app: Hono, deps: { config: Config; cwd: string;
 
   app.get('/v1/interactive', (c) => ok(c, {
     interactiveAgent: INTERACTIVE_AGENT,
-    runners: Object.fromEntries(interactiveRunners().map((runner) => {
-      const bin = { 'claude-code': deps.config.claudeBin, codex: deps.config.codexBin, pi: deps.config.piBin, opencode: deps.config.opencodeBin }[runner]
-      return [runner, { installed: resolveExecutable(bin, process.env.PATH) !== null }]
-    })),
+    runners: Object.fromEntries(interactiveRunners().map((runner) =>
+      [runner, { installed: resolveExecutable(interactiveBinary(deps.config, runner), process.env.PATH) !== null }])),
     sessions: sessions.list().map((status) => ({ status })),
   }))
 

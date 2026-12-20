@@ -1,6 +1,6 @@
 # Interactive terminal sessions
 
-The Bridge can run a coding agent's own terminal UI (Claude Code, Codex, Pi, OpenCode) as a retained session:
+The Bridge can run a coding agent's own terminal UI (every harness whose registry row declares a terminal launch: Claude Code, Codex, Pi, OpenCode, Kimi Code, Hermes, Factory Droid, Exo, OpenClaw, Prime, nanocode, Amp) as a retained session:
 start it, attach, type, resize, detach, reattach and stop it. The session survives the client. Beside the terminal
 bytes the Bridge emits canonical events read from the runner's own session record, so a client can journal the
 session without parsing terminal output.

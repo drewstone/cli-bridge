@@ -43,48 +43,49 @@ import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { versionHealth } from './health.js'
 import { attachNdjsonRpc, type JsonRpcMessage, type NdjsonRpc, RpcCallError } from './ndjson-rpc.js'
+import type { AcpAgentHooks, AcpLaunch } from './acp-agents.js'
 
 export interface AcpBackendOptions {
   /** Registry/backend name + model-id prefix: the harness id, e.g. 'hermes', 'github-copilot'. */
   name: string
   /** The Bridge's shorter key for the agent (`copilot`), also accepted as its model id. */
   alias?: string
-  /** Further model-id prefixes that reach this agent, such as `cursor` for Grok. */
-  aliases?: string[]
   /** Binary to spawn, e.g. 'hermes'. */
   bin: string
-  /** Subcommand args that start the ACP server. Default ['acp']. */
-  acpArgs?: string[]
   /**
-   * The args of a one-shot turn, which has no interaction policy to answer a permission request: the
-   * agent's own mode that runs every tool without asking. Default `acpArgs`, and a request is refused.
+   * How the agent starts, takes MCP servers, reports usage and takes input for a running turn: the
+   * registry's ACP launch (acp-agents.ts). Its `unattendedArgs` are the args of a one-shot turn, which has
+   * no interaction policy to answer a permission request: the agent's own mode that runs every tool without
+   * asking. Without them a one-shot turn starts as a session does, and a permission request is refused.
+   * Without a launch the agent starts as `<bin> acp`, takes its MCP servers in `session/new` and takes no
+   * input for a running turn.
    */
-  unattendedArgs?: string[]
-  /** Variables the Bridge sets for the agent. */
-  env?: Record<string, string>
-  /** The variables the agent reads its route from, carried past the host allowlist by exact name. */
-  envPassthroughKeys?: string[]
-  /** Adds the agent's credential to its environment from an owner-only file, never argv (Grok's Cursor key). */
-  credentials?: (env: NodeJS.ProcessEnv) => Promise<NodeJS.ProcessEnv>
-  /** How a session takes the profile's model, reasoning effort and prompt; without it they are refused. */
-  session?: AcpSessionControls
-  /**
-   * Launch args naming a private MCP config file, for an agent that ignores `mcpServers` in
-   * `session/new`. Without it the servers go inline in `session/new`.
-   */
-  mcpConfigArgs?: (path: string) => string[]
-  /** True when a prompt result's usage totals every prompt the process has answered. */
-  cumulativeUsage?: boolean
-  /** The agent's own record of its token counts, for an agent whose ACP answers carry none. */
-  usageSource?: AcpUsageSource
+  launch?: AcpLaunch
+  /** What the Bridge itself prepares for this agent: its credential, aliases, session controls and usage record. */
+  hooks?: AcpAgentHooks
   /** Operator fallback when the caller omits `execution.timeoutMs`; zero means none. */
   timeoutMs: number
   /** Subprocess spawner; defaults to the scoped host spawner. */
   spawner?: Spawner
-  /** How the agent takes input for its running turn. Without it a retained session refuses a steer. */
-  steer?: AcpSteer
   /** The operator's jail settings; a retained session resolves its own jail from them, as the chat route does. */
   jailEnv?: NodeJS.ProcessEnv
+}
+
+/**
+ * How the Bridge's client delivers input to a running turn, from the launch's `steer`. A launch that names
+ * a steer method of the agent's own has none here: this client sends no such request.
+ */
+function launchSteer(steer: AcpLaunch['steer']): AcpSteer | null {
+  if (steer === 'prompt' || steer === 'interrupt') return steer
+  return 'command' in steer ? { command: steer.command } : null
+}
+
+/** Launch args naming a private MCP config file, for a launch that takes its servers from one. */
+function launchMcpConfigArgs(mcp: AcpLaunch['mcp']): ((path: string) => string[]) | null {
+  if (mcp === 'session') return null
+  if (mcp === 'config-file') throw new Error('an ACP launch whose MCP servers are a config file must name the arguments that pass it')
+  const { configArgs } = mcp
+  return (path) => configArgs.map((arg) => arg.replaceAll('{path}', () => path))
 }
 
 /** Bound on every retained-session request except a prompt. */
@@ -149,22 +150,26 @@ export class AcpBackend implements NativeSessionBackend {
   private readonly jailEnv: NodeJS.ProcessEnv | undefined
 
   constructor(opts: AcpBackendOptions) {
+    const { launch, hooks = {} } = opts
     this.name = opts.name
     this.alias = opts.alias ?? opts.name
-    this.aliases = [this.name, this.alias, ...(opts.aliases ?? [])]
+    this.aliases = [this.name, this.alias, ...(hooks.aliases ?? [])]
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.bin = opts.bin
-    this.acpArgs = opts.acpArgs ?? ['acp']
-    this.unattendedArgs = opts.unattendedArgs ?? this.acpArgs
-    this.env = opts.env ?? {}
-    this.envPassthroughKeys = [...(opts.envPassthroughKeys ?? []), ...Object.keys(this.env)]
-    this.credentials = opts.credentials ?? null
-    this.controls = opts.session ?? {}
-    this.mcpConfigArgs = opts.mcpConfigArgs ?? null
-    this.cumulativeUsage = opts.cumulativeUsage ?? false
-    this.usageSource = opts.usageSource ?? null
+    this.acpArgs = [...(launch?.args ?? ['acp'])]
+    this.unattendedArgs = [...(launch?.unattendedArgs ?? this.acpArgs)]
+    this.env = { ...launch?.env }
+    this.envPassthroughKeys = [...(launch?.envPassthrough ?? []), ...Object.keys(this.env)]
+    this.credentials = hooks.credentials ?? null
+    this.controls = hooks.session ?? {}
+    this.mcpConfigArgs = launch ? launchMcpConfigArgs(launch.mcp) : null
+    this.cumulativeUsage = launch?.cumulativeUsage ?? false
+    if (launch?.usage === 'session-store' && !hooks.usageSource) {
+      throw new Error(`${opts.name} reports its usage in its session store, and the Bridge has no reader for it`)
+    }
+    this.usageSource = hooks.usageSource ?? null
     this.spawner = opts.spawner ?? scopedHostSpawner
-    this.steer = opts.steer ?? null
+    this.steer = launch ? launchSteer(launch.steer) : null
     this.jailEnv = opts.jailEnv
   }
 
