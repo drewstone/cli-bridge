@@ -26,7 +26,7 @@ export const localHarnesses = [
 ] as const
 
 /**
- * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
+ * Agents driven over ACP (WireBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
  * id, default binary. How each one starts and steers is in backends/acp-agents.ts.
  */
 export const acpHarnesses = [
@@ -121,11 +121,11 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
   interactionPolicy?: OperatorInteractionPolicy
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
-  /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
+  /** Factory Droid, driven on its streamed JSON-RPC mode (its row's `droid-jsonrpc` wire, WireBackend). */
   droidBin: string
   /** Exo, driven on its HTTP service (ExoBackend). */
   exoBin: string
-  /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
+  /** openclaw, driven on `openclaw acp` (its row's ACP wire, WireBackend). */
   openclawBin: string
   primeBin: string
   primeTimeoutMs: number

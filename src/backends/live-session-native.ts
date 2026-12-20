@@ -17,7 +17,7 @@ import {
   type InteractionResponse,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, type UsageState } from '@tangle-network/harness-sessions'
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
 import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
@@ -26,22 +26,11 @@ import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-js
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
 import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type SessionStart, type Transport, type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
-import type {
-  BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend, NativeSessionControl,
-} from './types.js'
+import type { NativeRunnerCommand, NativeSession, NativeSessionControl } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
-import type { SpawnResult, Spawner } from '../executors/types.js'
-import { scopedHostSpawner } from '../executors/scoped-host.js'
-import { terminateSpawned } from '../executors/process-tree.js'
-import { hostRequestJail } from '../jail/host-request.js'
+import type { SpawnResult } from '../executors/types.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
-import type { SessionRecord } from '../sessions/store.js'
-import { contentToText } from './content.js'
-import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile, type MaterializedMcpConfig } from './profile-mcp.js'
-import { resolvePromptMessages } from './profile-prompt.js'
-import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
-import { versionHealth } from './health.js'
 
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
@@ -61,6 +50,9 @@ const DRIVERS = {
 export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
 /** The Bridge-made frame that ends a turn: `{ stopReason, usage?, error? }`. */
 export const LIVE_TURN_SETTLED = 'cli-bridge.live.turn_settled'
+
+/** Grants that outlive the one request. */
+const SESSION_GRANTS = new Set(['allow_session', 'allow_always'])
 
 const CANCEL_GRACE_MS = 2_000
 const CLOSE_GRACE_MS = 5_000
@@ -207,6 +199,8 @@ export interface OpenNativeSessionOptions {
   http?: { baseUrl: string; authorization?: string }
   /** Open by forking `resumeSessionId` instead of continuing it. */
   fork?: boolean
+  /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort). */
+  controls?: Array<{ control: NativeSessionControl; value: string }>
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
@@ -311,12 +305,15 @@ export class LiveNativeSession implements NativeSession {
       const live = await Promise.race([opening, aborted])
       this.live = live
       if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
+      for (const { control, value } of this.options.controls ?? []) await Promise.race([live.set(control, value), aborted])
     } catch (error) {
       if (error instanceof BackendError) throw error
       const detail = acpErrorDetail(error)
       // A config option or model the agent refused is the request's, and no prompt was sent.
-      if ((setup?.config.length || this.options.afterOpen) && /config|option|model|mode/iu.test(detail)) {
-        const asked = setup?.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`).join(', ') || 'session setup'
+      const asked = [...(setup?.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`) ?? []),
+        ...(this.options.controls?.map(({ control, value }) => `${control} ${JSON.stringify(value)}`) ?? [])].join(', ') || 'session setup'
+      if (error instanceof UnsupportedOnWire || error instanceof ControlRefusedOnWire
+        || ((setup?.config.length || this.options.afterOpen || this.options.controls?.length) && /config|option|model|mode|effort/iu.test(detail))) {
         throw new BackendError(`${name} refused the session's ${asked}: ${detail.slice(0, 300)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
@@ -348,7 +345,7 @@ export class LiveNativeSession implements NativeSession {
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
           if (event.kind === 'stop') { stop = event; continue }
-          yield { type: LIVE_WIRE_EVENT, event }
+          yield { type: LIVE_WIRE_EVENT, event: this.offered(event) }
         }
       } catch (error) {
         if (signal.aborted || this.life.closed) throw error
@@ -421,12 +418,38 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
-  /** Answer one pending interaction: `allow_once` accepts, anything else refuses, `cancelled` cancels. */
+  /**
+   * An interaction as the Bridge offers it. Droid's wire sends "allow for this session" as an always grant
+   * (agent-container #28852), so a Droid permission does not offer it.
+   */
+  private offered(event: WireEvent): WireEvent {
+    if (this.launch.kind !== 'droid-jsonrpc' || event.kind !== 'interaction' || event.ask !== 'permission') return event
+    const payload = event.payload as { answerSpec?: { fields?: Array<{ options?: Array<{ value?: unknown }> }> } } | undefined
+    const fields = payload?.answerSpec?.fields
+    if (!fields) return event
+    const answerSpec = { ...payload.answerSpec, fields: fields.map((field) => field.options
+      ? { ...field, options: field.options.filter((option) => !SESSION_GRANTS.has(String(option.value))) } : field) }
+    return { ...event, payload: { ...payload, answerSpec } }
+  }
+
+  /**
+   * Answer one pending interaction from its native response (native-turn.ts `nativeResponseFor`): a cancel, a
+   * question's or plan's answers, a permission's chosen grant, or a confirmation.
+   */
   async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} has no pending interaction with this id`, 'capability_denied')
-    const reply: InteractionResponse = response.cancelled === true ? { id, outcome: 'cancelled' }
-      : response.value === 'allow_once' || response.confirmed === true ? { id, outcome: 'accepted' }
+    const grant = typeof response.value === 'string' ? response.value : undefined
+    if (grant && SESSION_GRANTS.has(grant) && this.launch.kind === 'droid-jsonrpc') {
+      throw new BackendError(`${this.options.name} cannot allow a tool for the session: its wire grants that permanently (agent-container #28852)`,
+        'capability_denied')
+    }
+    const feedback = typeof response.feedback === 'string' ? { data: { feedback: response.feedback } } : {}
+    const reply: InteractionResponse = response.cancelled === true ? { id, outcome: feedback.data ? 'declined' : 'cancelled', ...feedback }
+      : response.answers && typeof response.answers === 'object' ? { id, outcome: 'accepted', data: response.answers as Record<string, unknown> }
+      // ACP's answer has no session scope the Bridge offers: only allow-once accepts there, as before.
+      : grant === 'allow_once' || (grant && SESSION_GRANTS.has(grant) && this.launch.kind !== 'acp') ? { id, outcome: 'accepted', data: { grant } }
+      : response.confirmed === true ? { id, outcome: 'accepted' }
       : { id, outcome: 'declined' }
     try {
       await live.respond(id, reply)
@@ -535,8 +558,12 @@ export class LiveNativeSession implements NativeSession {
  * turn's policy, and the profile surfaces ACP carries (MCP servers inline in `session/new`; the system prompt
  * and instructions only for an agent whose `session/new` takes them; no tool controls).
  */
-export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}): AgentEnvironmentCapabilities {
+export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}, row?: HarnessRow): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities(backend)
+  // A row's interactions are those it does not declare unsupported or missing; without a row, ACP's permission alone.
+  const kinds = row
+    ? (['permission', 'question', 'plan'] as const).filter((kind) => !['unsupported', 'missing'].includes(row.capabilities[kind]?.kind ?? 'missing'))
+    : (['permission'] as const)
   return {
     ...generic,
     profile: {
@@ -551,267 +578,8 @@ export function acpNativeCapabilities(backend: string, controls: AcpSessionContr
     },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+    interactions: { kinds: [...kinds], answerFieldTypes: kinds.some((kind) => kind === 'question') ? ['select', 'text'] : ['select'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
-  }
-}
-
-/** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
-export interface AcpAgentHooks {
-  /** Adds the agent's credential to its environment from an owner-only file, never argv (Grok's Cursor key). */
-  credentials?: (env: NodeJS.ProcessEnv) => Promise<NodeJS.ProcessEnv>
-  /** Further model-id prefixes that reach this agent, such as `cursor` for Grok. */
-  aliases?: string[]
-  /** How a session takes the profile's model, reasoning effort and prompt where the row does not say; without it they are refused. */
-  session?: AcpSessionControls
-  /** The agent's own record of its token counts, for a launch whose `usage` is `session-store`. */
-  usageSource?: AcpUsageSource
-}
-
-export interface AcpBackendOptions {
-  /** Registry/backend name + model-id prefix: the harness id, e.g. 'hermes', 'github-copilot'. */
-  name: string
-  /** The Bridge's shorter key for the agent (`copilot`), also accepted as its model id. */
-  alias?: string
-  /** Binary to spawn, e.g. 'hermes'. */
-  bin: string
-  /**
-   * How the agent starts, takes MCP servers, reports usage and takes input for a running turn: the registry's
-   * ACP launch. Its `unattendedArgs` start a one-shot turn, which has no interaction policy to answer a
-   * permission request: the agent's own mode that runs every tool without asking.
-   */
-  launch: AcpLaunch
-  hooks?: AcpAgentHooks
-  /** Operator fallback when the caller omits `execution.timeoutMs`; zero means none. */
-  timeoutMs: number
-  /** Subprocess spawner; defaults to the scoped host spawner. */
-  spawner?: Spawner
-  /** The operator's jail settings; a retained session resolves its own jail from them, as the chat route does. */
-  jailEnv?: NodeJS.ProcessEnv
-}
-
-/** Bound on every request except a prompt. */
-const REQUEST_TIMEOUT_CAP_MS = 60_000
-
-/** Launch args naming a private MCP config file, for a launch that takes its servers from one. */
-function launchMcpConfigArgs(mcp: AcpLaunch['mcp']): ((path: string) => string[]) | null {
-  if (mcp === 'session') return null
-  if (mcp === 'config-file') throw new Error('an ACP launch whose MCP servers are a config file must name the arguments that pass it')
-  const { configArgs } = mcp
-  return (path) => configArgs.map((arg) => arg.replaceAll('{path}', () => path))
-}
-
-/** Render the (profile-preamble-prefixed) conversation into a single prompt string. */
-function renderPrompt(messages: ChatMessage[]): string {
-  if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-  return messages
-    .map((m) => (m.role === 'user' ? contentToText(m.content) : `[${m.role}] ${contentToText(m.content)}`))
-    .join('\n\n')
-}
-
-/** A turn's usage as the chat stream reports it. */
-function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined {
-  if (!counted(usage)) return undefined
-  const fields = {
-    input_tokens: usage!.input,
-    output_tokens: usage!.output,
-    reasoning_output_tokens: usage!.reasoning,
-    cache_read_input_tokens: usage!.cacheRead,
-    cache_write_input_tokens: usage!.cacheWrite,
-  }
-  return Object.fromEntries(Object.entries(fields).filter(([, count]) => count !== undefined)) as ChatDelta['usage']
-}
-
-/**
- * One ACP agent as a Bridge backend, from its launch: a one-shot turn and a retained session both run on the
- * shared ACP client through {@link openNativeSession}. The agent answers with the model its own configuration
- * names: the model id is the bare backend name (the harness id) or its alias, and `<name>/<model>` is refused,
- * unless the agent selects its model per session (Grok): then `<name>/<model>` sets that model and the
- * profile's reasoning effort as config options, and `<name>` or `<name>/default` keeps its configured one.
- */
-export class AcpBackend implements NativeSessionBackend {
-  readonly name: string
-  readonly defaultExecutionTimeoutMs: number
-  readonly nativeModes = ['byob'] as const
-  private readonly aliases: string[]
-  private readonly bin: string
-  private readonly launch: AcpLaunch
-  private readonly env: Record<string, string>
-  private readonly envPassthroughKeys: string[]
-  private readonly hooks: AcpAgentHooks
-  private readonly controls: AcpSessionControls
-  private readonly mcpConfigArgs: ((path: string) => string[]) | null
-  private readonly spawner: Spawner
-  private readonly jailEnv: NodeJS.ProcessEnv | undefined
-
-  constructor(opts: AcpBackendOptions) {
-    const { launch, hooks = {} } = opts
-    this.name = opts.name
-    this.aliases = [this.name, opts.alias ?? opts.name, ...(hooks.aliases ?? [])]
-    this.defaultExecutionTimeoutMs = opts.timeoutMs
-    this.bin = opts.bin
-    this.launch = launch
-    this.env = { ...launch.env }
-    this.envPassthroughKeys = [...(launch.envPassthrough ?? []), ...Object.keys(this.env)]
-    this.hooks = hooks
-    this.controls = hooks.session ?? {}
-    this.mcpConfigArgs = launchMcpConfigArgs(launch.mcp)
-    if (launch.usage === 'session-store' && !hooks.usageSource) {
-      throw new Error(`${opts.name} reports its usage in its session store, and the Bridge has no reader for it`)
-    }
-    this.spawner = opts.spawner ?? scopedHostSpawner
-    this.jailEnv = opts.jailEnv
-  }
-
-  matches(model: string): boolean {
-    return this.aliases.some((id) => model === id || model.startsWith(`${id}/`))
-  }
-
-  async health(signal?: AbortSignal): Promise<BackendHealth> {
-    return versionHealth(this.name, this.bin, this.spawner, undefined, signal)
-  }
-
-  nativeCapabilities(): AgentEnvironmentCapabilities {
-    return acpNativeCapabilities(this.name, this.controls)
-  }
-
-  /** One retained agent process per Bridge session; a session that already holds the agent's session id continues it. */
-  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
-    // Refuses a profile prompt intent ACP cannot carry, exactly as a one-shot turn does.
-    resolvePromptMessages(req, session, this.name)
-    // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
-    req.jailSpec ??= hostRequestJail(req, this.name, this.jailEnv ?? process.env)
-    return await this.open(req, session, [...this.launch.args], signal)
-  }
-
-  async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
-    const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
-    // The turn's signal cancels through the agent (`session/cancel`), then stops the process; it is not the spawn's.
-    const native = await this.open(req, session, [...(this.launch.unattendedArgs ?? this.launch.args)])
-    try {
-      const id = native.providerSessionId()
-      if (id) yield { internal_session_id: id }
-      for await (const frame of native.turn(prompt, signal)) {
-        const record = frame as Record<string, unknown>
-        if (record.type === LIVE_WIRE_EVENT) {
-          const event = record.event as WireEvent
-          // Reasoning, plans and tool calls stay off the OpenAI content stream.
-          if (event.kind === 'text' && event.delta) yield { content: event.delta }
-          else if (event.kind === 'interaction') {
-            // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
-            await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
-            throw new BackendError(`${this.name} ACP permission requests require a retained native session; cli-bridge cannot answer this request safely`,
-              'capability_denied')
-          }
-        } else if (record.type === LIVE_TURN_SETTLED) {
-          if (typeof record.error === 'string') {
-            yield { finish_reason: 'error' }
-            throw new BackendError(`${this.name} acp: ${record.error.slice(0, 300)}`, 'upstream')
-          }
-          const usage = chatUsage(record.usage as LiveUsage | undefined)
-          if (usage) yield { usage }
-          yield { finish_reason: signal.aborted ? 'error' : record.stopReason === 'max_tokens' ? 'length' : 'stop' }
-          return
-        }
-      }
-      if (signal.aborted) throw new BackendError(`${this.name} acp turn was cancelled`, 'aborted')
-    } catch (error) {
-      if (error instanceof BackendError) throw error
-      throw new BackendError(`${this.name} acp: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
-    } finally {
-      await native.close().catch(() => {})
-    }
-  }
-
-  /** Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. */
-  private async open(req: ChatRequest, session: SessionRecord | null, args: string[], signal?: AbortSignal): Promise<LiveNativeSession> {
-    const setup = this.sessionSetup(req, session)
-    const env = await this.environment()
-    const cwd = req.cwd ?? session?.cwd ?? process.cwd()
-    const mcp = this.mcpLaunch(req, session)
-    const spawned = await this.spawner(this.bin, [...args, ...mcp.args], {
-      ...(signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: this.envPassthroughKeys,
-      ...(req.session_id ? { sessionId: req.session_id } : {}),
-      ...(req.jailSpec ? { jail: req.jailSpec } : {}),
-      ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
-      ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
-      ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
-    }).catch((error: unknown) => { mcp.file?.cleanup(); throw error })
-    const spawnError = spawned.spawnError?.()
-    if (spawnError || !spawned.child.stdin || !spawned.child.stdout || !spawned.child.stderr) {
-      await terminateSpawned(spawned).finally(() => { spawned.release(); mcp.file?.cleanup() })
-      throw new BackendError(`${this.name} acp failed to start with stdin and stdout pipes`, 'upstream', spawnError ?? undefined)
-    }
-    return await openNativeSession(this.launch, spawned, {
-      name: this.name,
-      capabilities: acpNativeCapabilities(this.name, this.controls),
-      cwd,
-      mcpServers: mcp.inline,
-      resumeSessionId: session?.internalId || null,
-      ...(setup ? { setup } : {}),
-      ...(this.hooks.usageSource ? { usageSource: this.hooks.usageSource } : {}),
-      requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
-      cleanup: () => mcp.file?.cleanup(),
-    }, signal)
-  }
-
-  /**
-   * Where the turn's MCP servers go: inline in `session/new` (ACP's own mount point), or, for an agent that
-   * ignores those, a private config file its launch args name. The session's cleanup removes the file.
-   */
-  private mcpLaunch(req: ChatRequest, session: SessionRecord | null):
-    { inline: Array<Record<string, unknown>>; args: string[]; file: MaterializedMcpConfig | null } {
-    const specs = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true })
-    if (!this.mcpConfigArgs) return { inline: buildAcpMcpServers(specs), args: [], file: null }
-    const file = writeMcpConfigFile(specs, req.session_id, { typedStdio: true })
-    return { inline: [], args: file ? this.mcpConfigArgs(file.configPath) : [], file }
-  }
-
-  /** The agent's environment: the operator's, the launch's own variables, then its credential. */
-  private async environment(): Promise<NodeJS.ProcessEnv> {
-    const env = { ...process.env, ...this.env }
-    return this.hooks.credentials ? await this.hooks.credentials(env) : env
-  }
-
-  /**
-   * What the session opens with, for an agent with session controls: the profile's prompt as `session/new`
-   * `_meta`, then its model and reasoning effort as config options. Refused before any spawn when the agent
-   * has no control for one of them.
-   */
-  private sessionSetup(req: ChatRequest, session: SessionRecord | null): AcpSessionSetup | undefined {
-    const model = this.sessionModel(req.model)
-    // Only an agent with session model control takes an effort; the others run their configured one.
-    const effort = this.controls.models ? resolveRequestedReasoningEffort(req, session) : null
-    const prompt = resolveAgentProfile(req, session)?.prompt
-    const append = [prompt?.appendSystemPrompt, ...(prompt?.instructions ?? [])]
-      .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
-    const meta: Record<string, unknown> = {}
-    if (typeof prompt?.systemPrompt === 'string' && this.controls.prompt?.replace) meta[this.controls.prompt.replace] = prompt.systemPrompt
-    if (append.length > 0 && this.controls.prompt?.append) meta[this.controls.prompt.append] = append.join('\n\n')
-    const config = [
-      ...(model ? [{ id: 'model', value: model }] : []),
-      ...(effort ? [{ id: 'reasoning_effort', value: effort }] : []),
-    ]
-    const hasMeta = Object.keys(meta).length > 0
-    return hasMeta || config.length > 0 ? { ...(hasMeta ? { meta } : {}), config } : undefined
-  }
-
-  /**
-   * The model the session selects, or null for the agent's configured one. An agent without session model
-   * control runs the model its own configuration names, so a named model is refused instead of being dropped
-   * while the configured one answers. `<name>/default` keeps the configured model.
-   */
-  private sessionModel(model: string): string | null {
-    const prefix = this.aliases.find((id) => model === id || model.startsWith(`${id}/`))
-    const named = prefix && model !== prefix ? model.slice(prefix.length + 1) : ''
-    if (!prefix || (named && named !== 'default' && !this.controls.models)) {
-      throw new BackendError(
-        `backend ${this.name} runs the model ${this.name}'s own configuration names; request model "${this.name}" `
-          + `instead of "${model}" and select the model in ${this.name}'s configuration`,
-        'not_configured',
-      )
-    }
-    return named && named !== 'default' ? named : null
   }
 }

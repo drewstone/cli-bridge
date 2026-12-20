@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { expect, test } from 'vitest'
-import { AcpBackend } from '../src/backends/live-session-native.js'
+import { WireBackend } from '../src/backends/wire-backend.js'
 import { acpAgentLaunch } from '../src/backends/acp-agents.js'
 import { BackendRegistry } from '../src/backends/registry.js'
 import { hostSpawner, hostExecutorSnapshot } from '../src/executors/host.js'
@@ -29,7 +29,7 @@ test('real HTTP readiness caches faults, shares pending native probes, recovers 
     const app = new Hono()
     let forced = 0
     app.use('/health', async (c, next) => { if (c.req.query('force') === '1') forced++; await next() })
-    const registry = new BackendRegistry().register(new AcpBackend({ launch: acpAgentLaunch.hermes, name, bin, timeoutMs: 2000, spawner: hostSpawner }))
+    const registry = new BackendRegistry().register(new WireBackend({ launch: acpAgentLaunch.hermes, name, bin, timeoutMs: 2000, spawner: hostSpawner }))
     mountHealth(app, { registry })
     const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 })
     servers.push(server)

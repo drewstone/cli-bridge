@@ -10,7 +10,7 @@ export declare const maxCodexSubscriptionTurnMs: number;
 /** Native harness identities only; model selection and seat syntax belong to agent-interface. */
 export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
 /**
- * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
+ * Agents driven over ACP (WireBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
  * id, default binary. How each one starts and steers is in backends/acp-agents.ts.
  */
 export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', 'hermes'], readonly ['copilot', 'github-copilot', 'copilot'], readonly ['qwen', 'qwen-code', 'qwen'], readonly ['grok', 'grok', 'grok'], readonly ['dsh', 'deepseek-harness', 'dsh']];
@@ -91,11 +91,11 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
     backends: Set<string>;
     /** Dedicated subscription consumers refuse API and unverified native routes. */
     subscriptionsOnly: boolean;
-    /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
+    /** Factory Droid, driven on its streamed JSON-RPC mode (its row's `droid-jsonrpc` wire, WireBackend). */
     droidBin: string;
     /** Exo, driven on its HTTP service (ExoBackend). */
     exoBin: string;
-    /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
+    /** openclaw, driven on `openclaw acp` (its row's ACP wire, WireBackend). */
     openclawBin: string;
     primeBin: string;
     primeTimeoutMs: number;

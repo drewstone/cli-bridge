@@ -55,7 +55,8 @@
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import type { AcpHarnessName } from '../config.js'
-import type { AcpAgentHooks, AcpLaunch } from './live-session-native.js'
+import type { AcpLaunch } from './live-session-native.js'
+import type { WireAgentHooks } from './wire-backend.js'
 import { dshSessionUsage } from './dsh-usage.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
 
@@ -81,7 +82,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpLaunch> = {
   copilot: {
     kind: 'acp',
     args: ['--acp'],
-    unattendedArgs: ['--acp', '--allow-all'],
+    unattendedArgs: ['--allow-all'],
     envPassthrough: ['COPILOT_PROVIDER_BASE_URL', 'COPILOT_PROVIDER_TYPE', 'COPILOT_PROVIDER_API_KEY', 'COPILOT_PROVIDER_BEARER_TOKEN',
       'COPILOT_PROVIDER_WIRE_API', 'COPILOT_PROVIDER_MODEL_ID', 'COPILOT_PROVIDER_WIRE_MODEL', 'COPILOT_PROVIDER_AZURE_API_VERSION',
       'COPILOT_PROVIDER_HEADERS', 'COPILOT_PROVIDER_MAX_PROMPT_TOKENS', 'COPILOT_PROVIDER_MAX_OUTPUT_TOKENS', 'COPILOT_MODEL',
@@ -95,7 +96,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpLaunch> = {
   qwen: {
     kind: 'acp',
     args: ['--acp'],
-    unattendedArgs: ['--acp', '--approval-mode', 'yolo'],
+    unattendedArgs: ['--approval-mode', 'yolo'],
     env: { QWEN_CODE_LEGACY_MCP_BLOCKING: '1' },
     steer: 'prompt',
     mcp: 'session',
@@ -105,7 +106,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpLaunch> = {
   grok: rowAcpLaunch(HARNESS_ROWS.grok),
 }
 
-export const acpAgentHooks: Partial<Record<AcpHarnessName, AcpAgentHooks>> = {
+export const acpAgentHooks: Partial<Record<AcpHarnessName, WireAgentHooks>> = {
   dsh: { usageSource: dshSessionUsage },
   grok: {
     credentials: cursorEnvironment,

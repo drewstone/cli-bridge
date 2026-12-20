@@ -44,9 +44,7 @@ import { CODEX_CHILD_TURN, CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolAp
 import {
   CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
 } from '../../backends/codex-interactions.js'
-import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
 import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
-import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
@@ -109,9 +107,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
     : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer)
-    : native instanceof DroidNativeSession ? droidStep(input)
-    : native instanceof ExoServeSession ? exoStep(input)
-    : native instanceof OpenclawNativeSession ? openclawStep(input) : null
+    : native instanceof ExoServeSession ? exoStep(input) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
       const event = recordValue(raw)
@@ -525,8 +521,17 @@ function liveStep(
       const nativeId = stringValue(event.id)
       if (!nativeId) return []
       const payload = recordValue(event.payload) ?? {}
+      const form = interactionForm(payload, event.ask)
+      if (form) {
+        const interaction = boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
+        if (interaction) {
+          const admitted = admitInteraction(input, interaction, deferAnswer)
+          const plan = form.kind === 'plan' ? durablePlanFromNative(recordValue(payload.plan) ?? null) : null
+          return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
+        }
+      }
       const call = recordValue(payload.toolCall) ?? {}
-      if (event.ask !== 'question') {
+      if (!form && event.ask !== 'question') {
         const title = (stringValue(call.title) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
         const body = call.rawInput === undefined ? null : JSON.stringify(call.rawInput).slice(0, 4_000)
         const interaction = permissionInteraction(run, nativeId, `Permission: ${title}`, body, sessionId, input.providerName, input.environmentId)
@@ -542,69 +547,22 @@ function liveStep(
 }
 
 /**
- * Factory Droid's step: one session notification to canonical events, or null to keep it as `raw`. Each
- * assistant text block (by message and block) is one content part fed by its deltas; a tool call is one tool
- * part, pending when Droid streams it, running when it executes and ended by its result. The settle frame
- * carries the turn's usage. A steer's receipt stays raw.
+ * A wire's interaction as a canonical form, where the wire sent one: `{ kind, title, body?, answerSpec? }`, as the
+ * shared drivers build for a permission, a question and a plan. A permission without an answer spec takes the
+ * Bridge's allow-once or deny; a question or plan must name its own. An ACP request (`toolCall`) has no form.
  */
-function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  const parts = new Map<string, { index: number; text: string }>()
-  const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
-  let nextContentIndex = 0
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const content = (key: string, kind: 'text' | 'reasoning', delta: string): StreamEvent[] => {
-    let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
-    entry.text += delta
-    return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, delta)]
-  }
-  const tool = (id: string, status: 'pending' | 'running' | 'completed' | 'error', fields: { name?: string; args?: Record<string, unknown> },
-    outcome?: Record<string, unknown>): StreamEvent[] => {
-    const known = tools.get(id) ?? { name: 'tool', args: {}, status: null }
-    const args = fields.args && Object.keys(fields.args).length > 0 ? fields.args : known.args
-    const next = { name: fields.name ?? known.name, args, status }
-    tools.set(id, next)
-    if (status === known.status && args === known.args) return []
-    return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, next.name, args, status, outcome) }]
-  }
-  return (event) => {
-    const type = String(event.type ?? '')
-    if (type === DROID_TURN_SETTLED) {
-      const usage = recordValue(event.usage)
-      const read = (key: string) => numberValue(usage?.[key]) ?? undefined
-      const counted = [read('inputTokens'), read('outputTokens')].some((count) => count !== undefined && count > 0)
-      return [
-        ...(counted ? [raw(usageEnvironmentEvent({ input: read('inputTokens'), output: read('outputTokens'), reasoning: read('thinkingTokens'),
-          cacheRead: read('cacheReadTokens'), cacheWrite: read('cacheCreationTokens') }, undefined))] : []),
-        settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null),
-      ]
-    }
-    if ((type === 'assistant_text_delta' || type === 'thinking_text_delta') && typeof event.textDelta === 'string') {
-      const key = `${type}:${String(event.messageId)}:${String(event.blockIndex)}`
-      return event.textDelta ? content(key, type === 'thinking_text_delta' ? 'reasoning' : 'text', event.textDelta) : []
-    }
-    if (type === 'tool_call') {
-      const use = recordValue(event.toolUse)
-      const id = stringValue(use?.id)
-      if (!id) return null
-      return tool(id, tools.get(id)?.status ?? 'pending', { name: stringValue(use?.name) ?? undefined, args: recordValue(use?.input) ?? undefined })
-    }
-    if (type === 'tool_execution_phase_changed') {
-      const id = stringValue(event.toolUseId)
-      return id && event.phase === 'executing' ? tool(id, 'running', { name: stringValue(event.toolName) ?? undefined }) : []
-    }
-    if (type === 'tool_result') {
-      const id = stringValue(event.toolUseId)
-      if (!id) return null
-      const output = typeof event.content === 'string' ? event.content : event.content === undefined ? null : JSON.stringify(event.content)
-      return event.isError === true ? tool(id, 'error', {}, { error: output || 'tool failed' }) : tool(id, 'completed', {}, { output })
-    }
-    // Messages, text and turn boundaries, working state, the queue, settings, MCP status, the title and token gauges
-    // are not a turn's output: text arrives as deltas and usage with the settle frame.
-    if (['create_message', 'assistant_text_complete', 'thinking_text_complete', 'agent_turn_completed', 'droid_working_state_changed',
-      'queued_messages_changed', 'settings_updated', 'mcp_status_changed', 'session_title_updated', 'session_token_usage_changed'].includes(type)) return []
-    return null
+function interactionForm(payload: Record<string, unknown>, ask: unknown): InteractionForm | null {
+  const kind = payload.kind
+  const title = stringValue(payload.title)
+  if ((kind !== 'permission' && kind !== 'question' && kind !== 'plan') || kind !== ask || !title) return null
+  const body = stringValue(payload.body) ?? (payload.subject === undefined ? null : JSON.stringify(payload.subject).slice(0, 4_000))
+  const spec = recordValue(payload.answerSpec)
+  if (!spec && kind !== 'permission') return null
+  return {
+    kind,
+    title: title.slice(0, 200),
+    ...(body ? { body } : {}),
+    answerSpec: (spec as InteractionForm['answerSpec'] | null) ?? permissionAnswerSpec({ allowFeedback: false }),
   }
 }
 
@@ -665,30 +623,6 @@ function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => St
     if (['session_started', 'session_ended', 'turn_started', 'turn_ended', 'error', 'custom', 'artifact_written'].includes(type)
       || type.startsWith('sandbox_')) return []
     return null
-  }
-}
-
-/**
- * OpenClaw's step: each answered `openclaw agent` call of the turn (the prompt, and any `/steer`) is
- * one text part with that call's usage; the settle frame ends the turn with the first failure.
- */
-function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  let nextContentIndex = 0
-  return (event) => {
-    const type = String(event.type ?? '')
-    if (type === OPENCLAW_TURN_SETTLED) {
-      return [settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null)]
-    }
-    if (type !== OPENCLAW_REPLY) return null
-    const text = typeof event.text === 'string' ? event.text : ''
-    const usage = recordValue(event.usage)
-    return [
-      ...(text ? [textEvent(sessionId, run.id, nextContentIndex++, text, text)] : []),
-      ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
-        freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
-        cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
-    ]
   }
 }
 
