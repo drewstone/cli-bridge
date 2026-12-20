@@ -441,6 +441,19 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
   }
 }
 
+/**
+ * The envelope contract's bound on one string (agent-interface CONTRACT_MAX_STRING_LENGTH, which the package root does not
+ * re-export), which `part.state.error` takes. A command that exits non-zero with its whole output as the error passed it:
+ * on 2026-12-20 four boxed codex lanes ended mid-work on outputs of 17,973 to 66,192 characters, the event refused as
+ * `too_big` and the run failed. Over the bound the error keeps the tail, where a failure is reported, and says what was cut.
+ */
+const TOOL_ERROR_BOUND = 16_384
+
+function toolErrorTail(error: string): string {
+  const head = `[${error.length} chars, cut to the tail; output holds the whole text] …`
+  return head + error.slice(error.length - (TOOL_ERROR_BOUND - head.length))
+}
+
 function toolPart(
   sessionId: string,
   runId: string,
@@ -466,11 +479,14 @@ function toolPart(
       time: { start: now, end: now },
     }
   } else {
+    const error = String(event?.error ?? event?.result ?? 'tool failed')
+    const cut = error.length > TOOL_ERROR_BOUND
     state = {
       status: 'error',
       input,
-      error: String(event?.error ?? event?.result ?? 'tool failed'),
-      output: event?.result,
+      error: cut ? toolErrorTail(error) : error,
+      // The whole text stays in output, whose bound is the event's serialized size, when only the error carried it.
+      output: event?.result ?? (cut ? error : undefined),
       time: { start: now, end: now },
     }
   }
