@@ -57,6 +57,18 @@ describe('a failed tool with long output', () => {
     expect(state.output).toBe(output)
   })
 
+  it('keeps a multi-megabyte failure within the event's serialized bound', async () => {
+    const output = '\u0001'.repeat(2_000_000) + 'tail'
+    const events = await turnEvents([
+      { type: LIVE_WIRE_EVENT, event: { kind: 'tool', id: 'call-3', name: 'exec_command', phase: 'result', isError: true, output } },
+      { type: LIVE_TURN_SETTLED },
+    ])
+    for (const event of events) CanonicalStreamEventSchema.parse(event)
+    const part = events.find((event) => event.type === 'message.part.updated')
+    const state = part?.type === 'message.part.updated' && part.part.type === 'tool' ? part.part.state : null
+    expect(state?.status === 'error' && typeof state.output === 'string' && state.output.endsWith('tail')).toBe(true)
+  })
+
   it('leaves a short failure as it was', async () => {
     const events = await turnEvents([
       { type: LIVE_WIRE_EVENT, event: { kind: 'tool', id: 'call-2', name: 'exec_command', phase: 'result', isError: true, output: 'exit 2' } },
