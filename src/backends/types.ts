@@ -854,6 +854,12 @@ export interface NativeSessionBackend extends Backend {
   /** True when a retained session can continue a session the runner started itself (`provider_options.nativeSessionId`). */
   readonly nativeResume?: boolean
   /**
+   * The runner keeps its native session state in a directory keyed by the Bridge session id: `always`, or only under
+   * the isolated host configuration. A fork the runner writes beside its parent is then not where the fork's own
+   * runner looks, so the Bridge refuses fork for it.
+   */
+  readonly nativeStatePerSession?: 'always' | 'isolated'
+  /**
    * The runner's own commands for a session that would start from `req`, asked of the runner without a turn or a
    * model call. The request carries no agent profile and no MCP servers, so nothing is written into the workspace.
    */

@@ -47,7 +47,7 @@
     "@tangle-network/cli-agent-registry": "0.15.648",
     "@tangle-network/harness-sessions": "1.0.35",
     "@tangle-network/hub-sdk": "^1.0.5",
-    "@tangle-network/sdk-cli-runner": "0.3.88",
+    "@tangle-network/sdk-cli-runner": "0.3.93",
     "hono": "^4.13.14",
     "zod": "^4.6.7"
   },

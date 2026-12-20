@@ -31,7 +31,8 @@ export async function nativeTurnOptions(input: {
   if (mode !== undefined && mode !== 'plan' && mode !== 'default')
     throw new RetainedSessionError('provider_options.permissionMode must be "plan" or "default"', 400, 'invalid_request_error')
   if (mode === 'plan' && input.backend?.nativePlanMode !== true)
-    throw new RetainedSessionError(`backend ${input.backend?.name ?? 'unknown'} has no plan mode for a retained turn`, 501, 'capability_denied')
+    throw new RetainedSessionError(`backend ${input.backend?.name ?? 'unknown'} has no plan mode for a retained turn; `
+      + 'its capabilities list no plan interaction', 501, 'capability_denied')
   const images: { path: string; mediaType: string }[] = []
   if (input.backend?.nativeImageInput === true) {
     const cwd = input.cwd

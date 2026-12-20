@@ -2,11 +2,17 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities, type AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { agentOutputSchema, canonicalCandidateDigest, nativeReasoningControl, type AgentEnvironmentCapabilities,
+  type AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import { warmOpenCodeServer } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
+import type { PermissionRule, Transport } from '@tangle-network/sdk-cli-runner/wire/types'
 import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
-import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
-import { OPENCODE_ENV_PASSTHROUGH_KEYS, opencodeInstallDir, opencodeModelSpec, opencodeOutputTokenEnv,
+import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from './live-session-native.js'
+import { OPENCODE_MODEL_SIGNAL } from './opencode-model-observations.js'
+import { OPENCODE_ENV_PASSTHROUGH_KEYS, RETRY_SIGNAL_TYPE, TOOL_START_SIGNAL_TYPE, opencodeInstallDir, opencodeModelSpec, opencodeOutputTokenEnv,
   opencodeOutputTokenFlag } from './opencode.js'
 import { admitNativeSubscription, pinProtectedOpenCodeTurn, profileExecutionIdentity, provisionProfileWorkspace, resolveAgentProfile,
   resolveRequestedReasoningEffort } from './profile-support.js'
@@ -29,6 +35,21 @@ import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
 /** Read by the shim: stop the server when the Bridge's end of its stdin closes. */
 const SERVE_SOCKET_FOLLOW_STDIN_ENV = 'OPENCODE_SERVE_SOCKET_FOLLOW_STDIN'
+/** The shim's line once the server answers on its socket. */
+const READY_LINE = 'cli-bridge.opencode-serve'
+const READY_TIMEOUT_MS = 60_000
+const CONTROL_TIMEOUT_MS = 30_000
+/** opencode's question and plan tools wait on a person; a Bridge session has none to ask. */
+const UNATTENDED_TOOL_RULES: PermissionRule[] = ['question', 'plan_enter', 'plan_exit']
+  .map((permission) => ({ permission, pattern: '*', action: 'deny' as const }))
+
+/** OpenCode's session wire, from its registry row: the shared `opencode-http` driver serves it. */
+const OPENCODE_LAUNCH = (() => {
+  const row = (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>).opencode
+  const launch = row?.wires.find((wire): wire is Extract<WireLaunch, { kind: 'opencode-http' }> => wire.kind === 'opencode-http')
+  if (!launch) throw new Error('the registry row of opencode has no opencode-http launch')
+  return launch
+})()
 
 export interface OpencodeNativeStartOptions {
   bin: string
@@ -54,12 +75,21 @@ export interface OpencodeStandbyLaunch {
   prepareConfigDir(configDir: string | undefined): void
 }
 
-/** A started server with its process and profile receipt, as the turn that claims it publishes them. */
-export type OpencodeStandbySession = OpencodeNativeSession & {
+/**
+ * A started server with its process and profile receipt, as the turn that claims it publishes them. Its OpenCode
+ * session opens on the shared driver at `openSession`: a standby or prestarted server waits warm without one.
+ */
+export type OpencodeStandbySession = LiveNativeSession & {
+  /** Open the OpenCode session this server's turns run in. */
+  openSession(signal?: AbortSignal): Promise<void>
+  /** The per-call output cap the server was started with, when the Bridge set one. */
+  readonly outputTokenCap?: number
+  /** The signal that ended the server, or `exit <n>` for a status above 128; null while it runs `waitMs` from now. */
+  killedBy(waitMs: number): Promise<string | null>
   readonly runner: { readonly pid: number | undefined; readonly scope?: string }
   /** Parked while the server waits; absent on an executor that has no slots to park. */
   readonly executorSlot?: ExecutorSlot
-  readonly receipt?: ChatRequest['profile_materialization_receipt']
+  readonly profileReceipt?: ChatRequest['profile_materialization_receipt']
 }
 
 /**
@@ -188,30 +218,47 @@ export async function startOpencodeNativeSession(
     const spawnError = spawned.spawnError?.()
     if (spawnError || !spawned.child.stdout)
       throw new BackendError('opencode serve failed to start with a stdout pipe', 'upstream', spawnError)
-    const native = new OpencodeNativeSession(spawned, {
+    const http = { baseUrl: 'http://opencode', authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, socketPath }
+    const ready = serverReady(spawned.child)
+    ready.catch(() => {})
+    const native = new LiveNativeSession(OPENCODE_LAUNCH, spawned, {
+      name: 'opencode',
       capabilities: opencodeNativeCapabilities(),
-      textOnlyAgent,
-      outputSchema,
-      socketPath,
-      authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
-      model,
-      ...(variant ? { variant } : {}),
+      cwd: cwd ?? process.cwd(),
+      mcpServers: [],
       resumeSessionId: session?.internalId || null,
-      ...(outputTokenCap === undefined ? {} : { outputTokenCap }),
+      http,
+      permission: UNATTENDED_TOOL_RULES,
+      // A turn with `toolChoice: 'none'` runs as the text-only agent the launch bound, or is refused as `run` refuses it.
+      toolChoiceNone: textOnlyAgent instanceof BackendError ? textOnlyAgent
+        : { method: 'prompt', params: { control: 'agent', value: textOnlyAgent } },
+      ...(outputSchema ? {
+        turnControls: [{ method: 'prompt', params: { control: 'outputSchema', value: outputSchema } }],
+        outputSchemaDigest: canonicalCandidateDigest(outputSchema),
+      } : {}),
+      controls: [
+        ...(model ? [{ control: 'model' as const, value: model }] : []),
+        ...(variant ? [{ control: 'effort' as const, value: variant }] : []),
+      ],
+      requestTimeoutMs: CONTROL_TIMEOUT_MS,
       cleanup,
     })
     const runner = { pid: spawned.child.pid, ...(spawned.scope ? { scope: spawned.scope } : {}) }
+    const child = spawned.child
     spawned = null
     sessionOwnsFiles = true
+    const transport: Extract<Transport, { kind: 'http' }> = { kind: 'http', ...http, exited: new Promise(() => {}), kill: () => {} }
+    const openSession = async (opening?: AbortSignal): Promise<void> => await native.start(opening)
     try {
+      await bounded(ready, 'opencode serve readiness', READY_TIMEOUT_MS, signal)
       if (options.standby || options.prestart) {
         // The session is created when a turn claims the server, so an unclaimed one leaves no session behind.
-        await native.connect(signal)
-        await native.warm()
-      } else await native.start(signal)
+        await warmOpenCodeServer(transport, model ?? undefined, signal)
+      } else await openSession(signal)
     } catch (error) {
       await native.close().catch(() => {})
-      throw error
+      throw error instanceof BackendError ? error
+        : new BackendError(`opencode serve did not start: ${error instanceof Error ? error.message : String(error)}`, 'upstream', error)
     }
     const captureTurn: NativeSession['captureTurn'] = options.capture
       ? (snapshot) => capture
@@ -221,9 +268,12 @@ export async function startOpencodeNativeSession(
       : undefined
     return Object.assign(native, {
       ...(captureTurn && { captureTurn }),
+      openSession,
+      ...(outputTokenCap === undefined ? {} : { outputTokenCap }),
+      killedBy: (waitMs: number) => killedBy(child, waitMs),
       runner,
       ...(executorSlot ? { executorSlot } : {}),
-      ...(provisioned.receipt ? { receipt: provisioned.receipt } : {}),
+      ...(provisioned.receipt ? { profileReceipt: provisioned.receipt } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
         await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)
@@ -241,14 +291,79 @@ export async function startOpencodeNativeSession(
   }
 }
 
-/** `<provider>/<model>` as opencode's prompt body names it. */
-function opencodeModelRef(spec: string): OpencodeModelRef {
+/** `<provider>/<model>`, which opencode's prompt body takes; anything else is refused before a prompt. */
+function opencodeModelRef(spec: string): string {
   const slash = spec.indexOf('/')
   if (slash <= 0 || slash === spec.length - 1) {
     throw new BackendError(`backend opencode needs opencode/<provider>/<model> for a retained session; got ${JSON.stringify(spec)}`,
       'not_configured', undefined, { providerDispatch: 'not_started' })
   }
-  return { providerID: spec.slice(0, slash), modelID: spec.slice(slash + 1) }
+  return spec
+}
+
+type Child = Awaited<ReturnType<Spawner>>['child']
+
+/** Resolves on the shim's ready line; rejects when the process ends first. */
+function serverReady(child: Child): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let stdout = ''
+    const done = (): void => {
+      child.stdout?.off('data', onData)
+      child.off('close', onClose)
+    }
+    const onData = (chunk: Buffer | string): void => {
+      stdout = `${stdout}${chunk.toString()}`.slice(-8_192)
+      for (const line of stdout.split('\n')) {
+        try {
+          if ((JSON.parse(line.trim()) as { type?: unknown } | null)?.type !== READY_LINE) continue
+        } catch { continue }
+        done()
+        resolve()
+        return
+      }
+    }
+    const onClose = (): void => { done(); reject(new BackendError('opencode serve exited before it was ready', 'upstream')) }
+    child.stdout?.on('data', onData)
+    child.once('close', onClose)
+  })
+}
+
+/** `task`, refused when `timeoutMs` passes or `signal` aborts first. */
+async function bounded(task: Promise<void>, what: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    await Promise.race([task, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new BackendError(`${what} timed out after ${timeoutMs}ms`, 'timeout')), timeoutMs)
+      timer.unref?.()
+      onAbort = () => reject(new BackendError(`${what} was cancelled`, 'aborted'))
+      if (signal?.aborted) onAbort()
+      else signal?.addEventListener('abort', onAbort, { once: true })
+    })])
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/**
+ * The signal that ended the server, or `exit <n>` for an exit status above 128 (a shell's report of one); null after a
+ * plain exit, or while it still runs `waitMs` from now. Its event stream can break a moment before the process is
+ * reaped, so this waits that long for the exit.
+ */
+async function killedBy(child: Child, waitMs: number): Promise<string | null> {
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        child.off('exit', done)
+        resolve()
+      }
+      const timer = setTimeout(done, waitMs)
+      child.once('exit', done)
+    })
+  }
+  return child.signalCode ?? (child.exitCode !== null && child.exitCode > 128 ? `exit ${child.exitCode}` : null)
 }
 
 export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
@@ -261,5 +376,59 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
     interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
+  }
+}
+
+/**
+ * A standby server's live-session frames (live-session-native.ts, on the shared `opencode-http` driver) as the lines
+ * `opencode run --format json --thinking` prints for them (opencode 1.19.6, cli/cmd/run.ts) and its signals plugin adds:
+ * a finished text or reasoning part, a tool's start and its finished part, each step's receipt after the model that
+ * answered it, a retry wait, and the turn's failure. Text and reasoning arrive as deltas; a run of one kind is a part.
+ */
+export function standbyRunEvents(sessionID: string | null): (frame: Record<string, unknown>) => Record<string, unknown>[] {
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+  let open: { type: 'text' | 'reasoning'; text: string } | null = null
+  const flush = (): Record<string, unknown>[] => {
+    const done = open
+    open = null
+    return done?.text ? [{ type: done.type, timestamp: Date.now(), sessionID, part: { type: done.type, text: done.text } }] : []
+  }
+  return (frame) => {
+    if (frame.type === LIVE_TURN_SETTLED) {
+      const lines = flush()
+      const error = record(record(frame.native)?.error) ?? (typeof frame.error === 'string' ? { name: 'UnknownError', data: { message: frame.error } } : undefined)
+      if (typeof frame.error === 'string' && error) lines.push({ type: 'error', timestamp: Date.now(), sessionID, error })
+      return lines
+    }
+    const event = frame.type === LIVE_WIRE_EVENT ? record(frame.event) : undefined
+    if (!event) return []
+    if ((event.kind === 'text' || event.kind === 'reasoning') && typeof event.delta === 'string') {
+      const lines = open?.type === event.kind ? [] : flush()
+      open ??= { type: event.kind, text: '' }
+      open.text += event.delta
+      return lines
+    }
+    const lines = flush()
+    if (event.kind === 'tool' && typeof event.id === 'string' && typeof event.name === 'string') {
+      const call = { type: 'tool', id: event.id, callID: event.id, tool: event.name }
+      if (event.phase === 'start') {
+        lines.push({ type: TOOL_START_SIGNAL_TYPE, partSession: sessionID, timestamp: Date.now(), part: { ...call, state: { status: 'running', input: event.input } } })
+      } else if (event.phase === 'result') {
+        const failed = event.isError === true
+        lines.push({ type: 'tool_use', timestamp: Date.now(), sessionID, part: { ...call, state: { status: failed ? 'error' : 'completed', input: event.input,
+          ...(failed ? { error: event.output } : { output: event.output }), ...(event.exitCode === undefined ? {} : { metadata: { exit: event.exitCode } }) } } })
+      }
+    } else if (event.kind === 'usage') {
+      const step = record(event.record)
+      const model = typeof event.model === 'string' ? event.model : ''
+      const slash = model.indexOf('/')
+      if (slash > 0) lines.push({ type: OPENCODE_MODEL_SIGNAL, sessionID, messageID: record(step?.part)?.messageID,
+        providerID: model.slice(0, slash), modelID: model.slice(slash + 1) })
+      if (step) lines.push(step)
+    } else if (event.kind === 'retry') {
+      lines.push({ type: RETRY_SIGNAL_TYPE, sessionID, message: event.message, next: event.next, timestamp: Date.now() })
+    }
+    return lines
   }
 }
