@@ -42,6 +42,7 @@ export const acpHarnesses = [
   acpHarness('qwen', 'qwen-code'),
   acpHarness('grok', 'grok'),
   acpHarness('dsh', 'deepseek-harness'),
+  acpHarness('goose', 'goose'),
 ] as const
 export type AcpHarnessName = typeof acpHarnesses[number][0]
 

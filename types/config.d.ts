@@ -13,7 +13,7 @@ export declare const localHarnesses: readonly [readonly ['claude', 'claude-code'
  * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
  * id, default binary (the registry row's). How each one starts and steers is its row's ACP launch.
  */
-export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', string], readonly ['copilot', 'github-copilot', string], readonly ['qwen', 'qwen-code', string], readonly ['grok', 'grok', string], readonly ['dsh', 'deepseek-harness', string]];
+export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', string], readonly ['copilot', 'github-copilot', string], readonly ['qwen', 'qwen-code', string], readonly ['grok', 'grok', string], readonly ['dsh', 'deepseek-harness', string], readonly ['goose', 'goose', string]];
 export type AcpHarnessName = typeof acpHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
@@ -36,8 +36,8 @@ export declare const localBackends: readonly [...({
     harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
-    name: "copilot" | "dsh" | "grok" | "hermes" | "qwen";
-    harness: "deepseek-harness" | "github-copilot" | "grok" | "hermes" | "qwen-code";
+    name: "copilot" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
+    harness: "deepseek-harness" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
     kind: 'acp';
 } | {
     name: "nanocode";
