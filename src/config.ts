@@ -47,9 +47,13 @@ export const backendAliases: Readonly<Record<string, AcpHarnessName>> = { cursor
 /**
  * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
  * default binary. How each one starts and is read is in backends/one-shot-agents.ts.
+ *
+ * nanocode's binary is `nanocode`, its registry row's name and the only name agent-container installs. Its
+ * documented `nc` alias is not used: on a host without nanocode, `nc` is netcat, which the Bridge would
+ * report as an installed nanocode terminal and then start.
  */
 export const oneShotHarnesses = [
-  ['nanocode', 'nanocode', 'nc'],
+  ['nanocode', 'nanocode', 'nanocode'],
 ] as const
 export type OneShotHarnessName = typeof oneShotHarnesses[number][0]
 
