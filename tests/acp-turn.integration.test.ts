@@ -1,5 +1,5 @@
 /**
- * ACP turns (hermes, openclaw) through a real Bridge listener and the host spawner, against a
+ * ACP turns (hermes) through a real Bridge listener and the host spawner, against a
  * synthetic `<bin> acp` agent that keeps its sessions on disk like hermes 0.23 does: it stays up
  * after refusing a request, replays a resumed session's history as `session/update` before
  * answering `session/resume`, reports token usage on the `session/prompt` result, holds a `wait`

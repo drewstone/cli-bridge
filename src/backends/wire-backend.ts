@@ -18,24 +18,26 @@ import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contrac
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { USAGE_ROWS, decodeUsage, usageState, type UsageRow } from '@tangle-network/harness-sessions'
 import type { WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
-import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend, NativeSessionControl, NativeTurnOptions } from './types.js'
+import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, McpServerSpec, NativeSession, NativeSessionBackend, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import {
   LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, acpNativeCapabilities, openNativeSession, rowAcpLaunch, type AcpLaunch,
   type AcpSessionControls, type AcpSessionSetup, type AcpUsageSource, type LiveNativeSession, type LiveUsage, type NativeLaunch,
 } from './live-session-native.js'
-import type { Spawner } from '../executors/types.js'
+import type { SpawnOpts, SpawnResult, Spawner } from '../executors/types.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { contentToText } from './content.js'
-import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile, type MaterializedMcpConfig } from './profile-mcp.js'
+import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile } from './profile-mcp.js'
+import { companionReach, startCompanion } from './wire-companion.js'
 import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
 import { versionHealth } from './health.js'
 import { wireHarnesses, type WireHarnessName } from '../config.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
+import { openclawConfigFile } from './openclaw-config.js'
 import { publicErrorText } from './native-child.js'
 
 /** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
@@ -50,6 +52,12 @@ export interface WireAgentHooks {
   usageSource?: AcpUsageSource
   /** Operator variables the agent reads beyond its launch's. */
   envPassthrough?: string[]
+  /**
+   * For a launch whose `mcp` is `config-file`: a private copy of the agent's own configuration holding the turn's
+   * MCP servers and what its companion's `reach` (port and token) requires, named by the variables it returns.
+   * The session's cleanup removes it.
+   */
+  configFile?: (servers: Record<string, McpServerSpec> | null, reach: Record<string, string>) => AgentConfigFile
   /**
    * `session/new` `_meta` that runs a one-shot turn in the agent's own unattended mode, for an ACP agent whose
    * launch has no unattended argument (Grok's `yoloMode`). A retained session never carries it.
@@ -88,6 +96,9 @@ export function bridgeLaunchEnv(launch: NativeLaunch): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter(([key]) => BRIDGE_ROW_ENV.has(key) && !WITHHELD_HOST_ENV.includes(key)))
 }
 
+/** A private configuration the agent reads through `env`; `cleanup` removes it. */
+export interface AgentConfigFile { env: Record<string, string>; cleanup: () => void }
+
 export interface WireBackendOptions {
   /** Registry/backend name + model-id prefix: the harness id, e.g. 'hermes', 'github-copilot'. */
   name: string
@@ -124,12 +135,14 @@ export function rowLaunch<K extends NativeLaunch['kind']>(row: HarnessRow, kind:
 
 /**
  * Where a launch takes the turn's MCP servers: inline in ACP's `session/new`, a private config file its args
- * name, or nowhere the Bridge can reach (an ACP agent that reads only its own config file, and every other wire,
- * whose driver opens a session without servers).
+ * name, a private copy of the agent's own configuration (its hooks' `configFile`), or nowhere the Bridge can
+ * reach (an ACP agent that reads only its own config file and has no such hook, and every other wire, whose
+ * driver opens a session without servers).
  */
-type McpRoute = { kind: 'session' } | { kind: 'file'; args: (path: string) => string[] } | { kind: 'none' }
+type McpRoute = { kind: 'session' } | { kind: 'file'; args: (path: string) => string[] } | { kind: 'agent-config' } | { kind: 'none' }
 
-function mcpRoute(launch: NativeLaunch): McpRoute {
+function mcpRoute(launch: NativeLaunch, hooks: WireAgentHooks): McpRoute {
+  if (launch.kind === 'acp' && launch.mcp === 'config-file' && hooks.configFile) return { kind: 'agent-config' }
   if (launch.kind !== 'acp' || launch.mcp === 'config-file') return { kind: 'none' }
   if (launch.mcp === 'session') return { kind: 'session' }
   const { configArgs } = launch.mcp
@@ -251,7 +264,7 @@ export class WireBackend implements NativeSessionBackend {
       ...Object.keys(this.env), ...Object.keys(hooks.retainedEnv ?? {})])].filter((key) => !WITHHELD_HOST_ENV.includes(key))
     this.hooks = hooks
     this.controls = hooks.session ?? {}
-    this.mcp = mcpRoute(launch)
+    this.mcp = mcpRoute(launch, hooks)
     if (launch.kind === 'acp' && launch.usage === 'session-store' && !hooks.usageSource) {
       throw new Error(`${opts.name} reports its usage in its session store, and the Bridge has no reader for it`)
     }
@@ -288,27 +301,41 @@ export class WireBackend implements NativeSessionBackend {
   }
 
   /**
-   * Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. A one-shot turn
-   * (`retained: false`) runs in the agent's own unattended mode: its launch's unattended arguments, or its
+   * Spawn the agent with `args` under the turn's cwd, environment and jail, after its launch's companion where it
+   * has one, and open its session; the session's cleanup stops the companion and removes private files. A one-shot
+   * turn (`retained: false`) runs in the agent's own unattended mode: its launch's unattended arguments, or its
    * {@link WireAgentHooks.unattendedMeta}; a retained session runs with neither, so its policy answers each ask.
    */
   private async open(req: ChatRequest, session: SessionRecord | null, args: string[], mode: { retained: boolean },
     signal?: AbortSignal): Promise<LiveNativeSession> {
     const opening = this.opening(req, session, mode.retained)
-    const env = await this.environment(mode.retained)
+    const companion = this.launch.kind === 'acp' ? this.launch.companion : undefined
+    const reach = companion ? await companionReach(companion) : {}
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
-    const mcp = this.mcpLaunch(req, session)
-    const spawned = await this.spawner(this.bin, [...filledArgs(args, cwd), ...mcp.args], {
-      ...(signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: this.envPassthroughKeys,
+    const mcp = this.mcpLaunch(req, session, reach)
+    const env = { ...await this.environment(mode.retained), ...reach, ...mcp.env }
+    const opts: SpawnOpts = {
+      ...(signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env,
+      envPassthroughKeys: [...this.envPassthroughKeys, ...Object.keys(reach), ...Object.keys(mcp.env)],
       ...(req.session_id ? { sessionId: req.session_id } : {}),
       ...(req.jailSpec ? { jail: req.jailSpec } : {}),
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
-    }).catch((error: unknown) => { mcp.file?.cleanup(); throw error })
+    }
+    let side: SpawnResult | null = null
+    const cleanup = async (): Promise<void> => {
+      const started = side
+      side = null
+      try { if (started) await terminateSpawned(started).finally(() => started.release()) } finally { mcp.cleanup() }
+    }
+    const spawned = await (async () => {
+      if (companion) side = await startCompanion(this.spawner, this.bin, companion, reach, opts, this.name, signal)
+      return await this.spawner(this.bin, [...filledArgs(args, cwd), ...mcp.args], opts)
+    })().catch(async (error: unknown) => { await cleanup(); throw error })
     const spawnError = spawned.spawnError?.()
     if (spawnError || !spawned.child.stdin || !spawned.child.stdout || !spawned.child.stderr) {
-      await terminateSpawned(spawned).finally(() => { spawned.release(); mcp.file?.cleanup() })
+      await terminateSpawned(spawned).finally(() => { spawned.release() }).finally(cleanup)
       throw new BackendError(`${this.name} ${this.launch.kind} failed to start with stdin and stdout pipes`, 'upstream', spawnError ?? undefined)
     }
     const usageRow = this.launch.kind === 'acp' ? null : rowUsage(this.row)
@@ -323,7 +350,7 @@ export class WireBackend implements NativeSessionBackend {
       ...(usageRow ? { usageRow } : {}),
       ...(this.hooks.usageSource ? { usageSource: this.hooks.usageSource } : {}),
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
-      cleanup: () => mcp.file?.cleanup(),
+      cleanup: () => { void cleanup() },
     }, signal)
   }
 
@@ -332,19 +359,24 @@ export class WireBackend implements NativeSessionBackend {
    * ignores those, a private config file its launch args name. The session's cleanup removes the file. A launch
    * the Bridge cannot hand servers to refuses a turn that names any, before anything starts.
    */
-  private mcpLaunch(req: ChatRequest, session: SessionRecord | null):
-    { inline: Array<Record<string, unknown>>; args: string[]; file: MaterializedMcpConfig | null } {
+  private mcpLaunch(req: ChatRequest, session: SessionRecord | null, reach: Record<string, string>):
+    { inline: Array<Record<string, unknown>>; args: string[]; env: Record<string, string>; cleanup: () => void } {
     const specs = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true })
+    const none = { inline: [], args: [], env: {}, cleanup: () => {} }
+    if (this.mcp.kind === 'agent-config') {
+      const file = this.hooks.configFile!(specs, reach)
+      return { ...none, env: file.env, cleanup: file.cleanup }
+    }
     if (this.mcp.kind === 'none') {
       if (specs && Object.keys(specs).length > 0) {
         throw new BackendError(`${this.name} takes MCP servers only from its own configuration on its ${this.launch.kind} wire; `
           + 'the Bridge cannot add a turn\'s servers', 'capability_denied', undefined, { providerDispatch: 'not_started' })
       }
-      return { inline: [], args: [], file: null }
+      return none
     }
-    if (this.mcp.kind === 'session') return { inline: buildAcpMcpServers(specs), args: [], file: null }
+    if (this.mcp.kind === 'session') return { ...none, inline: buildAcpMcpServers(specs) }
     const file = writeMcpConfigFile(specs, req.session_id, { typedStdio: true })
-    return { inline: [], args: file ? this.mcp.args(file.configPath) : [], file }
+    return { ...none, args: file ? this.mcp.args(file.configPath) : [], ...(file ? { cleanup: () => file.cleanup() } : {}) }
   }
 
   /**
@@ -467,6 +499,8 @@ export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = 
     const launch = wireAgentLaunch[name]
     return launch.kind === 'acp' && launch.usage === 'session-store' && row ? [[name, { usageSource: storeUsageSource(row) }]] : []
   })),
+  // OpenClaw's Gateway and MCP servers come from its own configuration (openclaw-config.ts).
+  openclaw: { configFile: openclawConfigFile },
   grok: {
     credentials: cursorEnvironment,
     // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
