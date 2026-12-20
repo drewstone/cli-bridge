@@ -11,7 +11,7 @@
  * terminal usage events. Model labels in init/stats can fall back to the
  * request and therefore do not establish provider response identity.
  *
- * A retained session is one `gemini --acp` process (acp-native-session.ts).
+ * A retained session is one `gemini --acp` process (live-session-native.ts).
  *
  * The CLI reads a Gemini API route from `GEMINI_API_KEY` and
  * `GOOGLE_GEMINI_BASE_URL`: Google's own endpoint, or a Router that serves the
@@ -23,7 +23,7 @@
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
-import { AcpNativeSession } from './acp-native-session.js'
+import { LiveSessionNative } from './live-session-native.js'
 import { acpNativeCapabilities } from './acp.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
@@ -128,7 +128,7 @@ export class GeminiBackend implements NativeSessionBackend {
       await terminateSpawned(spawned).finally(() => spawned.release())
       throw new BackendError('gemini --acp failed to start with stdin and stdout pipes', 'upstream', spawnError)
     }
-    const native = new AcpNativeSession(spawned, {
+    const native = new LiveSessionNative(spawned, {
       name: this.name,
       capabilities: geminiNativeCapabilities(),
       cwd: cwd ?? process.cwd(),

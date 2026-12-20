@@ -43,7 +43,7 @@
  *   while one is in flight ("a prompt is already in flight for this session"), so a steer cancels the
  *   running prompt and waits for its `cancelled` answer before it prompts. The Bridge turns off its
  *   session telemetry export (`DSH_TELEMETRY_MODE=DISABLED`).
- * - hermes 0.23.2 (`hermes acp`) steers with its own `/steer` command (acp-native-session.ts) and reports a
+ * - hermes 0.23.2 (`hermes acp`) steers with its own `/steer` command (live-session-native.ts) and reports a
  *   prompt's usage on its result.
  *
  * What only the Bridge does for an agent (a credential it reads from an owner-only file, a second model-id
@@ -54,7 +54,7 @@
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import type { AcpHarnessName } from '../config.js'
-import type { AcpSessionControls, AcpUsageSource } from './acp-native-session.js'
+import type { AcpSessionControls, AcpUsageSource } from './live-session-native.js'
 import { dshSessionUsage } from './dsh-usage.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
 

@@ -39,7 +39,7 @@ import { CLAUDE_TURN_SETTLED, ClaudeNativeSession } from '../../backends/claude-
 import {
   CLAUDE_PLAN_ANSWER_SPEC, CLAUDE_PLAN_TOOL, CLAUDE_QUESTION_TOOL, PLAN_FEEDBACK_FIELD, claudeQuestionAnswerSpec, claudeQuestions,
 } from '../../backends/claude-interactions.js'
-import { ACP_PERMISSION, ACP_TURN_SETTLED, AcpNativeSession } from '../../backends/acp-native-session.js'
+import { ACP_PERMISSION, ACP_TURN_SETTLED, LiveSessionNative } from '../../backends/live-session-native.js'
 import { CODEX_CHILD_TURN, CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
 import {
   CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
@@ -110,7 +110,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof KimiNativeSession ? kimiStep(input, native, deferAnswer)
     : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
-    : native instanceof AcpNativeSession ? acpStep(input, native, deferAnswer)
+    : native instanceof LiveSessionNative ? acpStep(input, native, deferAnswer)
     : native instanceof DroidNativeSession ? droidStep(input)
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
@@ -583,7 +583,7 @@ function kimiStep(
  */
 function acpStep(
   input: NativeTurnInput,
-  native: AcpNativeSession,
+  native: LiveSessionNative,
   deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input

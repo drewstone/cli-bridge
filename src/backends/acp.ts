@@ -27,9 +27,9 @@ import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interfa
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
 import {
-  AcpNativeSession, acpChunkUsage, acpPromptUsage, acpUsageSince, applyAcpSessionConfig,
+  LiveSessionNative, acpChunkUsage, acpPromptUsage, acpUsageSince, applyAcpSessionConfig,
   type AcpSessionControls, type AcpSessionSetup, type AcpSteer, type AcpUsage, type AcpUsageSource,
-} from './acp-native-session.js'
+} from './live-session-native.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import type { SessionRecord } from '../sessions/store.js'
@@ -144,6 +144,7 @@ export class AcpBackend implements NativeSessionBackend {
   private readonly controls: AcpSessionControls
   private readonly mcpConfigArgs: ((path: string) => string[]) | null
   private readonly cumulativeUsage: boolean
+  private readonly usageSlot: AcpLaunch['usage']
   private readonly usageSource: AcpUsageSource | null
   private readonly spawner: Spawner
   private readonly steer: AcpSteer | null
@@ -164,6 +165,7 @@ export class AcpBackend implements NativeSessionBackend {
     this.controls = hooks.session ?? {}
     this.mcpConfigArgs = launch ? launchMcpConfigArgs(launch.mcp) : null
     this.cumulativeUsage = launch?.cumulativeUsage ?? false
+    this.usageSlot = launch?.usage ?? 'prompt-result'
     if (launch?.usage === 'session-store' && !hooks.usageSource) {
       throw new Error(`${opts.name} reports its usage in its session store, and the Bridge has no reader for it`)
     }
@@ -244,7 +246,7 @@ export class AcpBackend implements NativeSessionBackend {
       await terminateSpawned(spawned).finally(() => { spawned.release(); mcp.file?.cleanup() })
       throw new BackendError(`${this.name} acp failed to start with stdin and stdout pipes`, 'upstream', spawnError)
     }
-    const native = new AcpNativeSession(spawned, {
+    const native = new LiveSessionNative(spawned, {
       name: this.name,
       capabilities: acpNativeCapabilities(this.name, this.controls),
       cwd,
@@ -252,6 +254,7 @@ export class AcpBackend implements NativeSessionBackend {
       resumeSessionId: session?.internalId || null,
       ...(setup ? { setup } : {}),
       steer: this.steer,
+      usage: this.usageSlot,
       cumulativeUsage: this.cumulativeUsage,
       ...(this.usageSource ? { usageSource: this.usageSource } : {}),
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
