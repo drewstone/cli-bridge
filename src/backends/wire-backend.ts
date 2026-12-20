@@ -54,8 +54,8 @@ export interface WireBackendOptions {
   /** Binary to spawn, e.g. 'hermes'. */
   bin: string
   /**
-   * How the agent starts and speaks: the registry's launch of its session wire. Its `unattendedArgs`, added to
-   * its `args`, start a one-shot turn, which has no interaction policy to answer a permission request: the
+   * How the agent starts and speaks: the registry's launch of its session wire. Its `unattendedArgs`, in place
+   * of its `args`, start a one-shot turn, which has no interaction policy to answer a permission request: the
    * agent's own mode that runs every tool without asking.
    */
   launch: NativeLaunch
@@ -238,7 +238,7 @@ export class WireBackend implements NativeSessionBackend {
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
     // The turn's signal cancels through the agent, then stops the process; it is not the spawn's.
-    const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])])
+    const native = await this.open(req, session, [...(this.launch.unattendedArgs ?? this.launch.args)])
     yield* liveChat(native, prompt, signal, this.name, this.launch.kind)
   }
 

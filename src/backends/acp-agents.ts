@@ -82,7 +82,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpLaunch> = {
   copilot: {
     kind: 'acp',
     args: ['--acp'],
-    unattendedArgs: ['--allow-all'],
+    unattendedArgs: ['--acp', '--allow-all'],
     envPassthrough: ['COPILOT_PROVIDER_BASE_URL', 'COPILOT_PROVIDER_TYPE', 'COPILOT_PROVIDER_API_KEY', 'COPILOT_PROVIDER_BEARER_TOKEN',
       'COPILOT_PROVIDER_WIRE_API', 'COPILOT_PROVIDER_MODEL_ID', 'COPILOT_PROVIDER_WIRE_MODEL', 'COPILOT_PROVIDER_AZURE_API_VERSION',
       'COPILOT_PROVIDER_HEADERS', 'COPILOT_PROVIDER_MAX_PROMPT_TOKENS', 'COPILOT_PROVIDER_MAX_OUTPUT_TOKENS', 'COPILOT_MODEL',
@@ -96,7 +96,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpLaunch> = {
   qwen: {
     kind: 'acp',
     args: ['--acp'],
-    unattendedArgs: ['--approval-mode', 'yolo'],
+    unattendedArgs: ['--acp', '--approval-mode', 'yolo'],
     env: { QWEN_CODE_LEGACY_MCP_BLOCKING: '1' },
     steer: 'prompt',
     mcp: 'session',

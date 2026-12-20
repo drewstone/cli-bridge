@@ -219,7 +219,10 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     } else if (kind === 'droid') {
       // Droid selects its model per session (`factory-droids/custom:<id>`) and reads its home from FACTORY_HOME_OVERRIDE.
       const row = HARNESS_ROWS['factory-droids']
-      registry.register(new WireBackend({ name: harness, alias: name, bin: config.droidBin, launch: rowLaunch(row, 'droid-jsonrpc'), row,
+      const launch = rowLaunch(row, 'droid-jsonrpc')
+      // The row's droid `unattendedArgs` is the flag alone; a one-shot turn takes the whole argv with it.
+      const unattendedArgs = [...launch.args, ...(launch.unattendedArgs ?? [])]
+      registry.register(new WireBackend({ name: harness, alias: name, bin: config.droidBin, launch: { ...launch, unattendedArgs }, row,
         hooks: { session: { models: true }, envPassthrough: ['FACTORY_HOME_OVERRIDE'] }, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'exo') {
       registry.register(new ExoBackend({ bin: config.exoBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
