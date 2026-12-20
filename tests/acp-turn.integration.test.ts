@@ -3,7 +3,8 @@
  * synthetic `<bin> acp` agent that keeps its sessions on disk like hermes 0.23 does: it stays up
  * after refusing a request, replays a resumed session's history as `session/update` before
  * answering `session/resume`, reports token usage on the `session/prompt` result, holds a `wait`
- * prompt until `session/cancel`, and applies a concurrent `/steer <text>` to it. No model is called.
+ * prompt until `session/cancel`, applies a concurrent `/steer <text>` to it, and asks permission for a
+ * `permission` prompt. No model is called.
  */
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -25,7 +26,7 @@ const say = (sessionId, text, messageId = 'm-' + Math.random().toString(16).slic
 let waiting = null
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line)
-  fs.appendFileSync(path.join(state, 'calls.jsonl'), JSON.stringify({ method: message.method, params: message.params }) + '\n')
+  fs.appendFileSync(path.join(state, 'calls.jsonl'), JSON.stringify({ id: message.id, method: message.method, params: message.params, result: message.result }) + '\n')
   const params = message.params || {}
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } })
   if (message.method === 'session/new') {
@@ -46,6 +47,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text, past = JSON.parse(fs.readFileSync(transcript(params.sessionId), 'utf8'))
     if (text === 'wait' || text === 'hold') { waiting = message.id; return }
+    if (text === 'permission') {
+      waiting = message.id
+      return send({ id: 'permission-' + message.id, method: 'session/request_permission', params: { sessionId: params.sessionId,
+        toolCall: { toolCallId: 'tool-1', title: 'write a file', kind: 'edit', status: 'pending' },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }] } })
+    }
     // hermes's /steer: answered at once with a receipt that repeats the text, applied to the running prompt after it.
     if (text.startsWith('/steer ') && waiting !== null) {
       const steer = text.slice('/steer '.length), held = waiting
@@ -91,7 +98,7 @@ describe('an ACP turn through the Bridge', () => {
     return { status: response.status, text: body.choices?.[0]?.message.content ?? '', usage: body.usage, error: body.error }
   }
   const calls = async () => (await readFile(join(root, 'bin', 'state', 'calls.jsonl'), 'utf8')).trim().split('\n')
-    .map((line) => JSON.parse(line) as { method: string; params: Record<string, unknown> })
+    .map((line) => JSON.parse(line) as { id?: unknown; method: string; params: Record<string, unknown>; result?: Record<string, any> })
 
   it('answers a refused session/new at once, though the agent stays up', async () => {
     const started = Date.now()
@@ -117,6 +124,16 @@ describe('an ACP turn through the Bridge', () => {
     expect(resumed).toHaveLength(1)
     expect(resumed[0]!.params.sessionId).toMatch(/^fixture-/u)
   }, 30_000)
+
+  it('refuses a one-shot turn that asks permission, without answering for the user', async () => {
+    const turn = await chat(await workspace('permission'), 'permission')
+    expect(turn.status).toBeGreaterThanOrEqual(400)
+    expect(turn.error?.message).toContain('require a retained native session')
+    const answer = async () => (await calls()).find((call) => String(call.id).startsWith('permission-') && !call.method)
+    let answered: Awaited<ReturnType<typeof answer>>
+    for (const end = Date.now() + 5_000; !answered && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) answered = await answer()
+    expect(answered?.result?.outcome).toEqual({ outcome: 'cancelled' })
+  }, 20_000)
 
   it('refuses a named model instead of running the configured one', async () => {
     const before = (await calls()).length
