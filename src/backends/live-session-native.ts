@@ -5,7 +5,8 @@
  * runs (acp-agents.ts, gemini.ts) opens its session here, on the same client the Sandbox uses.
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
- * `{ type: 'steer', operationId, state }`, and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
+ * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
+ * once a second prompt or an interrupt carried it), and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
  * stop reason and the turn's usage, decoded once by harness-sessions' `decodeUsage` with the usage row the
  * launch names (native-turn.ts reads these frames).
  */
@@ -192,6 +193,8 @@ interface TurnState {
   settled: boolean
   /** Replies owed for steers sent as an agent command: the next chunks without a `messageId` are those replies. */
   receipts: number
+  /** Receipts of steers the agent took, yielded before the turn's next event. */
+  steered: Array<{ type: 'steer'; operationId?: string; state: 'queued' | 'applied' }>
 }
 
 export class LiveNativeSession implements NativeSession {
@@ -277,7 +280,7 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
-    const state: TurnState = { settled: false, receipts: 0 }
+    const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
@@ -288,6 +291,7 @@ export class LiveNativeSession implements NativeSession {
     try {
       try {
         for await (const event of live.prompt({ blocks: this.blocks(prompt), turnControls: [] }, signal)) {
+          yield* state.steered.splice(0)
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
           if (event.kind === 'stop') { stop = event; continue }
@@ -301,6 +305,7 @@ export class LiveNativeSession implements NativeSession {
         const seen = await usageSince(source, live.nativeSessionId, this.storeTotals ?? {})
         if (seen) { usage = storeUsage(seen.delta); this.storeTotals = seen.totals }
       }
+      yield* state.steered.splice(0)
       state.settled = true
       if (stop?.reason !== 'error') this.completedTurns += 1
       yield {
@@ -354,7 +359,8 @@ export class LiveNativeSession implements NativeSession {
     const command = typeof this.launch.steer === 'object' && 'command' in this.launch.steer
     if (command) state.receipts += 1
     try {
-      await live.steer(this.blocks(prompt), operationId ?? '')
+      const { applied } = await live.steer(this.blocks(prompt), operationId ?? '')
+      if (!state.settled) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
     } catch (error) {
       if (command) state.receipts = Math.max(0, state.receipts - 1)
       throw new BackendError(`${this.options.name} acp did not take the steer: ${error instanceof Error ? error.message : String(error)}`, 'upstream')
