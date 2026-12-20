@@ -36,6 +36,7 @@ import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-
 import { versionHealth } from './health.js'
 import { wireHarnesses, type WireHarnessName } from '../config.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
+import { publicErrorText } from './native-child.js'
 
 /** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
 export interface WireAgentHooks {
@@ -160,7 +161,8 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
       } else if (record.type === LIVE_TURN_SETTLED) {
         if (typeof record.error === 'string') {
           yield { finish_reason: 'error' }
-          throw new BackendError(`${name} ${wire}: ${record.error.slice(0, 300)}`, 'upstream')
+          // The settled error is already public (LiveNativeSession redacts it); this bounds it for the chat stream.
+          throw new BackendError(`${name} ${wire}: ${publicErrorText(record.error)}`, 'upstream')
         }
         const usage = chatUsage(record.usage as LiveUsage | undefined)
         if (usage) yield { usage }
@@ -171,7 +173,7 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
     if (signal.aborted) throw new BackendError(`${name} ${wire} turn was cancelled`, 'aborted')
   } catch (error) {
     if (error instanceof BackendError) throw error
-    throw new BackendError(`${name} ${wire}: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
+    throw new BackendError(`${name} ${wire}: ${publicErrorText(error instanceof Error ? error.message : String(error))}`, signal.aborted ? 'aborted' : 'upstream')
   } finally {
     await native.close().catch(() => {})
   }

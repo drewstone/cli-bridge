@@ -31,7 +31,7 @@ import {
   type RetainedBoundaryBinding,
 } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
-import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
+import { RUNNER_CONTROLS_KEY, recordedRunnerControls, retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
 import { renderTurnInput, type RetainedTurnInput } from './schema.js'
 import {
   parseSafeCallerMetadata,
@@ -447,6 +447,11 @@ export class RetainedTurnRunner {
           native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal, capture)
           run.setNativeControl(native)
           nativeOwnedByRun = true
+          // A new runner takes the controls the session changed mid-session, before its first prompt.
+          for (const [control, value] of recordedRunnerControls(retained.metadata)) {
+            if (!native.set) throw new RetainedSessionError(`backend ${JSON.stringify(retained.backend)} cannot re-apply the session's ${control}`, 501, 'capability_denied')
+            await native.set(control, value)
+          }
           if (releaseCoordination && coordination !== undefined) {
             const release = releaseCoordination
             this.nativeCoordination.set(native, coordination)
@@ -748,6 +753,7 @@ export class RetainedTurnRunner {
         'metadata',
         'context',
         'provider_options',
+        RUNNER_CONTROLS_KEY,
       ])),
       ...(persistedMetadata && typeof persistedMetadata === 'object' && !Array.isArray(persistedMetadata) ? persistedMetadata : {}),
       ...inputMetadata,

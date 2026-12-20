@@ -24,7 +24,7 @@ import {
   type SessionStore,
 } from './store.js'
 import { readyBackendCapabilities, readyNativeBackend } from './retained/capabilities.js'
-import { RetainedSessionState } from './retained/state.js'
+import { RUNNER_CONTROLS_KEY, RetainedSessionState, recordedRunnerControls } from './retained/state.js'
 import {
   parseCancel,
   parseCreate,
@@ -65,6 +65,9 @@ import {
   type RetainedContextTransferDestination,
 } from './retained/types.js'
 
+/** The permission modes a session may switch its runner to mid-session (http.ts `RUNNER_MODES`). */
+const RUNNER_MODES: ReadonlySet<string> = new Set(['default', 'plan'])
+
 const DEFAULT_INPUT_QUEUE_MAX_DEPTH = 16
 const DEFAULT_INPUT_QUEUE_TIMEOUT_MS = 30_000
 
@@ -74,6 +77,7 @@ export class RetainedSessionService {
   private readonly runs: RetainedSessionServiceOptions['runs']
   private readonly healthProbeTimeoutMs: number
   private readonly hostConfiguration: 'isolated' | 'user'
+  private readonly subscriptionsOnly: boolean
   private readonly state: RetainedSessionState
   private readonly turns: RetainedTurnRunner
   private readonly runnerCommands: RunnerCommands
@@ -90,6 +94,7 @@ export class RetainedSessionService {
     this.runs = options.runs
     this.healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? resolveRetainedHealthProbeTimeoutMs()
     this.hostConfiguration = options.hostConfiguration ?? 'isolated'
+    this.subscriptionsOnly = options.subscriptionsOnly ?? false
     const maxDepth =
       options.inputQueueMaxDepth ??
       parseNonNegativeEnv('BRIDGE_RETAINED_INPUT_MAX_QUEUE', DEFAULT_INPUT_QUEUE_MAX_DEPTH)
@@ -295,6 +300,10 @@ export class RetainedSessionService {
         'invalid_request_error',
       )
     }
+    if (callerMetadata && typeof callerMetadata === 'object' && RUNNER_CONTROLS_KEY in callerMetadata) {
+      // Only POST /v1/sessions/:id/controls records a runner's controls, with its mode allowlist.
+      throw new RetainedSessionError(`metadata.${RUNNER_CONTROLS_KEY} is the Bridge's own record of a session's controls`, 400, 'invalid_request_error')
+    }
     const metadata: Record<string, unknown> = {
       ...callerMetadata,
       mode,
@@ -487,13 +496,36 @@ export class RetainedSessionService {
     return this.get(id)
   }
 
-  /** Change the runner's model, reasoning effort or permission mode for its next turn, in that order. */
+  /**
+   * Change the runner's model, reasoning effort or permission mode for its next turn, in that order, and record the
+   * change on the session so every later runner applies it too. The mode is the runner's default or plan only: a mode
+   * that skips the runner's asks would take the operator's interaction policy out of the turn. Under subscriptions
+   * only, a model change is refused: the runner's subscription was admitted for the model it was launched with.
+   */
   async setControls(id: string, controls: Partial<Record<NativeSessionControl, string>>): Promise<RetainedSessionView> {
-    const { record, session } = this.idleRunner(id, 'change controls')
+    this.state.require(id)
     const changes = (['model', 'effort', 'mode'] as const).filter((control) => controls[control] !== undefined)
     if (changes.length === 0) throw new RetainedSessionError('name at least one of model, effort or mode', 400, 'invalid_request_error')
+    if (controls.mode !== undefined && !RUNNER_MODES.has(controls.mode)) {
+      throw new RetainedSessionError(`mode ${JSON.stringify(controls.mode)} is refused: a session may switch only to ${[...RUNNER_MODES].join(' or ')}, `
+        + 'since a mode that skips the runner\'s asks would bypass the interaction policy', 400, 'capability_denied')
+    }
+    if (controls.model !== undefined && this.subscriptionsOnly) {
+      throw new RetainedSessionError('this Bridge admits subscriptions only, and a runner\'s subscription is admitted for the model it was launched with; '
+        + `open a new session with model ${JSON.stringify(controls.model)} instead`, 409, 'subscription_required')
+    }
+    const { record, session } = this.idleRunner(id, 'change controls')
     if (!session.set) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot change its runner's controls mid-session`, 501, 'capability_denied')
-    for (const control of changes) await session.set(control, controls[control]!)
+    const applied: Partial<Record<NativeSessionControl, string>> = Object.fromEntries(recordedRunnerControls(record.metadata))
+    try {
+      for (const control of changes) {
+        await session.set(control, controls[control]!)
+        applied[control] = controls[control]!
+      }
+    } finally {
+      // What the runner took is recorded even when a later control was refused: the next runner must match this one.
+      this.store.updateRetained(id, { metadata: { ...record.metadata, [RUNNER_CONTROLS_KEY]: applied } })
+    }
     return this.get(id)
   }
 

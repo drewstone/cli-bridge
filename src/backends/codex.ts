@@ -41,7 +41,7 @@ import type { CodexCatalogReader, NativeModelFacts } from '../native-catalog.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
-import { confirmedExecReport, publicCodexStderr } from './codex-diagnostics.js'
+import { confirmedExecReport, publicCodexStderr, publicCodexText } from './codex-diagnostics.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth } from './codex-auth.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentCapabilities, type ContextTransferRequest } from '@tangle-network/agent-interface'
@@ -248,7 +248,9 @@ export class CodexBackend implements NativeSessionBackend {
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     // The session's wire and interactions from the row; Codex lowers an agent profile itself (provisionProfileWorkspace).
-    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW), profile: genericCliBridgeCapabilities(this.name).profile }
+    // Permission alone: Codex asks a question only in plan mode, and plan turns (its row's plan cell, the `turn/start`
+    // collaboration mode) are not served on the shared driver yet, so a plan turn is refused (turn-options.ts).
+    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW, ['permission']), profile: genericCliBridgeCapabilities(this.name).profile }
   }
 
   /**
@@ -279,6 +281,9 @@ export class CodexBackend implements NativeSessionBackend {
       serverRequests: [CODEX_MCP_TOOL_APPROVAL],
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
       cleanup,
+      // Codex's telemetry subscriber writes turn and thread spans to stderr; an error relays only what precedes them.
+      publicStderr: publicCodexStderr,
+      publicText: publicCodexText,
     }, signal)
     return Object.assign(native, {
       ...(capture && { captureTurn: capture.bind(native) }),
@@ -309,7 +314,7 @@ export class CodexBackend implements NativeSessionBackend {
     // An ephemeral, read-only thread: nothing is written to the thread store and no model is called.
     const native = await openNativeSession(CODEX_LAUNCH, spawned, { name: this.name, capabilities: this.nativeCapabilities(),
       cwd: cwd ?? process.cwd(), mcpServers: [], resumeSessionId: null, setup: { meta: { ...codexThread(true), ephemeral: true }, config: [] },
-      requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState }, stop)
+      requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState, publicStderr: publicCodexStderr, publicText: publicCodexText }, stop)
     try {
       return await native.commands()
     } finally {
