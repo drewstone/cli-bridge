@@ -665,8 +665,8 @@ packages:
   '@tangle-network/agent-trace-contract@2.2.2':
     resolution: {integrity: sha512-46CGFTHw1E+Fvykjdf3tS0ysQugv+DdM9TptHjALVeFzO+Z4Baiw6XWJLYiP3fx/UEk3QCIiITD1qoPi8XfgkA==}
 
-  '@tangle-network/cli-agent-registry@0.15.648':
-    resolution: {integrity: sha512-97nXNVZz3S13Xyd31VFAJPD+OTUj7mxxgsk13shvslXN6/26rjIWmPPvYuXqPgKsrWHQa2hvFCV271AhJ7U0jQ==}
+  '@tangle-network/cli-agent-registry@0.15.642':
+    resolution: {integrity: sha512-L3oNmlgOYaEgEFgig/uIWas32YEJ1CiZ0/Fts8W9KiTKljY727ttw1vgVnmA4AXTOzvtuSMMB6dp3B+EvCebcw==}
 
   '@tangle-network/cli-agent-registry@0.15.648':
     resolution: {integrity: sha512-97nXNVZz3S13Xyd31VFAJPD+OTUj7mxxgsk13shvslXN6/26rjIWmPPvYuXqPgKsrWHQa2hvFCV271AhJ7U0jQ==}
@@ -1895,7 +1895,7 @@ snapshots:
       '@tangle-network/agent-core': 1.0.4(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@tangle-network/agent-interface': 5.10.56
       '@tangle-network/agent-profile-materialize': 1.1.197(@tangle-network/agent-interface@5.10.56)
-      '@tangle-network/cli-agent-registry': 0.15.648
+      '@tangle-network/cli-agent-registry': 0.15.642
       undici: 8.12.3
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
@@ -1926,7 +1926,7 @@ snapshots:
 
   '@tangle-network/agent-trace-contract@2.2.2': {}
 
-  '@tangle-network/cli-agent-registry@0.15.648':
+  '@tangle-network/cli-agent-registry@0.15.642':
     dependencies:
       '@tangle-network/agent-interface': 5.10.56
       jose: 6.2.15
