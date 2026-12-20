@@ -104,7 +104,8 @@ function usageRowFor(launch: AcpLaunch): UsageRow | null {
 /** A driver usage record put back in the frame its usage row reads. */
 function usageCarrier(launch: AcpLaunch, record: unknown): unknown {
   if (launch.usage === 'chunk-meta') return { update: { sessionUpdate: 'agent_message_chunk', _meta: { usage: record } } }
-  if (launch.usage === 'prompt-result-meta') return { stopReason: 'end_turn', _meta: { usage: record } }
+  // The driver hands over the whole prompt result for a launch whose usage rides its `_meta`.
+  if (launch.usage === 'prompt-result-meta') return record
   return { stopReason: 'end_turn', usage: record }
 }
 
