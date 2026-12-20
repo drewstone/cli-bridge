@@ -1,45 +1,50 @@
 /**
- * Kimi CLI backend — Moonshot's own coding CLI.
+ * Kimi Code backend — Moonshot's own coding CLI, on its one wire: ACP (`kimi acp`), from its registry row's launch,
+ * through the shared ACP client (live-session-native.ts). A one-shot turn and a retained session run the same way:
+ * a retained session keeps the process between turns and answers permission requests by the turn's policy, and a
+ * steer interrupts the running prompt and sends the input as its next one (the row's `steer: interrupt`).
  *
- * Kimi Code's prompt mode uses `--prompt X` for non-interactive calls,
- * `--session <id>` for session resume, `--model` for model selection,
- * and `--output-format stream-json` for JSONL. We parse those events
- * into OpenAI chat deltas.
+ * Model id scheme: `<harness>/<model>` where `<harness>` defaults to `kimi-code` (the product name Moonshot ships
+ * the CLI under) and `<model>` is what Kimi CLI accepts (e.g., `kimi-for-coding`, `kimi-k2.6`); the bare harness
+ * name keeps the CLI's configured default.
  *
- * A prompt too large for one argv string (Linux MAX_ARG_STRLEN: 131,071
- * payload bytes) switches to `kimi acp`, the CLI's documented JSON-RPC
- * stdin transport, in kimi-acp.ts — never a truncated prompt.
+ * What the Bridge adds to the row's launch, each measured on the `kimi acp` surface (kimi-code 2.7.2):
  *
- * Model id scheme: `<harness>/<model>` where `<harness>` defaults to
- * `kimi-code` (the product name Moonshot ships the CLI under) and
- * `<model>` is what Kimi CLI accepts (e.g., `kimi-for-coding`,
- * `kimi-k2.6`, or the CLI's configured default if the model is
- * omitted).
- *
- * Why Kimi CLI over opencode + opencode-kimi-full:
- *   - Official Moonshot client — Moonshot's server-side gate lists
- *     "Kimi CLI" as an allowed coding agent by name
- *   - Native OAuth + the right headers, no plugin plumbing
- *   - Non-interactive mode + stream-json are first-class, not bolted on
- *
- * Event shapes we parse (from `kimi --prompt X --output-format stream-json`):
- *   - system/version events carry metadata
- *   - assistant events with string or block content
- *   - tool-use events
- *   - result / completion events with usage when emitted
- *   - error events
- *
- * The exact field names vary — we defensively pull content from the
- * common ones (`content`, `text`, `message.content`, `delta.text`).
+ * - MCP servers ride `session/new` and `session/resume` (`mcpServers`, kimi converts stdio, http and sse entries
+ *   itself); the ACP server does not read the project-local `.kimi-code/mcp.json`, so the Bridge's launch takes them
+ *   inline where the row says `config-file`. The 2.7.2 server validates its schema strictly: `session/new` and
+ *   `session/resume` always carry the cwd and the `mcpServers` list, including the empty one.
+ * - The model and thinking are session config options (`model`, `thinking` on or off), set only when the caller
+ *   asked; the model's own default applies otherwise.
+ * - A one-shot turn's new session is put in mode `auto` (`session/set_mode`), the resting posture of a session the
+ *   Bridge creates. A resumed session gets no `set_mode`: ACP couples every mode change with cancelling the
+ *   session's plan, and the public surface cannot read the engine's persisted plan or permission, so a resumed turn
+ *   runs under the session's own authorization. No approval is fabricated: a one-shot turn's permission request
+ *   fails the turn.
+ * - Slash neutrality, the one prompt hook: `session/prompt` reads a leading `/token` text block as a slash command
+ *   and can end the turn without a model call, so a prompt whose first character would parse as one is sent as two
+ *   text blocks, `/` and the rest — the same text, never a command.
+ * - Terminal truth: ACP reports `end_turn` for many failed turns, so a one-shot turn closes the session (EOF flushes
+ *   Kimi's append log) and reads the turn's outcome from Kimi's own wire record (kimi-turn-failure.ts) on a host
+ *   run. A turn with no assistant text and no tool call is never an empty success; `cancelled` and `refusal` are
+ *   failures; `max_tokens` keeps its partial output.
+ * - Usage is in Kimi's session store (the row's `usage: session-store`): the session's totals, read with
+ *   harness-sessions' Kimi reader, before and after each turn.
  */
 
-import { kimiNativeHome, observeKimiPrintSession } from './kimi-turn-failure.js'
-import { kimiTextOnlyProfile, kimiToolChoiceError } from './kimi-text-only.js'
-import { type AgentProfile, nativeReasoningControl } from '@tangle-network/agent-interface'
-import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
-import type { ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
-import { versionHealth } from './health.js'
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import { nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
+import { kimiReader, kimiRefForFile } from '@tangle-network/harness-sessions'
+import type { AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
+import type { ContentBlock, WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
+import { bindKimiAcpTurn, kimiNativeHome } from './kimi-turn-failure.js'
+import { kimiToolChoiceError, startKimiTextOnlySession } from './kimi-text-only.js'
+import type { BackendHealth, ChatDelta, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
+import { versionHealth } from './health.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import {
@@ -49,21 +54,71 @@ import {
   resolveAgentProfile,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
-import {
-  materializeMcpServersForKimi,
-  resolveMcpServers,
-} from './profile-mcp.js'
-import {
-  resolvePromptMessages,
-} from './profile-prompt.js'
+import { buildAcpMcpServers, resolveMcpServers } from './profile-mcp.js'
+import { resolvePromptMessages } from './profile-prompt.js'
 import { flattenMessages } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
-import { assertSuccessfulHarnessExit, readProcessLines, waitForProcessClose } from './process-lines.js'
-import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { needsAcpPromptTransport, runKimiAcpTurn } from './kimi-acp.js'
-import { kimiNativeCapabilities, startKimiNativeSession } from './kimi-native-start.js'
+import { hostRequestJail } from '../jail/host-request.js'
+import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
+import {
+  LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, acpNativeCapabilities, openNativeSession,
+  type AcpLaunch, type AcpUsage, type LiveNativeSession, type LiveUsage,
+} from './live-session-native.js'
+
+const KIMI_ROW: HarnessRow = HARNESS_ROWS['kimi-code']
+
+/** Kimi's ACP launch: its row's, with its MCP servers in the session (see above). */
+const KIMI_ACP: AcpLaunch = (() => {
+  const launch = KIMI_ROW.wires.find((wire): wire is AcpLaunch => wire.kind === 'acp')
+  if (!launch) throw new Error('the registry row of kimi-code has no ACP launch')
+  return { ...launch, mcp: 'session' }
+})()
+
+/** Bound on every request except a prompt. */
+const REQUEST_TIMEOUT_CAP_MS = 60_000
+
+/** Mirror of kimi-code's parseSlashInput (packages/acp-server/src/slash.ts at 56145f8). */
+export function parsesAsKimiSlashCommand(text: string): boolean {
+  if (!text.startsWith('/')) return false
+  const trimmed = text.slice(1).trim()
+  if (trimmed.length === 0) return false
+  const spaceIdx = trimmed.indexOf(' ')
+  const name = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
+  return !name.includes('/')
+}
+
+/** The prompt as ACP text blocks, split when the first byte would parse as a slash command. */
+export function kimiAcpPromptBlocks(prompt: string): ContentBlock[] {
+  if (parsesAsKimiSlashCommand(prompt)) return [{ type: 'text', text: '/' }, { type: 'text', text: prompt.slice(1) }]
+  return [{ type: 'text', text: prompt }]
+}
+
+/**
+ * A Kimi session's running token totals from Kimi's own session store, read with harness-sessions' Kimi reader:
+ * `<KIMI_CODE_HOME or ~/.kimi-code>/sessions/<workspace>/<session id>/agents/main/wire.jsonl`.
+ */
+function kimiSessionUsage(env: NodeJS.ProcessEnv): (agentSessionId: string) => Promise<AcpUsage | undefined> {
+  const sessions = join(kimiNativeHome(env), 'sessions')
+  return async (agentSessionId) => {
+    if (!/^[\w.-]{1,128}$/u.test(agentSessionId)) return undefined
+    for (const workspace of await readdir(sessions).catch(() => [] as string[])) {
+      const wire = join(sessions, workspace, agentSessionId, 'agents', 'main', 'wire.jsonl')
+      const summary = await kimiReader.summarize(kimiRefForFile(wire)).catch(() => null)
+      const usage = summary?.usage
+      if (!usage) continue
+      return {
+        ...(usage.input !== null ? { inputTokens: usage.input } : {}),
+        ...(usage.output !== null ? { outputTokens: usage.output } : {}),
+        ...(usage.reasoning !== null ? { thoughtTokens: usage.reasoning } : {}),
+        ...(usage.cacheRead !== null ? { cachedReadTokens: usage.cacheRead } : {}),
+        ...(usage.cacheWrite !== null ? { cachedWriteTokens: usage.cacheWrite } : {}),
+      }
+    }
+    return undefined
+  }
+}
 
 export interface KimiBackendOptions {
   bin: string
@@ -74,6 +129,12 @@ export interface KimiBackendOptions {
   spawner?: Spawner
   /** The Bridge's jail settings; a retained session resolves its jail from them, as the chat route does for a one-shot. */
   jailEnv?: NodeJS.ProcessEnv
+}
+
+interface KimiOpened {
+  native: LiveNativeSession
+  /** Kimi's own record of the turn's outcome, read after the session closed; on a host run only. */
+  outcome?: (prompt: string) => Promise<Error | undefined>
 }
 
 export class KimiBackend implements NativeSessionBackend {
@@ -99,14 +160,19 @@ export class KimiBackend implements NativeSessionBackend {
     return versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
   }
 
+  /**
+   * An ACP session's continuation and permission requests, with the profile surfaces of the provisioned workspace
+   * (the profile's prompt is Kimi's project agent, `.kimi-code/agents/agent.md`).
+   */
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return kimiNativeCapabilities(this.name)
+    return { ...acpNativeCapabilities(this.name), profile: genericCliBridgeCapabilities(this.name).profile }
   }
 
-  /** A retained session on Kimi's own local server, which takes input mid-turn (kimi-native-session.ts). */
-  startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
-    return startKimiNativeSession({ backend: this.name, bin: this.opts.bin, spawner: this.spawner, timeoutMs: this.opts.timeoutMs,
-      jailEnv: this.opts.jailEnv, cliModel: (model) => this.resolveCliModel(model) }, req, session, signal)
+  /** One retained `kimi acp` per Bridge session; its permission requests are answered by the turn's policy. */
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
+    // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
+    req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
+    return (await this.open(req, session, { oneShot: false }, signal)).native
   }
 
   textOnlyToolChoice(req: ChatRequest, session: SessionRecord | null): void {
@@ -122,40 +188,7 @@ export class KimiBackend implements NativeSessionBackend {
     }
   }
 
-  async *chat(
-    req: ChatRequest,
-    session: SessionRecord | null,
-    signal: AbortSignal,
-  ): AsyncIterable<ChatDelta> {
-    const turn = this.nativeTurn(req, session, signal)
-    if (req.toolChoice !== 'none') {
-      yield* turn
-      return
-    }
-    for await (const delta of turn) {
-      if (delta.tool_calls?.length) {
-        throw new BackendError('The Kimi provider returned a tool call during a text-only request.', 'upstream')
-      }
-      yield delta
-    }
-  }
-
-  private async *nativeTurn(
-    req: ChatRequest,
-    session: SessionRecord | null,
-    signal: AbortSignal,
-  ): AsyncIterable<ChatDelta> {
-    const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
-    assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
-      'kimi hosted-safe requires a verified tool-disable flag path on kimi-cli')
-
-    // Kimi Code exposes prompt mode through a single `--prompt` argv string.
-    // Linux bounds one argv string at 131,071 payload bytes (MAX_ARG_STRLEN),
-    // so an assembled prompt larger than that rides the documented `kimi acp`
-    // stdin transport instead — same prompt bytes, model, reasoning, admission
-    // and session semantics (kimi-acp.ts).
-    const prompt = this.buildPrompt(req, session)
-    const model = this.resolveCliModel(req.model)
+  async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const textOnly = req.toolChoice === 'none'
     if (textOnly) {
       this.textOnlyToolChoice(req, session)
@@ -164,349 +197,194 @@ export class KimiBackend implements NativeSessionBackend {
         throw kimiToolChoiceError('The native empty-tool profile requires a qualified Kimi Code binary (2.7.2).')
       }
     }
-
-    // Reject unsupported profile plans before creating either temporary
-    // Kimi config. Both files can contain provider or MCP credentials.
-    const thinkingFlag = nativeReasoningControl(
-      'kimi-code',
-      resolveRequestedReasoningEffort(req, session),
-    )
-    const provisioned = provisionProfileWorkspace(
-      req,
-      session,
-      'kimi-code',
-      cwd,
-      profileExecutionIdentity(req, session, 'kimi-code', thinkingFlag),
-    )
-
-    if (needsAcpPromptTransport(prompt)) {
-      yield* runKimiAcpTurn({
-        backend: this.name,
-        bin: this.opts.bin,
-        spawner: this.spawner,
-        req,
-        session,
-        signal,
-        cwd,
-        prompt,
-        model,
-        thinkingFlag,
-        provisioned,
-      })
-      return
-    }
-
-    const args = ['--prompt', prompt, '--output-format', 'stream-json']
-    if (session?.internalId) {
-      args.push('--session', session.internalId)
-    }
-    if (model) {
-      args.push('--model', model)
-    }
-    if (thinkingFlag) args.push(thinkingFlag)
-    args.push(...provisioned.flags)
-    let policy: ReturnType<typeof kimiTextOnlyProfile> | undefined
-    let mcpMaterialized: ReturnType<typeof materializeMcpServersForKimi> = null
-    let spawned: Awaited<ReturnType<Spawner>>
-    let nativeSession: ReturnType<typeof observeKimiPrintSession>
+    const prompt = this.buildPrompt(req, session)
+    const { native, outcome } = await this.open(req, session, { oneShot: true }, signal)
+    const id = native.providerSessionId()
+    let closed = false
     try {
-      // Kimi Code discovers request-scoped MCP from the project-local
-      // `<cwd>/.kimi-code/mcp.json`; the mount restores the original file
-      // after this process exits and serializes overlapping runs.
-      if (textOnly) {
-        if (provisioned.flags.some(flag => flag === '--agent' || flag === '--agent-file')) {
-          throw kimiToolChoiceError('The selected profile already binds a main agent. Kimi accepts one agent file per launch.')
+      if (id) yield { internal_session_id: id }
+      const announced = new Set<string>()
+      let content = false
+      let tools = false
+      const keepaliveMs = Math.max(10, Number(process.env.KIMI_PROGRESS_MS ?? 30_000))
+      let elapsedMs = 0
+      const frames = native.turn(prompt, signal)[Symbol.asyncIterator]()
+      for (;;) {
+        let timer: NodeJS.Timeout | undefined
+        const next = await Promise.race([
+          frames.next(),
+          new Promise<'idle'>((resolve) => { timer = setTimeout(() => resolve('idle'), keepaliveMs); timer.unref?.() }),
+        ]).finally(() => clearTimeout(timer))
+        if (next === 'idle') {
+          // A silently thinking turn: keep the stream alive without a fake tool call (ChatDelta.keepalive).
+          elapsedMs += keepaliveMs
+          yield { keepalive: { source: 'kimi', elapsedMs } }
+          continue
         }
-        policy = kimiTextOnlyProfile(req.jailSpec)
-        args.push('--agent-file', policy.file)
-      } else {
-        mcpMaterialized = materializeMcpServersForKimi(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: false }), cwd)
-      }
-
-      // Kimi Code loads `<cwd>/.kimi-code/mcp.json` only in a trusted workspace; otherwise it skips the
-      // turn's servers ("this folder is not trusted; skipped ... project-level MCP"). Trust the
-      // workspace exactly when the Bridge mounted the turn's MCP file there.
-      const childEnv = { ...process.env, ...provisioned.env, ...(mcpMaterialized ? { KIMI_CODE_TRUST_WORKSPACE: '1' } : {}) }
-      await admitNativeSubscription(req, { env: childEnv, args, flags: provisioned.flags,
-        cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
-      if (this.spawner.executionEnvironment === 'host' && !req.jailSpec) {
-        nativeSession = observeKimiPrintSession(kimiNativeHome(childEnv), cwd ?? process.cwd())
-      }
-      spawned = await this.spawner(this.opts.bin, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        cwd,
-        env: childEnv,
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
-        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
-        ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
-        ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
-        ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
-      })
-      nativeSession?.bind(spawned)
-    } catch (error) {
-      nativeSession?.close()
-      mcpMaterialized?.cleanup()
-      policy?.root.cleanup()
-      throw error
-    }
-    const child = spawned.child
-    const releaseSpawner = spawned.release
-
-    // The spawner registers a synchronous 'error' listener so the spawn
-    // failure event doesn't crash the process before our own listener
-    // can attach. We consult the captured value here (and double-attach
-    // for safety against future spawner refactors).
-    let spawnErrorMessage = ''
-    child.on('error', (err) => { spawnErrorMessage = err.message })
-    const earlySpawnError = spawned.spawnError?.()
-    if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
-
-    // Tear down the whole process group (kimi + every tool/MCP subprocess
-    // it forks). See backends/opencode.ts for the rationale.
-    const onAbort = (): void => { void terminateSpawned(spawned) }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      let internalSessionId: string | undefined
-      const stderr = new BoundedDiagnosticBuffer()
-      let emittedContent = false
-      let emittedToolCall = false
-      if (spawnErrorMessage) {
-        throw new BackendError(`kimi spawn failed: ${spawnErrorMessage}`, 'upstream')
-      }
-      if (!child.stdout) {
-        throw new BackendError('kimi subprocess has no stdout pipe', 'upstream')
-      }
-      child.stderr?.on('data', (b) => {
-        const chunk = b.toString()
-        stderr.append(chunk)
-        // Older Kimi builds printed a resume hint to stderr. Keep
-        // accepting that hint when a compatible executor supplies it.
-        if (!internalSessionId) {
-          const m = chunk.match(/kimi\s+(?:-r|--session)\s+([0-9a-f-]{8,})/i)
-          if (m) internalSessionId = m[1]
-        }
-      })
-
-      let sawError: string | null = null
-      let streamedUsage = false
-
-      const progressIntervalMs = Math.max(10, Number(process.env.KIMI_PROGRESS_MS ?? 30_000))
-
-      for await (const next of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
-        if (next.kind === 'progress') {
-          // Subprocess liveness signal — kimi has emitted no stdout for
-          // `progressIntervalMs` and may be doing internal think work
-          // (stream-json is buffered). Yield as keepalive so the SSE
-          // writer renders a numbered keepalive frame that keeps the socket alive
-          // without injecting a fake OpenAI tool_call into the response.
-          // See ChatDelta.keepalive (backends/types.ts) for the contract.
-          yield {
-            keepalive: { source: 'kimi', elapsedMs: next.elapsedMs },
+        if (next.done) break
+        const frame = next.value as Record<string, unknown>
+        if (frame.type === LIVE_WIRE_EVENT) {
+          const event = frame.event as WireEvent
+          if (event.kind === 'text' && event.delta) {
+            content = true
+            yield { content: event.delta }
+          } else if (event.kind === 'tool' && event.input !== undefined && !announced.has(event.id)) {
+            // Announce each tool call once, when its input is first known; reasoning stays off the wire.
+            announced.add(event.id)
+            tools = true
+            yield { tool_calls: [{ id: event.id, name: event.name, arguments: typeof event.input === 'string' ? event.input : JSON.stringify(event.input) }] }
+          } else if (event.kind === 'interaction') {
+            // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
+            await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
+            throw new BackendError('kimi acp permission requests require a retained native session; cli-bridge cannot answer this request safely',
+              'capability_denied')
           }
           continue
         }
-
-        const line = next.line
-        if (!line.trim()) continue
-        let ev: Record<string, unknown>
-        try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
-
-        // Session id comes in on an init-flavored event.
-        const sessId = pickSessionId(ev)
-        if (sessId && !internalSessionId) {
-          internalSessionId = sessId
-          yield { internal_session_id: internalSessionId }
+        if (frame.type !== LIVE_TURN_SETTLED) continue
+        if (signal.aborted) {
+          yield { finish_reason: 'error', ...(id ? { internal_session_id: id } : {}) }
+          return
         }
-
-        const type = String(ev.type ?? ev.event ?? '')
-        if (type.toLowerCase().includes('error') || ev.error) {
-          sawError = String(
-            ev.message
-            ?? (ev.error as Record<string, unknown> | undefined)?.message
-            ?? 'kimi error',
-          )
-          continue
-        }
-
-        // Kimi's event shape for assistant output is either a top-level
-        // string or a block array:
-        //   {"role":"assistant","content":"answer"}
-        //   {"role":"assistant","content":[{"type":"text","text":"answer"}]}
-        // Walk the content array block-by-block — matches how we handle
-        // Claude Code's stream-json. Generic extractText is a fallback
-        // for events whose content is just a string.
-        const role = String(ev.role ?? '').toLowerCase()
-        let assistantText = ''
-        let assistantTools = false
-        const contentField = ev.content
-        if (role === 'assistant' && Array.isArray(contentField)) {
-          for (const block of contentField as Array<Record<string, unknown>>) {
-            if (!block || typeof block !== 'object') continue
-            const blockType = String(block.type ?? '')
-            if (blockType === 'text' && typeof block.text === 'string' && block.text) {
-              yield { content: block.text }
-              assistantText += block.text
-              emittedContent = true
-            } else if (blockType === 'tool_use') {
-              assistantTools = true
-              const id = String(block.id ?? block.tool_use_id ?? '')
-              const name = String(block.name ?? block.tool ?? '')
-              const input = block.input ?? {}
-              if (id && name) {
-                yield {
-                  tool_calls: [{
-                    id,
-                    name,
-                    arguments: typeof input === 'string' ? input : JSON.stringify(input),
-                  }],
-                }
-                emittedToolCall = true
-              }
-            }
-            // 'think' blocks are reasoning chain-of-thought; don't surface.
-          }
-          // Some Kimi builds emit agentic tool calls in a TOP-LEVEL `tool_calls` field
-          // (OpenAI shape: [{type:'function', id, function:{name, arguments}}]), NOT
-          // as `tool_use` blocks inside content. Without surfacing them, every
-          // tool-call turn — whose content is just a `think` block — yields nothing,
-          // so a consumer's idle-cap fires before the agent ever emits a text block:
-          // the agentic-streaming dead-air bug (#50). Map to the same flat shape.
-          if (Array.isArray(ev.tool_calls)) {
-            assistantTools ||= ev.tool_calls.length > 0
-            for (const tc of ev.tool_calls as Array<Record<string, unknown>>) {
-              if (!tc || typeof tc !== 'object') continue
-              const fn = (tc.function ?? {}) as Record<string, unknown>
-              const id = String(tc.id ?? '')
-              const name = String(fn.name ?? tc.name ?? '')
-              const rawArgs = fn.arguments ?? tc.arguments ?? {}
-              if (id && name) {
-                yield {
-                  tool_calls: [{
-                    id,
-                    name,
-                    arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs),
-                  }],
-                }
-                emittedToolCall = true
-              }
-            }
-          }
-          if (assistantText && !assistantTools) yield { final_text: assistantText }
-        } else if (role === '' || role === 'assistant') {
-          const text = extractText(ev)
-          if (text) {
-            yield { content: text, ...(role === 'assistant' ? { final_text: text } : {}) }
-            emittedContent = true
-          }
-          const toolCall = extractToolUse(ev)
-          if (toolCall) { yield { tool_calls: [toolCall] }; emittedToolCall = true }
-        }
-
-        const usage = ev.usage as ChatDelta['usage']
-        if (usage) { streamedUsage = true; yield { usage } }
-
-      }
-
-      await waitForProcessClose(child)
-
-      if (signal.aborted) {
-        yield { finish_reason: 'error', internal_session_id: internalSessionId }
+        if (typeof frame.error === 'string') throw new BackendError(`kimi acp: ${frame.error.slice(0, 300)}`, 'upstream')
+        // EOF closes Kimi's ACP client and flushes its append log; then its own record says how the turn ended.
+        await native.close()
+        closed = true
+        const failure = await outcome?.(prompt)
+        if (failure) throw failure
+        if (frame.stopReason === 'cancelled') throw new BackendError('kimi acp turn was cancelled by the agent before completing', 'upstream')
+        if (frame.stopReason === 'refusal') throw new BackendError('kimi acp refused the turn', 'upstream')
+        if (!content && !tools) throw new BackendError('kimi acp produced no stream output', 'upstream')
+        if (textOnly && tools) throw new BackendError('The Kimi provider returned a tool call during a text-only request.', 'upstream')
+        const usage = chatUsage(frame.usage as LiveUsage | undefined)
+        if (usage) yield { usage }
+        const length = frame.stopReason === 'max_tokens'
+        yield { finish_reason: length ? 'length' : tools ? 'tool_calls' : 'stop', ...(id ? { internal_session_id: id } : {}) }
         return
       }
-      if (child.exitCode === 1 && !child.signalCode) {
-        const failure = await nativeSession?.failure(prompt)
-        if (failure) throw failure
-        if (/error: failed to run prompt:/i.test(stderr.render())) {
-          throw new BackendError('Kimi: Prompt turn ended with reason: failed', 'upstream')
-        }
+      if (signal.aborted) {
+        yield { finish_reason: 'error', ...(id ? { internal_session_id: id } : {}) }
+        return
       }
-      await assertSuccessfulHarnessExit(spawned, 'kimi', () => stderr.render())
-      if (sawError) throw new BackendError(`kimi: ${sawError}`, 'upstream')
-      if (!emittedContent && !emittedToolCall) {
-        throw new BackendError(`kimi produced no stream output: ${stderr.render(300)}`, 'upstream')
-      }
-      // Print mode streams no usage; the turn's own wire records each model call's provider usage.
-      const recorded = streamedUsage ? undefined : await nativeSession?.usage(prompt)
-      if (recorded) yield { usage: recorded }
-      yield { finish_reason: emittedToolCall ? 'tool_calls' : 'stop', internal_session_id: internalSessionId }
+      throw new BackendError('kimi acp stream ended before session/prompt completed', 'upstream')
+    } catch (error) {
+      // Kimi's own failure record and the Bridge's typed errors pass as they are.
+      if (error instanceof BackendError || (error instanceof Error && error.name === 'BackendReportedFailureError')) throw error
+      throw new BackendError(`kimi acp: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
     } finally {
-      nativeSession?.close()
-      signal.removeEventListener('abort', onAbort)
-      // Always tear down the whole subtree (kimi + any MCP/tool forks)
-      // before releasing the slot. Idempotent; waits for actual exit.
-      await terminateSpawned(spawned)
-      mcpMaterialized?.cleanup()
-      policy?.root.cleanup()
-      releaseSpawner()
+      if (!closed) await native.close().catch(() => {})
     }
   }
 
   /**
-   * Build the final prompt text passed to `kimi --prompt`. Kimi
-   * CLI has no `--append-system-prompt` equivalent and no native
-   * json-mode flag, so when the caller asks for `json_object` we
-   * prepend the directive to the user prompt. Best-effort — clients
+   * Spawn `kimi acp` as a turn of this request runs: the same cwd, profile workspace (its prompt as Kimi's project
+   * agent), environment, jail and subscription admission, then open its session through the shared client.
+   */
+  private async open(req: ChatRequest, session: SessionRecord | null, mode: { oneShot: boolean }, signal?: AbortSignal): Promise<KimiOpened> {
+    assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
+      'kimi hosted-safe requires a verified tool-disable flag path on kimi-cli')
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
+    const model = this.resolveCliModel(req.model)
+    const thinkingFlag = nativeReasoningControl('kimi-code', resolveRequestedReasoningEffort(req, session))
+    // Reject an unsupported profile plan before anything is written: the workspace can hold provider credentials.
+    const provisioned = provisionProfileWorkspace(req, session, 'kimi-code', cwd,
+      profileExecutionIdentity(req, session, 'kimi-code', thinkingFlag))
+    const cleanup = (): void => { provisioned.cleanup?.() }
+    if (provisioned.flags.length > 0) {
+      cleanup()
+      throw new BackendError(`backend kimi-code cannot apply AgentProfile launch flags (${provisioned.flags.join(' ')}) on ACP: kimi acp takes no per-invocation flags`,
+        'capability_denied')
+    }
+    const textOnly = mode.oneShot && req.toolChoice === 'none'
+    const mcpServers = textOnly ? [] : buildAcpMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: false }))
+    const env = { ...process.env, ...provisioned.env, ...KIMI_ACP.env }
+    const sessionCwd = cwd ?? process.cwd()
+    const spawnOpts = {
+      cwd,
+      env,
+      envPassthroughKeys: [...(KIMI_ACP.envPassthrough ?? []), ...Object.keys(KIMI_ACP.env ?? {})],
+      ...(req.session_id ? { sessionId: req.session_id } : {}),
+      ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+      ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
+      ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
+      ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
+    }
+    let spawned: Awaited<ReturnType<Spawner>>
+    let resume: string | null
+    try {
+      await admitNativeSubscription(req, { env, args: [...KIMI_ACP.args], flags: provisioned.flags, cwd: sessionCwd, model: req.model,
+        executor: this.spawner.executionEnvironment })
+      // A text-only turn binds Kimi's empty-tool agent to a new session first, then continues it over ACP.
+      resume = textOnly
+        ? await startKimiTextOnlySession(this.opts.bin, this.spawner, spawnOpts, model, signal ?? new AbortController().signal)
+        : session?.internalId || null
+      // A one-shot turn's signal cancels through the agent, then stops the process; it is not the spawn's.
+      spawned = await this.spawner(this.opts.bin, [...KIMI_ACP.args], {
+        ...spawnOpts, stdio: ['pipe', 'pipe', 'pipe'], ...(mode.oneShot || !signal ? {} : { signal }),
+      })
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+    const spawnError = spawned.spawnError?.()
+    if (spawnError || !spawned.child.stdin || !spawned.child.stdout || !spawned.child.stderr) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); cleanup() })
+      throw new BackendError(`kimi acp failed to start with stdin and stdout pipes${spawnError ? `: ${spawnError.message}` : ''}`, 'upstream')
+    }
+    const fresh = resume === null
+    const native = await openNativeSession(KIMI_ACP, spawned, {
+      name: this.name,
+      capabilities: this.nativeCapabilities(),
+      cwd: sessionCwd,
+      mcpServers,
+      resumeSessionId: resume,
+      setup: { config: [
+        ...(model !== null ? [{ id: 'model', value: model }] : []),
+        ...(thinkingFlag === '--thinking' ? [{ id: 'thinking', value: 'on' }] : thinkingFlag === '--no-thinking' ? [{ id: 'thinking', value: 'off' }] : []),
+      ] },
+      usageSource: kimiSessionUsage(env),
+      promptBlocks: kimiAcpPromptBlocks,
+      ...(mode.oneShot && fresh ? { afterOpen: async (live: AcpSession) => { await live.set('mode', 'auto') } } : {}),
+      requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
+      cleanup,
+    }, signal)
+    const id = native.providerSessionId()
+    const bound = mode.oneShot && id && this.spawner.executionEnvironment === 'host' && !req.jailSpec
+      ? await bindKimiAcpTurn(kimiNativeHome(env), sessionCwd, id, fresh)
+      : undefined
+    return { native, ...(bound ? { outcome: bound } : {}) }
+  }
+
+  /**
+   * The prompt text of a turn. Kimi CLI has no `--append-system-prompt` equivalent and no native json-mode flag,
+   * so when the caller asks for `json_object` the directive is prepended to the user prompt. Best-effort — clients
    * should still strip markdown fences as a fallback.
-   *
-   * Exposed (not private) so tests can verify the prefix without
-   * spawning a real subprocess.
    */
   buildPrompt(req: ChatRequest, session: SessionRecord | null): string {
     const flat = flattenMessages(resolvePromptMessages(req, session, 'kimi-code'))
-    const preambles: string[] = []
-    if (wantsJsonObject(req)) preambles.push(JSON_MODE_DIRECTIVE)
-    return preambles.length > 0 ? `${preambles.join('\n\n')}\n\n${flat}` : flat
+    return wantsJsonObject(req) ? `${JSON_MODE_DIRECTIVE}\n\n${flat}` : flat
   }
 
-  /** Exposed so tests can verify when the backend omits `--model`. */
+  /** The session's model: every `<harness>/<model>` passes through as Kimi's config key; the bare harness keeps its default. */
   resolveCliModel(fullModel: string): string | null {
     const lower = fullModel.toLowerCase()
     if (lower === this.name) return null
-
-    // Kimi Code's config.toml uses `<provider>/<model>` as the literal
-    // key (for example `kimi-code/kimi-for-coding`). Pass every qualified
-    // model through, including aliases that the local config may reject.
-    // Omitting an explicit model for such an alias would silently run the
-    // configured default instead.
+    // Kimi Code's config.toml uses `<provider>/<model>` as the literal key (for example `kimi-code/kimi-for-coding`).
+    // Omitting an explicit model for an alias the local config rejects would silently run the configured default.
     if (lower.startsWith(this.prefix)) return fullModel
     return null
   }
 }
 
-function pickSessionId(ev: Record<string, unknown>): string | null {
-  for (const k of ['session_id', 'sessionId', 'session', 'id']) {
-    const v = ev[k]
-    if (typeof v === 'string' && v.length > 0) return v
-    if (typeof v === 'object' && v !== null) {
-      const id = (v as Record<string, unknown>).id
-      if (typeof id === 'string' && id.length > 0) return id
-    }
+/** A turn's usage as the chat stream reports it. */
+function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined {
+  if (!usage || !Object.values(usage).some((count) => count !== undefined && count > 0)) return undefined
+  const fields = {
+    input_tokens: usage.input,
+    output_tokens: usage.output,
+    reasoning_output_tokens: usage.reasoning,
+    cache_read_input_tokens: usage.cacheRead,
+    cache_write_input_tokens: usage.cacheWrite,
   }
-  return null
-}
-
-function extractText(ev: Record<string, unknown>): string | null {
-  const candidates: unknown[] = [
-    ev.text,
-    ev.content,
-    (ev.message as Record<string, unknown> | undefined)?.text,
-    (ev.message as Record<string, unknown> | undefined)?.content,
-    (ev.delta as Record<string, unknown> | undefined)?.text,
-    (ev.delta as Record<string, unknown> | undefined)?.content,
-  ]
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.length > 0) return c
-  }
-  return null
-}
-
-function extractToolUse(ev: Record<string, unknown>): { id: string; name: string; arguments: string } | null {
-  const type = String(ev.type ?? '').toLowerCase()
-  if (!type.includes('tool')) return null
-  const id = String(ev.id ?? ev.tool_use_id ?? '')
-  const name = String(ev.name ?? ev.tool ?? '')
-  const input = ev.input ?? ev.arguments ?? {}
-  if (!id || !name) return null
-  return { id, name, arguments: typeof input === 'string' ? input : JSON.stringify(input) }
+  return Object.fromEntries(Object.entries(fields).filter(([, count]) => count !== undefined)) as ChatDelta['usage']
 }

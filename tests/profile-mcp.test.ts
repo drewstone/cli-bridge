@@ -6,7 +6,6 @@ import {
   writeMcpConfigFile,
   materializeMcpServersForOpencode,
   materializeMcpServersForPi,
-  materializeMcpServersForKimi,
 } from '../src/backends/profile-mcp.js'
 import {
   materializeMcpServersForCodex,
@@ -176,51 +175,6 @@ describe('materializeMcpServersForPi', () => {
       expect(fs.readdirSync(cwd)).toEqual([])
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('materializeMcpServersForKimi', () => {
-  it('mounts project-local MCP and restores the original file', () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'cb-kimi-mcp-'))
-    const configDir = join(cwd, '.kimi-code')
-    const configPath = join(configDir, 'mcp.json')
-    const original = JSON.stringify({
-      settings: { source: 'project' },
-      mcpServers: { project: { command: 'project-cmd' } },
-    })
-    try {
-      mkdirSync(configDir)
-      writeFileSync(configPath, original)
-      const mounted = materializeMcpServersForKimi(
-        { request: { command: 'request-cmd', args: ['--check'] } },
-        cwd,
-      )
-      expect(mounted).not.toBeNull()
-      if (!mounted) return
-      expect(mounted.configPath).toBe(configPath)
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))).toEqual({
-        settings: { source: 'project' },
-        mcpServers: {
-          project: { command: 'project-cmd' },
-          request: { command: 'request-cmd', args: ['--check'] },
-        },
-      })
-      mounted.cleanup()
-      expect(readFileSync(configPath, 'utf8')).toBe(original)
-      expect(existsSync(`${configPath}.lock`)).toBe(false)
-    } finally {
-      rmSync(cwd, { recursive: true, force: true })
-    }
-  })
-
-  it('returns null without creating project config for an empty map', () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'cb-kimi-mcp-'))
-    try {
-      expect(materializeMcpServersForKimi({ disabled: { command: 'x', enabled: false } }, cwd)).toBeNull()
-      expect(existsSync(join(cwd, '.kimi-code'))).toBe(false)
-    } finally {
-      rmSync(cwd, { recursive: true, force: true })
     }
   })
 })
