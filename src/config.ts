@@ -52,6 +52,7 @@ export const wireHarnesses = [
   wireHarness('grok', 'grok', 'acp'),
   wireHarness('dsh', 'deepseek-harness', 'acp'),
   wireHarness('goose', 'goose', 'acp'),
+  wireHarness('openclaw', 'openclaw', 'acp'),
 ] as const
 export type WireHarnessName = typeof wireHarnesses[number][0]
 
@@ -85,7 +86,6 @@ export const localBackends = [
   ...oneShotHarnesses.map(([name, harness]) => ({ name, harness, kind: 'one-shot' as const })),
   { name: 'droid', harness: 'factory-droids', kind: 'droid' },
   { name: 'exo', harness: 'exo', kind: 'exo' },
-  { name: 'openclaw', harness: 'openclaw', kind: 'openclaw' },
   { name: 'prime', harness: 'prime', kind: 'prime' },
 ] as const
 
@@ -142,8 +142,6 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
   droidBin: string
   /** Exo, driven on its HTTP service (ExoBackend). */
   exoBin: string
-  /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
-  openclawBin: string
   primeBin: string
   primeTimeoutMs: number
   /** Operator models.json materialized into every isolated prime agent dir. Null = none configured. */
@@ -391,7 +389,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...Object.fromEntries([...wireHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as WireHarnessConfig,
     droidBin: env.DROID_BIN ?? 'droid',
     exoBin: env.EXO_BIN ?? 'exo',
-    openclawBin: env.OPENCLAW_BIN ?? 'openclaw',
     primeBin: env.PRIME_BIN ?? 'prime-agent',
     primeTimeoutMs: parseExecutionTimeoutMs('PRIME_TIMEOUT_MS', env.PRIME_TIMEOUT_MS, defaultTimeout),
     ...parsePrimeStateConfig(env, backends),

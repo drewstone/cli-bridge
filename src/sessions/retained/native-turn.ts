@@ -34,7 +34,6 @@ import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
 import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
 import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
-import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
@@ -72,7 +71,7 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. opencode's step is `opencodeStep`, Droid's `droidStep`, OpenClaw's `openclawStep`, and
+ * and the failing catch. opencode's step is `opencodeStep`, Droid's `droidStep`, and
  * every shared wire client's (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
@@ -87,7 +86,6 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
   }
   const step = native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof DroidNativeSession ? droidStep(input)
-    : native instanceof OpenclawNativeSession ? openclawStep(input)
     : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
@@ -227,30 +225,6 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
     if (['create_message', 'assistant_text_complete', 'thinking_text_complete', 'agent_turn_completed', 'droid_working_state_changed',
       'queued_messages_changed', 'settings_updated', 'mcp_status_changed', 'session_title_updated', 'session_token_usage_changed'].includes(type)) return []
     return null
-  }
-}
-
-/**
- * OpenClaw's step: each answered `openclaw agent` call of the turn (the prompt, and any `/steer`) is
- * one text part with that call's usage; the settle frame ends the turn with the first failure.
- */
-function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  let nextContentIndex = 0
-  return (event) => {
-    const type = String(event.type ?? '')
-    if (type === OPENCLAW_TURN_SETTLED) {
-      return [settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null)]
-    }
-    if (type !== OPENCLAW_REPLY) return null
-    const text = typeof event.text === 'string' ? event.text : ''
-    const usage = recordValue(event.usage)
-    return [
-      ...(text ? [textEvent(sessionId, run.id, nextContentIndex++, text, text)] : []),
-      ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
-        freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
-        cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
-    ]
   }
 }
 
