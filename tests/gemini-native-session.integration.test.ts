@@ -100,6 +100,11 @@ describe('a retained Gemini session through the Bridge', () => {
   }
   const textOf = (events: Array<Record<string, any>>) => events
     .filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text' && typeof event.delta === 'string').map((event) => event.delta).join('')
+  /** The token counts a run reports: the usage the turn's settle frame carried. */
+  const usageOf = (events: Array<Record<string, any>>) => {
+    const found = JSON.stringify(events).match(/\{"model_requests":1[^{}]*\}/u)
+    return found ? JSON.parse(found[0]) as Record<string, unknown> : null
+  }
   /** The steer receipts a run carries: raw events from the agent session. */
   const steersOf = (events: Array<Record<string, any>>) => events.filter((event) => event.type === 'raw' && event.event?.type === 'steer').map((event) => event.event)
   const open = async (name: string, profiled = true) => {
@@ -124,8 +129,13 @@ describe('a retained Gemini session through the Bridge', () => {
 
   it('keeps one `gemini --acp` across turns, started with the model, the API route, the profile\'s MCP server and trust in the profile\'s project settings', async () => {
     const session = await open('retained')
-    expect(textOf(await runEvents(await session.turn(1, 'first')))).toBe('echo first')
-    expect(textOf(await runEvents(await session.turn(2, 'repeat')))).toBe('echo first')
+    const firstTurn = await runEvents(await session.turn(1, 'first'))
+    expect(textOf(firstTurn)).toBe('echo first')
+    const secondTurn = await runEvents(await session.turn(2, 'repeat'))
+    expect(textOf(secondTurn)).toBe('echo first')
+    // Each prompt's result carries that prompt's usage (Gemini CLI 0.68 measured, 0.71.1 source): the second turn
+    // reports its own 1234 input tokens, not the difference from the first turn's.
+    for (const events of [firstTurn, secondTurn]) expect(usageOf(events)).toMatchObject({ prompt_tokens: 1234, completion_tokens: 56 })
     const mine = await session.mine()
     const launches = mine.filter((call) => call.launch)
     expect(launches).toHaveLength(1)
@@ -177,6 +187,9 @@ describe('a retained Gemini session through the Bridge', () => {
     const prompts = mine.filter((call) => call.method === 'session/prompt')
     expect(prompts.map((call) => call.params!.prompt[0].text)).toEqual(['wait', 'turn left', 'repeat'])
     expect(new Set(prompts.map((call) => call.params!.sessionId)).size).toBe(1)
+    // The row's steer is `interrupt`: the running prompt is cancelled, then the steer is prompted.
+    const order = mine.map((call) => call.method).filter((method) => method === 'session/cancel' || method === 'session/prompt')
+    expect(order).toEqual(['session/prompt', 'session/cancel', 'session/prompt', 'session/prompt'])
     await post(`/v1/sessions/${session.id}/close`, {})
   }, 40_000)
 })
