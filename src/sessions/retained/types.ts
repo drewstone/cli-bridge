@@ -81,6 +81,8 @@ export interface RetainedSessionView {
   host_configuration: 'isolated' | 'user'
   profile_materialization_receipt: Record<string, unknown> | null
   context_boundary: Record<string, unknown> | null
+  /** Controls changed mid-session (`POST /v1/sessions/:id/controls`), which every later runner of the session applies. */
+  controls?: Partial<Record<'model' | 'effort' | 'mode', string>>
   run?: DurableRetainedRunSnapshot
 }
 
@@ -88,6 +90,11 @@ export interface RetainedSessionServiceOptions {
   rawCaptureDir?: string | null
   observeJournal?: import('../../backends/types.js').RetainedLaunchCapture['observe']
   admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
+  /**
+   * The Bridge's `BRIDGE_SUBSCRIPTIONS_ONLY`. A runner's subscription is admitted for the model it was launched with,
+   * so a mid-session model change, which no admission can re-check against that launch, is refused.
+   */
+  subscriptionsOnly?: boolean
   prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<() => void>
   /** Resolve the host jail before runner setup or a command-list read. */
   resolveNativeJail?: (request: import('../../backends/types.js').ChatRequest, backend: string) => import('../../backends/types.js').ChatRequest['jailSpec']

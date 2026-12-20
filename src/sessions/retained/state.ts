@@ -94,6 +94,8 @@ export class RetainedSessionState {
       host_configuration: record.metadata.host_configuration === 'user' ? 'user' : 'isolated',
       profile_materialization_receipt: record.profileMaterializationReceipt,
       context_boundary: record.contextBoundary,
+      ...(recordedRunnerControls(record.metadata).length > 0
+        ? { controls: Object.fromEntries(recordedRunnerControls(record.metadata)) } : {}),
       ...(run ? { run } : {}),
     }
   }
@@ -242,4 +244,19 @@ export function retainedRunSnapshot(
     provider: coordinates.provider,
     environmentId: coordinates.environmentId,
   } as unknown as RunSnapshot
+}
+
+/** The metadata key that holds a session's mid-session control changes. */
+export const RUNNER_CONTROLS_KEY = 'runner_controls'
+
+/** A session's recorded control changes, in the order a runner applies them: model, effort, then mode. */
+export function recordedRunnerControls(metadata: Record<string, unknown>): Array<['model' | 'effort' | 'mode', string]> {
+  const recorded = metadata[RUNNER_CONTROLS_KEY]
+  if (!recorded || typeof recorded !== 'object' || Array.isArray(recorded)) return []
+  return (['model', 'effort', 'mode'] as const).flatMap((control) => {
+    const value = (recorded as Record<string, unknown>)[control]
+    // A mode outside the allowlist is never re-applied, whatever wrote it.
+    if (control === 'mode' && value !== 'default' && value !== 'plan') return []
+    return typeof value === 'string' && value.length > 0 ? [[control, value] as ['model' | 'effort' | 'mode', string]] : []
+  })
 }

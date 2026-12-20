@@ -36,6 +36,7 @@ import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-
 import { versionHealth } from './health.js'
 import { wireHarnesses, type WireHarnessName } from '../config.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
+import { publicErrorText } from './native-child.js'
 
 /** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
 export interface WireAgentHooks {
@@ -49,6 +50,42 @@ export interface WireAgentHooks {
   usageSource?: AcpUsageSource
   /** Operator variables the agent reads beyond its launch's. */
   envPassthrough?: string[]
+  /**
+   * `session/new` `_meta` that runs a one-shot turn in the agent's own unattended mode, for an ACP agent whose
+   * launch has no unattended argument (Grok's `yoloMode`). A retained session never carries it.
+   */
+  unattendedMeta?: Record<string, unknown>
+  /** Variables the Bridge sets for a retained session only, so the agent's asks reach the session's policy (goose's `GOOSE_MODE`). */
+  retainedEnv?: Record<string, string>
+  /** The interaction kinds a retained session offers, where ACP's permission request alone would claim too much (goose). */
+  interactions?: ReadonlyArray<'permission' | 'question' | 'plan'>
+}
+
+/**
+ * The registry row's launch variables the Bridge lays over the operator's environment on its host: only those that
+ * turn off the agent's own telemetry or self-update, or make it load the session's MCP servers before it answers
+ * (Qwen's). A row's other launch variables are the Sandbox's box setup (Copilot's offline provider route, goose's
+ * `openai` provider without its keyring, Grok's folder trust); on the Bridge the operator's environment and the
+ * user's own CLI configuration and login decide those, so the Bridge does not set them. The row's native variable
+ * names still pass the operator's own value.
+ */
+const BRIDGE_ROW_ENV: ReadonlySet<string> = new Set(['COPILOT_AUTO_UPDATE', 'DSH_TELEMETRY_MODE', 'GOOSE_TELEMETRY_OFF',
+  'QWEN_CODE_LEGACY_MCP_BLOCKING'])
+
+/**
+ * Variables that grant an agent trust in a workspace's own configuration, never passed to a Bridge host agent, not
+ * even from the operator's environment. The caller names the working directory, so a repository's own agent config
+ * (Grok's project MCP servers, hooks and `.envrc`) would start commands there with no ask. Grok reads
+ * `GROK_FOLDER_TRUST=0` as "the folder-trust gate is off", and every folder is then trusted (grok-build
+ * xai-grok-permission-rules folder_trust.rs, `decide`). The Bridge withholds Gemini's equivalent the same way
+ * (gemini.ts `projectSettingsTrust`).
+ */
+export const WITHHELD_HOST_ENV: readonly string[] = ['GROK_FOLDER_TRUST']
+
+/** The launch variables of `launch` the Bridge applies on its host ({@link BRIDGE_ROW_ENV}). */
+export function bridgeLaunchEnv(launch: NativeLaunch): Record<string, string> {
+  const env = (launch as { env?: Record<string, string> }).env ?? {}
+  return Object.fromEntries(Object.entries(env).filter(([key]) => BRIDGE_ROW_ENV.has(key) && !WITHHELD_HOST_ENV.includes(key)))
 }
 
 export interface WireBackendOptions {
@@ -160,7 +197,8 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
       } else if (record.type === LIVE_TURN_SETTLED) {
         if (typeof record.error === 'string') {
           yield { finish_reason: 'error' }
-          throw new BackendError(`${name} ${wire}: ${record.error.slice(0, 300)}`, 'upstream')
+          // The settled error is already public (LiveNativeSession redacts it); this bounds it for the chat stream.
+          throw new BackendError(`${name} ${wire}: ${publicErrorText(record.error)}`, 'upstream')
         }
         const usage = chatUsage(record.usage as LiveUsage | undefined)
         if (usage) yield { usage }
@@ -171,7 +209,7 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
     if (signal.aborted) throw new BackendError(`${name} ${wire} turn was cancelled`, 'aborted')
   } catch (error) {
     if (error instanceof BackendError) throw error
-    throw new BackendError(`${name} ${wire}: ${error instanceof Error ? error.message : String(error)}`, signal.aborted ? 'aborted' : 'upstream')
+    throw new BackendError(`${name} ${wire}: ${publicErrorText(error instanceof Error ? error.message : String(error))}`, signal.aborted ? 'aborted' : 'upstream')
   } finally {
     await native.close().catch(() => {})
   }
@@ -207,8 +245,10 @@ export class WireBackend implements NativeSessionBackend {
     this.bin = opts.bin
     this.launch = launch
     this.row = opts.row
-    this.env = { ...launch.env }
-    this.envPassthroughKeys = [...(launch.envPassthrough ?? []), ...(hooks.envPassthrough ?? []), ...Object.keys(this.env)]
+    this.env = bridgeLaunchEnv(launch)
+    const native = (opts.row ?? (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[opts.name])?.env.native ?? []
+    this.envPassthroughKeys = [...new Set([...(launch.envPassthrough ?? []), ...native, ...(hooks.envPassthrough ?? []),
+      ...Object.keys(this.env), ...Object.keys(hooks.retainedEnv ?? {})])].filter((key) => !WITHHELD_HOST_ENV.includes(key))
     this.hooks = hooks
     this.controls = hooks.session ?? {}
     this.mcp = mcpRoute(launch)
@@ -228,7 +268,7 @@ export class WireBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return acpNativeCapabilities(this.name, this.controls, this.row)
+    return acpNativeCapabilities(this.name, this.controls, this.row, this.hooks.interactions)
   }
 
   /** One retained agent process per Bridge session; a session that already holds the agent's session id continues it. */
@@ -237,20 +277,25 @@ export class WireBackend implements NativeSessionBackend {
     resolvePromptMessages(req, session, this.name)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.jailEnv ?? process.env)
-    return await this.open(req, session, [...this.launch.args], signal)
+    return await this.open(req, session, [...this.launch.args], { retained: true }, signal)
   }
 
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
     // The turn's signal cancels through the agent, then stops the process; it is not the spawn's.
-    const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])])
+    const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])], { retained: false })
     yield* liveChat(native, prompt, signal, this.name, this.launch.kind)
   }
 
-  /** Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. */
-  private async open(req: ChatRequest, session: SessionRecord | null, args: string[], signal?: AbortSignal): Promise<LiveNativeSession> {
-    const opening = this.opening(req, session)
-    const env = await this.environment()
+  /**
+   * Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. A one-shot turn
+   * (`retained: false`) runs in the agent's own unattended mode: its launch's unattended arguments, or its
+   * {@link WireAgentHooks.unattendedMeta}; a retained session runs with neither, so its policy answers each ask.
+   */
+  private async open(req: ChatRequest, session: SessionRecord | null, args: string[], mode: { retained: boolean },
+    signal?: AbortSignal): Promise<LiveNativeSession> {
+    const opening = this.opening(req, session, mode.retained)
+    const env = await this.environment(mode.retained)
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     const mcp = this.mcpLaunch(req, session)
     const spawned = await this.spawner(this.bin, [...filledArgs(args, cwd), ...mcp.args], {
@@ -302,10 +347,15 @@ export class WireBackend implements NativeSessionBackend {
     return { inline: [], args: file ? this.mcp.args(file.configPath) : [], file }
   }
 
-  /** The agent's environment: the operator's, the launch's own variables, then its credential. */
-  private async environment(): Promise<NodeJS.ProcessEnv> {
-    const env = { ...process.env, ...this.env }
-    return this.hooks.credentials ? await this.hooks.credentials(env) : env
+  /**
+   * The agent's environment: the operator's, the launch variables the Bridge applies, a retained session's own
+   * variables, then its credential. A variable that grants workspace trust is removed ({@link WITHHELD_HOST_ENV}).
+   */
+  private async environment(retained: boolean): Promise<NodeJS.ProcessEnv> {
+    const base: NodeJS.ProcessEnv = { ...process.env, ...this.env, ...(retained ? this.hooks.retainedEnv : {}) }
+    const env = this.hooks.credentials ? await this.hooks.credentials(base) : base
+    for (const key of WITHHELD_HOST_ENV) delete env[key]
+    return env
   }
 
   /**
@@ -314,7 +364,7 @@ export class WireBackend implements NativeSessionBackend {
    * and effort as the wire's own settings once the session is open; a profile prompt it cannot carry is refused
    * by `resolvePromptMessages`. Refused before any spawn when the agent has no control for one of them.
    */
-  private opening(req: ChatRequest, session: SessionRecord | null): SessionOpening {
+  private opening(req: ChatRequest, session: SessionRecord | null, retained: boolean): SessionOpening {
     const model = this.sessionModel(req.model)
     // Only an agent with session model control takes an effort; the others run their configured one.
     const effort = this.controls.models ? resolveRequestedReasoningEffort(req, session) : null
@@ -327,7 +377,7 @@ export class WireBackend implements NativeSessionBackend {
     const prompt = resolveAgentProfile(req, session)?.prompt
     const append = [prompt?.appendSystemPrompt, ...(prompt?.instructions ?? [])]
       .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
-    const meta: Record<string, unknown> = {}
+    const meta: Record<string, unknown> = { ...(retained ? {} : this.hooks.unattendedMeta) }
     if (typeof prompt?.systemPrompt === 'string' && this.controls.prompt?.replace) meta[this.controls.prompt.replace] = prompt.systemPrompt
     if (append.length > 0 && this.controls.prompt?.append) meta[this.controls.prompt.append] = append.join('\n\n')
     const config = [
@@ -423,5 +473,16 @@ export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = 
     aliases: ['cursor'],
     // Grok's row does not yet say how its ACP session takes a model, an effort or a prompt.
     session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
+    // Its row's ACP launch has no unattended argument; a one-shot turn runs as `--always-approve` did before
+    // (registry 0.15.618), with the row's `permissionMode.bypass` hook (sdk-provider-cli-base grok `yoloMode: true`).
+    unattendedMeta: { yoloMode: true },
+  },
+  goose: {
+    // goose's default mode, `auto`, runs every tool without asking (its row). A retained session runs in `approve`,
+    // so each tool call is asked over ACP and the session's interaction policy answers it; a one-shot turn keeps
+    // the user's configured mode, as every other agent's one-shot turn runs unattended.
+    retainedEnv: { GOOSE_MODE: 'approve' },
+    // Its row's permission cell is missing and nothing has measured goose's asks, so a session claims none.
+    interactions: [],
   },
 }
