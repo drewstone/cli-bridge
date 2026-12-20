@@ -13,7 +13,7 @@ export declare const localHarnesses: readonly [readonly ['claude', 'claude-code'
  * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
  * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind.
  */
-export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['openclaw', 'openclaw', string, 'acp'], readonly ['droid', 'factory-droids', string, 'droid-jsonrpc']];
+export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['droid', 'factory-droids', string, 'droid-jsonrpc']];
 export type WireHarnessName = typeof wireHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
@@ -36,8 +36,8 @@ export declare const localBackends: readonly [...({
     harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
-    name: "copilot" | "droid" | "dsh" | "goose" | "grok" | "hermes" | "openclaw" | "qwen";
-    harness: "deepseek-harness" | "factory-droids" | "github-copilot" | "goose" | "grok" | "hermes" | "openclaw" | "qwen-code";
+    name: "copilot" | "droid" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
+    harness: "deepseek-harness" | "factory-droids" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
     kind: 'wire';
 } | {
     name: "nanocode";
@@ -47,6 +47,10 @@ export declare const localBackends: readonly [...({
     readonly name: 'exo';
     readonly harness: 'exo';
     readonly kind: 'exo';
+}, {
+    readonly name: 'openclaw';
+    readonly harness: 'openclaw';
+    readonly kind: 'openclaw';
 }, {
     readonly name: 'prime';
     readonly harness: 'prime';
@@ -85,6 +89,8 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
     subscriptionsOnly: boolean;
     /** Exo, driven on its HTTP service (ExoBackend). */
     exoBin: string;
+    /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
+    openclawBin: string;
     primeBin: string;
     primeTimeoutMs: number;
     /** Operator models.json materialized into every isolated prime agent dir. Null = none configured. */

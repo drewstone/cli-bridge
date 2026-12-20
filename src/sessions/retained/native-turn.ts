@@ -33,6 +33,7 @@ import type { Run } from '../../runs/registry.js'
 import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
 import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
+import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
@@ -68,7 +69,8 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. opencode's step is `opencodeStep`, and every other shared wire client's (live-session-native.ts) is `liveStep`.
+ * and the failing catch. opencode's step is `opencodeStep`, OpenClaw's `openclawStep`, and every other shared wire
+ * client's (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
   const { native, run, prompt, backendName } = input
@@ -80,8 +82,9 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     void answer.catch(() => {})
     answers.push(answer)
   }
-  const step = native instanceof LiveNativeSession ? native.wire === 'opencode-http' ? opencodeStep(input, native, deferAnswer)
-    : liveStep(input, native, deferAnswer) : null
+  const step = native instanceof OpenclawNativeSession ? openclawStep(input)
+    : native instanceof LiveNativeSession ? native.wire === 'opencode-http' ? opencodeStep(input, native, deferAnswer)
+      : liveStep(input, native, deferAnswer) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
       const event = recordValue(raw)
@@ -154,6 +157,30 @@ function admitInteraction(
 
 function settledStatus(failure: string | null): StreamEvent {
   return { type: 'status', status: failure ? 'failed' : 'completed', ...(failure ? { detail: failure } : {}) }
+}
+
+/**
+ * OpenClaw's step: each answered `openclaw agent` call of the turn (the prompt, and any `/steer`) is
+ * one text part with that call's usage; the settle frame ends the turn with the first failure.
+ */
+function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
+  const { run, sessionId, backendName } = input
+  let nextContentIndex = 0
+  return (event) => {
+    const type = String(event.type ?? '')
+    if (type === OPENCLAW_TURN_SETTLED) {
+      return [settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null)]
+    }
+    if (type !== OPENCLAW_REPLY) return null
+    const text = typeof event.text === 'string' ? event.text : ''
+    const usage = recordValue(event.usage)
+    return [
+      ...(text ? [textEvent(sessionId, run.id, nextContentIndex++, text, text)] : []),
+      ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
+        freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
+        cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
+    ]
+  }
 }
 
 /**
