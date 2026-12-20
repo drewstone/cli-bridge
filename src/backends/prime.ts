@@ -487,7 +487,7 @@ export class PrimeBackend implements NativeSessionBackend {
   ): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    return this.open(req, session, resolvePromptMessages(req, session, this.name), signal)
+    return (await this.open(req, session, resolvePromptMessages(req, session, this.name), signal)).session
   }
 
   async *chat(
