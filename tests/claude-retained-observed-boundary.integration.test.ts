@@ -45,6 +45,7 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
   if (message.type !== 'user') return
   const text = String(message.message.content[0].text)
   log('turn ' + JSON.stringify(text))
+  log('raw ' + raw.slice(0, 400))
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'queued' })
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'started' })
   emit({ type: 'user', uuid: id('u'), parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text }] } })
@@ -167,7 +168,7 @@ describe('retained Claude session: a continuation that names the boundary the ru
       const namedBody = await named.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
       expect(named.status, JSON.stringify(namedBody)).toBe(200)
       expect(namedBody.acknowledgement.status).toBe('accepted')
-      expect(namedBody.result?.text, JSON.stringify(namedBody).slice(0, 4000)).toContain('RAN second')
+      expect(namedBody.result?.text, `${JSON.stringify(turnsReceived())} ${JSON.stringify(namedBody).slice(0, 2000)}`).toContain('RAN second')
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
     } finally {
       await call(`/v1/sessions/${id}/close`, {})
@@ -203,7 +204,7 @@ describe('retained Claude session: a continuation that names the boundary the ru
       expect(named.status, JSON.stringify(namedBody)).toBe(200)
       expect(namedBody.acknowledgement.status).toBe('accepted')
       expect(namedBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
-      expect(namedBody.result?.text, JSON.stringify(namedBody).slice(0, 4000)).toContain('RAN second')
+      expect(namedBody.result?.text, `${JSON.stringify(turnsReceived())} ${JSON.stringify(namedBody).slice(0, 2000)}`).toContain('RAN second')
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
       // The refusal in 3 named where the live session was, not the stale record.
       expect(wrongBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
