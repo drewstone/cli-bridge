@@ -183,6 +183,8 @@ export interface OpenNativeSessionOptions {
   usageSource?: AcpUsageSource
   /** How the Bridge turns a turn's text into the blocks it sends (Kimi's slash-neutral blocks); default one text block. */
   promptBlocks?: (prompt: string) => ContentBlock[]
+  /** Session calls the Bridge makes once the session is open, before its first prompt (Kimi's model and permission mode). */
+  afterOpen?: (live: AcpSession) => Promise<void>
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
@@ -274,12 +276,14 @@ export class LiveNativeSession implements NativeSession {
     aborted.catch(() => {})
     try {
       this.live = await Promise.race([opening, aborted])
+      if (this.options.afterOpen) await Promise.race([this.options.afterOpen(this.live), aborted])
     } catch (error) {
       if (error instanceof BackendError) throw error
       const detail = acpErrorDetail(error)
-      // A config option the agent refused is the request's, and no prompt was sent.
-      if (setup?.config.length && /config|option|model/iu.test(detail)) {
-        throw new BackendError(`${name} refused the session's ${setup.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`).join(', ')}: ${detail.slice(0, 300)}`,
+      // A config option or model the agent refused is the request's, and no prompt was sent.
+      if ((setup?.config.length || this.options.afterOpen) && /config|option|model|mode/iu.test(detail)) {
+        const asked = setup?.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`).join(', ') || 'session setup'
+        throw new BackendError(`${name} refused the session's ${asked}: ${detail.slice(0, 300)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
       throw new BackendError(`${name} acp could not open its session: ${detail.slice(0, 300)}${this.stderrTail()}`, 'upstream')

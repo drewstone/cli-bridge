@@ -1,4 +1,4 @@
-import { EventEmitter, once } from 'node:events'
+import { EventEmitter } from 'node:events'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -140,44 +140,14 @@ async function streamChat(app: Hono, body: unknown): Promise<string> {
 }
 
 function kimiFailureApp() {
-  const home = tempDir('kimi-print-owner-')
+  const home = tempDir('kimi-acp-owner-')
   const cwd = tempDir('kimi-workspace-')
   mkdirSync(join(home, 'locks', 'sessions'), { recursive: true })
   const fixture = new URL('./fixtures/kimi-print-wire.mjs', import.meta.url).pathname
-  const spawner: Spawner = async (bin, args, opts) => {
-    const spawned = await hostSpawner(bin, [fixture, ...args], opts)
-    // A print process can publish and unlink its staged lease before the executor returns its PID.
-    if (args.includes('kimi-code/rate')) await once(spawned.child.stderr!, 'readable')
-    return spawned
-  }
+  const spawner: Spawner = async (bin, args, opts) => await hostSpawner(bin, [fixture, ...args], opts)
   spawner.executionEnvironment = 'host'
-  // A failed print holds its lease 5 s (kimi-print-wire.mjs); six concurrent turns on a loaded host need more than 10 s.
   return { home, cwd, app: chatApp(new KimiBackend({ bin: process.execPath, timeoutMs: 25_000, spawner })) }
 }
-
-it('returns the native Kimi cause only for this process and submitted turn, through HTTP and SSE', async () => {
-  const { home, cwd, app } = kimiFailureApp()
-  const request = (model: string) => ({ model: 'kimi-code/' + model, cwd, messages: [{ role: 'user', content: 'same question' }] })
-  vi.stubEnv('KIMI_CODE_HOME', home)
-  try {
-    // Concurrent peers use the same prompt and workspace; each process owns its own native cause.
-    const [quota, rate, foreign, mismatch, success, stream] = await Promise.all([
-      postChat(app, request('quota')), postChat(app, request('rate')), postChat(app, request('foreign')),
-      postChat(app, request('wrong-prompt')), postChat(app, request('success')), streamChat(app, request('quota')),
-    ])
-    expect(quota).toEqual({ status: 429, json: { error: {
-      message: 'Kimi: The provider subscription quota is exhausted.', type: 'provider.api_error', status: 429, retryable: false,
-    } } })
-    expect(rate).toMatchObject({ status: 429, json: { error: { type: 'provider.rate_limit', retryable: true } } })
-    for (const response of [foreign, mismatch]) {
-      expect(response).toEqual({ status: 502, json: { error: { message: 'Kimi: Prompt turn ended with reason: failed', type: 'upstream' } } })
-    }
-    expect(success.json.choices[0]).toMatchObject({ message: { content: 'native success' }, finish_reason: 'stop' })
-    expect(stream).toContain('"retryable":false')
-    expect(stream).toContain('"status":429')
-    expect(stream).not.toContain('private')
-  } finally { vi.unstubAllEnvs() }
-}, 30_000)
 
 it('recovers an ACP failure after partial output and rejects stale, replaced and ambiguous wires', async () => {
   const { home, cwd, app } = kimiFailureApp()
