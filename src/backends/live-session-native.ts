@@ -223,6 +223,9 @@ async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterabl
 }
 
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
+/** The longest Claude stream-json line the Bridge holds to read its message id (a tool result can be large). */
+const CLAUDE_WIRE_LINE_MAX = 64 * 1024 * 1024
+
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
   const { child } = spawned
   if (pipes && (!child.stdin || !child.stdout || !child.stderr)) throw new Error('the process has no stdio pipes')
@@ -331,9 +334,13 @@ export class LiveNativeSession implements NativeSession {
   private connection: AcpConnection | null = null
   private live: LiveSession | null = null
   private turnState: TurnState | null = null
+  /** The session control running between turns, if any: a turn does not start on the wire until it ends. */
+  private controlling: string | null = null
   private completedTurns = 0
   /** The newest native message id a turn reported (OpenCode's), its context boundary. */
   private nativeMessageId: string | null = null
+  /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
+  private readonly claudeWire = { line: '', lastUuid: null as string | null, selfTurn: false, unreadable: 0 }
   /** The update just read was a steer command's reply, not model text. */
   private receipt = false
   private readonly usageRow: UsageRow | null
@@ -355,7 +362,7 @@ export class LiveNativeSession implements NativeSession {
     this.usageRow = launch.kind === 'acp' ? usageRowFor(launch) : options.usageRow ?? null
     this.life = new NativeChild(spawned, {
       names: { process: `${options.name} ${launch.kind}`, session: `${options.name} native session` },
-      onStdout: () => {},
+      onStdout: launch.kind === 'claude-stream' ? (chunk) => this.readClaudeWire(chunk) : () => {},
       onEnd: () => { this.connection?.close() },
       cleanup: options.cleanup,
       ...(options.publicStderr ? { publicStderr: options.publicStderr } : {}),
@@ -442,6 +449,12 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
+    if (this.controlling) throw new BackendError(`${this.options.name} native session is running ${this.controlling}; the turn waits for it to end`, 'upstream')
+    if (this.claudeWire.selfTurn) {
+      // A prompt written now would be answered by the result of Claude's own turn, which the driver would read as this one's.
+      throw new BackendError(`${this.options.name} is running a turn it started itself (a background task ended); the turn waits for it to end`,
+        'upstream', undefined, { providerDispatch: 'not_started' })
+    }
     const textOnly = toolChoice === 'none' ? this.options.toolChoiceNone : undefined
     if (textOnly instanceof BackendError) throw textOnly
     const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
@@ -661,6 +674,8 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session has a running turn; ${name} waits for it to end`, 'upstream')
+    if (this.controlling) throw new BackendError(`${this.options.name} native session is running ${this.controlling}; ${name} waits for it to end`, 'upstream')
+    this.controlling = name
     try {
       return await call(live)
     } catch (error) {
@@ -672,6 +687,8 @@ export class LiveNativeSession implements NativeSession {
         throw new BackendError(`${this.options.name} refused ${name}: ${this.publicDetail(error.message)}`, 'not_configured', undefined, { providerDispatch: 'not_started' })
       }
       throw new BackendError(`${this.options.name} ${name} failed: ${this.publicDetail(acpErrorDetail(error))}${this.stderrTail()}`, 'upstream')
+    } finally {
+      this.controlling = null
     }
   }
 
@@ -717,17 +734,49 @@ export class LiveNativeSession implements NativeSession {
   }
 
   /**
-   * The agent session and the number of turns this process has completed in it, read only between turns. OpenCode's
-   * is its newest message id, which names the same committed history whichever process continues it.
+   * Claude's stream-json lines, read beside the driver: the last message id Claude wrote, including the turns it starts
+   * itself after a background task ends, which the driver drops between the Bridge's turns. A message between turns
+   * opens such a turn, and its result closes it.
+   */
+  private readClaudeWire(chunk: string): void {
+    const wire = this.claudeWire
+    wire.line += chunk
+    if (wire.line.length > CLAUDE_WIRE_LINE_MAX && !wire.line.includes('\n')) {
+      // A line too long to hold: the boundary still moves, to a value no earlier proof carries.
+      wire.line = ''
+      wire.unreadable += 1
+      wire.lastUuid = `unread-${wire.unreadable}`
+      return
+    }
+    let end: number
+    while ((end = wire.line.indexOf('\n')) >= 0) {
+      const text = wire.line.slice(0, end)
+      wire.line = wire.line.slice(end + 1)
+      let record: unknown
+      try { record = JSON.parse(text) } catch { continue }
+      if (!record || typeof record !== 'object') continue
+      const { type, uuid } = record as { type?: unknown; uuid?: unknown }
+      if (type !== 'assistant' && type !== 'user' && type !== 'result') continue
+      if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
+      else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`
+      if (!this.turnState) wire.selfTurn = type !== 'result'
+    }
+  }
+
+  /**
+   * The agent session and its revision, read only between turns. Claude's revision is the last message id on its
+   * stream, so a turn Claude started itself moves it; OpenCode's is its newest message id, which names the same
+   * committed history whichever process continues it; another wire's is the turns this process has completed.
    */
   async contextBoundary(input: {
     runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string
   }): Promise<NativeContextBoundaryProof | null> {
     const sessionId = this.live?.nativeSessionId
-    if (this.life.closed || this.turnState || !sessionId) return null
+    if (this.life.closed || this.turnState || this.claudeWire.selfTurn || !sessionId) return null
     const opencode = this.launch.kind === 'opencode-http'
     if (opencode ? !this.nativeMessageId : this.completedTurns === 0) return null
-    const revision = opencode ? `opencode:${sessionId}:${this.nativeMessageId}` : `${this.launch.kind}:${sessionId}:${this.completedTurns}`
+    const position = this.launch.kind === 'claude-stream' ? this.claudeWire.lastUuid ?? `turns-${this.completedTurns}` : this.completedTurns
+    const revision = opencode ? `opencode:${sessionId}:${this.nativeMessageId}` : `${this.launch.kind}:${sessionId}:${position}`
     return {
       ...input,
       requestDigest: input.requestDigest as `sha256:${string}`,
@@ -765,10 +814,16 @@ export class LiveNativeSession implements NativeSession {
 export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}, row?: HarnessRow,
   offered?: ReadonlyArray<'permission' | 'question' | 'plan'>): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities(backend)
-  // The kinds the backend names; else a row's interactions are those it does not declare unsupported or missing;
-  // without a row, ACP's permission alone.
+  // The kinds the backend names; else, from a row, a question or plan whose cell is required or partial (an unproven or
+  // unmeasured cell is no capability), and permission unless the row declares it unsupported or missing: on ACP it is
+  // the protocol's own `session/request_permission`, which the session answers whenever the agent sends one, and a
+  // kind left out of this document is one every turn denies. Without a row, ACP's permission alone.
+  const offeredCell = (kind: 'permission' | 'question' | 'plan'): boolean => {
+    const cell = row?.capabilities[kind]?.kind ?? 'missing'
+    return kind === 'permission' ? !['unsupported', 'missing'].includes(cell) : cell === 'required' || cell === 'partial'
+  }
   const kinds = offered ? [...offered] : row
-    ? (['permission', 'question', 'plan'] as const).filter((kind) => !['unsupported', 'missing'].includes(row.capabilities[kind]?.kind ?? 'missing'))
+    ? (['permission', 'question', 'plan'] as const).filter(offeredCell)
     : (['permission'] as const)
   return {
     ...generic,

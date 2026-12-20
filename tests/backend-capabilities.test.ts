@@ -39,3 +39,21 @@ describe('plan turns on the shared wire drivers', () => {
     }
   })
 })
+
+describe('interaction kinds from a registry row', () => {
+  // An unproven or unmeasured cell is no capability: only a required or partial question or plan is offered. ACP's
+  // permission ask is the protocol's own, so a row that does not rule it out keeps it.
+  it('offers question and plan only from a required or partial cell', async () => {
+    const { acpNativeCapabilities } = await import('../src/backends/live-session-native.js')
+    const row = (cells: Record<string, string>) => ({ capabilities: Object.fromEntries(Object.entries(cells).map(([kind, cell]) => [kind, { kind: cell }])) }) as never
+    expect(acpNativeCapabilities('x', {}, row({ permission: 'unproven', question: 'unproven', plan: 'unmeasured' })).interactions?.kinds).toEqual(['permission'])
+    expect(acpNativeCapabilities('x', {}, row({ permission: 'required', question: 'partial', plan: 'required' })).interactions?.kinds)
+      .toEqual(['permission', 'question', 'plan'])
+    expect(acpNativeCapabilities('x', {}, row({ permission: 'missing', question: 'unproven', plan: 'unsupported' })).interactions).toBeUndefined()
+  })
+
+  it('advertises no interactions for Exo, which runs its tools without asking', async () => {
+    const { ExoBackend } = await import('../src/backends/exo.js')
+    expect(new ExoBackend({ bin: '/nonexistent/exo', timeoutMs: 1_000 } as never).nativeCapabilities().interactions).toBeUndefined()
+  })
+})
