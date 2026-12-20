@@ -20,10 +20,16 @@ function toInputPart(part: ChatContentPart): InputPart {
   const linked = part.type === 'image' ? undefined : (part as { image_url?: string | { url?: string } }).image_url
   const value = part.type === 'image' ? part.image ?? part.url : typeof linked === 'string' ? linked : linked?.url
   const declared = part.type === 'image' ? part.mediaType ?? part.mimeType : undefined
-  const url = value === undefined || /^[a-z][a-z0-9+.-]*:/i.test(value) ? value : `data:${declared ?? 'image/jpeg'};base64,${value}`
+  // A value is a URL, bare base64 bytes, or neither (a name such as `photo.png`). Only bytes become a `data:`
+  // URL; a name is never sent to a wire as image data, it stays the marker's label. No image encodes to 64
+  // base64 characters or fewer, so a shorter value is a name.
+  const linkedUrl = value !== undefined && /^[a-z][a-z0-9+.-]*:/i.test(value)
+  const bytes = value !== undefined && !linkedUrl && value.length > 64 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+  const url = linkedUrl ? value : bytes ? `data:${declared ?? 'image/jpeg'};base64,${value}` : undefined
+  const named = value !== undefined && !linkedUrl && !bytes ? value : undefined
   const mediaType = declared ?? (url === undefined ? undefined : /^data:([^;,]+)/i.exec(url)?.[1])
   const { filename, path } = part.type === 'image' ? part : { filename: undefined, path: undefined }
-  const label = filename ?? (path === undefined && url?.startsWith('data:') ? mediaType ?? 'image' : undefined)
+  const label = filename ?? named ?? (path === undefined && url?.startsWith('data:') ? mediaType ?? 'image' : undefined)
   return { type: 'image', ...defined({ filename: label, mediaType, url, path }) }
 }
 
