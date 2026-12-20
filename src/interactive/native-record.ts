@@ -55,6 +55,8 @@ export async function locateRecord(input: RecordIdentity): Promise<SessionRef | 
     const sessions = env.PI_CODING_AGENT_SESSION_DIR ? directory(env.PI_CODING_AGENT_SESSION_DIR) : join(agent, 'sessions', project)
     return unique(await exactFiles(sessions, id, piRefForFile))
   }
+  // A runner without a locator here has no record to bind; reading it as Codex would bind a stranger's file.
+  if (runner !== 'codex') return null
   const root = join(directory(env.CODEX_HOME || join(home, '.codex')), 'sessions')
   const matches: SessionRef[] = []
   for (const day of new Set([localDay(input.startedAtMs), localDay(Date.now())])) {

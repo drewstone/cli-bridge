@@ -117,6 +117,10 @@ export function resolveInteractiveLaunch(config: Config, profile: AgentProfile, 
   if (prompt && !launch.tui.promptArgv) {
     throw new InteractiveLaunchRefused(`the terminal launch of ${runner} takes no opening prompt; start it without one and type the prompt`)
   }
+  if (prompt?.startsWith('-') && !endsOptions(launch.tui.promptArgv)) {
+    throw new InteractiveLaunchRefused(
+      `the terminal launch of ${runner} would read an opening prompt that starts with "-" as an option; start it without one and type the prompt`)
+  }
   const nativeSessionId = launch.sessionIdArgs ? randomUUID() : undefined
   // One pass per argument, so a prompt or a model that spells a placeholder is never read as one.
   const fill = (args: readonly string[], name: string, value: string): string[] => args.map((arg) => arg.replaceAll(`{${name}}`, () => value))
@@ -132,6 +136,12 @@ export function resolveInteractiveLaunch(config: Config, profile: AgentProfile, 
     ...(model ? { model } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
   }
+}
+
+/** Whether the launch ends the runner's options (`--`) before the prompt, so the prompt is never read as one. */
+function endsOptions(promptArgv: readonly string[] | null): boolean {
+  const slot = promptArgv?.findIndex((arg) => arg.includes('{prompt}')) ?? -1
+  return slot > 0 && promptArgv!.slice(0, slot).includes('--')
 }
 
 /** The Bridge's own environment, as a terminal the runner can draw in. */
