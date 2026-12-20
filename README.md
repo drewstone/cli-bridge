@@ -232,8 +232,11 @@ reading in `CURSOR_PLAN_READING_FILE` shows room.
 An AgentProfile reaches the agent through its own session controls: `prompt.appendSystemPrompt`
 and `prompt.instructions` become `session/new` `_meta.rules` (appended to Grok's system prompt),
 `prompt.systemPrompt` becomes `_meta.systemPromptOverride`, and MCP servers go inline in
-`session/new`. A resumed session keeps its rules. One-shot turns run with `--always-approve`;
-retained sessions answer permission requests by their interaction policy. A steer cancels the
+`session/new`. A resumed session keeps its rules. One-shot turns open their session with
+`_meta.yoloMode: true` (what `--always-approve` did before Grok's ACP launch lost it); retained
+sessions never do, and answer permission requests by their interaction policy. The Bridge never
+passes `GROK_FOLDER_TRUST`, which turns Grok's folder-trust gate off, so a workspace's own Grok
+configuration loads only where the user trusted that folder. A steer cancels the
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
 Usage comes from `_meta.usage` on each prompt result.
 

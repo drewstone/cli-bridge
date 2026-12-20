@@ -662,10 +662,12 @@ export class LiveNativeSession implements NativeSession {
  * turn's policy, and the profile surfaces ACP carries (MCP servers inline in `session/new`; the system prompt
  * and instructions only for an agent whose `session/new` takes them; no tool controls).
  */
-export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}, row?: HarnessRow): AgentEnvironmentCapabilities {
+export function acpNativeCapabilities(backend: string, controls: AcpSessionControls = {}, row?: HarnessRow,
+  offered?: ReadonlyArray<'permission' | 'question' | 'plan'>): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities(backend)
-  // A row's interactions are those it does not declare unsupported or missing; without a row, ACP's permission alone.
-  const kinds = row
+  // The kinds the backend names; else a row's interactions are those it does not declare unsupported or missing;
+  // without a row, ACP's permission alone.
+  const kinds = offered ? [...offered] : row
     ? (['permission', 'question', 'plan'] as const).filter((kind) => !['unsupported', 'missing'].includes(row.capabilities[kind]?.kind ?? 'missing'))
     : (['permission'] as const)
   return {
@@ -682,8 +684,9 @@ export function acpNativeCapabilities(backend: string, controls: AcpSessionContr
     },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: [...kinds], answerFieldTypes: kinds.some((kind) => kind === 'question') ? ['select', 'text'] : ['select'], responseScopes: ['interaction'],
-      secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
+    // No kind offered is no interactions at all: absence is how the contract says a backend raises none.
+    ...(kinds.length > 0 ? { interactions: { kinds: [...kinds], answerFieldTypes: kinds.some((kind) => kind === 'question') ? ['select', 'text'] : ['select'],
+      responseScopes: ['interaction'], secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true } } : {}),
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
 }
