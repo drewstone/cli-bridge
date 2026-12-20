@@ -33,7 +33,6 @@ import { PassThrough } from 'node:stream'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { AgentProfile } from '@tangle-network/agent-interface'
 import { materializeProfile } from '@tangle-network/agent-profile-materialize'
-import { AcpBackend } from '../src/backends/acp.js'
 import { ClaudeBackend } from '../src/backends/claude.js'
 import { CodexBackend } from '../src/backends/codex.js'
 import { PiBackend } from '../src/backends/pi.js'
@@ -569,24 +568,6 @@ describe('the shared refusal seam fires on the real request path', () => {
   const signal = (): AbortSignal => new AbortController().signal
 
   const cases: SeamCase[] = [
-    // acp never materialize a profile plan, so the materializer's fail-closed
-    // record never reaches them: this seam is their ONLY guard on either intent.
-    ...(['replace', 'append'] as const).flatMap((intent): SeamCase[] => {
-      const profileOf = intent === 'replace' ? replacement : addition
-      const refusal = intent === 'replace' ? REPLACE_REFUSAL : APPEND_REFUSAL
-      void profileOf
-      return [
-        {
-          label: `acp (hermes) · ${intent}`,
-          intent,
-          refusal,
-          run: async (profile, cwd, spawner) => {
-            const backend = new AcpBackend({ name: 'hermes', bin: 'hermes', timeoutMs: 5_000, spawner })
-            await drain(backend.chat(request(profile, 'hermes', cwd), null, signal()))
-          },
-        },
-      ]
-    }),
     // codex DOES materialize, and its materializer refuses the same cell — but a second layer
     // down, after the request path has already accepted the intent. Asserting THIS seam's wording
     // proves the refusal happens here first, before any workspace is touched.

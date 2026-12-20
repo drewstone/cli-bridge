@@ -11,7 +11,7 @@
  * terminal usage events. Model labels in init/stats can fall back to the
  * request and therefore do not establish provider response identity.
  *
- * A retained session is one `gemini --acp` process (acp-native-session.ts).
+ * A retained session is one `gemini --acp` process on the shared ACP client (live-session-native.ts).
  *
  * The CLI reads a Gemini API route from `GEMINI_API_KEY` and
  * `GOOGLE_GEMINI_BASE_URL`: Google's own endpoint, or a Router that serves the
@@ -23,8 +23,7 @@
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
-import { AcpNativeSession } from './acp-native-session.js'
-import { acpNativeCapabilities } from './acp.js'
+import { acpNativeCapabilities, openNativeSession, type AcpLaunch } from './live-session-native.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { assertModeSupported } from '../modes.js'
@@ -65,6 +64,13 @@ export const GEMINI_ENV_PASSTHROUGH_KEYS: readonly string[] = ['GEMINI_API_KEY',
 
 /** Bound on every retained-session request except a prompt. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 60_000
+
+/**
+ * Gemini's ACP session wire until its registry row is published (unit C1): the arguments are built per session
+ * in `startNativeSession`. Measured on Gemini CLI 0.68: a second `session/prompt` ends the running one, and a
+ * prompt's usage is on its result.
+ */
+const GEMINI_ACP_LAUNCH: AcpLaunch = { kind: 'acp', args: ['--acp'], steer: 'prompt', mcp: 'session', usage: 'prompt-result', load: 'load' }
 
 /**
  * How the Bridge states folder trust to the CLI. Measured on Gemini CLI 0.68: in a folder it does not
@@ -124,27 +130,26 @@ export class GeminiBackend implements NativeSessionBackend {
     const mcpServers = buildAcpMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
     const { spawned, invocation } = await this.spawn(req, args, cwd, { ...env, ...projectSettingsTrust(profiled) }, provisioned.flags, signal)
     const spawnError = spawned.spawnError?.()
-    if (spawnError || !spawned.child.stdin || !spawned.child.stdout) {
+    if (spawnError || !spawned.child.stdin || !spawned.child.stdout || !spawned.child.stderr) {
       await terminateSpawned(spawned).finally(() => spawned.release())
       throw new BackendError('gemini --acp failed to start with stdin and stdout pipes', 'upstream', spawnError)
     }
-    const native = new AcpNativeSession(spawned, {
+    // Admission is checked before the session opens; a failed check stops the process unopened.
+    try {
+      req.subscriptionAdmission?.require()
+    } catch (error) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); void provisioned.cleanup?.() })
+      throw error
+    }
+    const native = await openNativeSession(GEMINI_ACP_LAUNCH, spawned, {
       name: this.name,
       capabilities: geminiNativeCapabilities(),
       cwd: cwd ?? process.cwd(),
       mcpServers,
       resumeSessionId: session?.internalId || null,
-      steer: 'prompt',
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
       cleanup: () => provisioned.cleanup?.(),
-    })
-    try {
-      req.subscriptionAdmission?.require()
-      await native.start(signal)
-    } catch (error) {
-      await native.close().catch(() => {})
-      throw error
-    }
+    }, signal)
     return Object.assign(native, {
       // A later turn reuses this process, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {

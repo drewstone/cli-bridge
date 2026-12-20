@@ -4,12 +4,12 @@
  * `record.rows.tokenUsage.val.totals` (`uncachedInputTokens`, `outputTokens`, `cacheReadTokens`,
  * `cacheWriteTokens`). Measured on 0.2.2-rc.1 against the Router's scripted model: a prompt that asked for
  * usage 1234 56 left totals of 1234 and 56, and a second prompt of 100 and 7 left 1334 and 63. The
- * harness writes the file as a turn ends, so a reader polls for the totals to move (acpUsageSince).
+ * harness writes the file as a turn ends, so a reader polls for the totals to move (live-session-native.ts).
  */
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { AcpUsage } from './acp-native-session.js'
+import type { AcpUsage } from './live-session-native.js'
 
 const record = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
