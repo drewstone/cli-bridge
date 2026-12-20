@@ -89,7 +89,7 @@ export type OpencodeStandbySession = LiveNativeSession & {
   readonly runner: { readonly pid: number | undefined; readonly scope?: string }
   /** Parked while the server waits; absent on an executor that has no slots to park. */
   readonly executorSlot?: ExecutorSlot
-  readonly receipt?: ChatRequest['profile_materialization_receipt']
+  readonly profileReceipt?: ChatRequest['profile_materialization_receipt']
 }
 
 /**
@@ -273,7 +273,7 @@ export async function startOpencodeNativeSession(
       killedBy: (waitMs: number) => killedBy(child, waitMs),
       runner,
       ...(executorSlot ? { executorSlot } : {}),
-      ...(provisioned.receipt ? { receipt: provisioned.receipt } : {}),
+      ...(provisioned.receipt ? { profileReceipt: provisioned.receipt } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
         await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)

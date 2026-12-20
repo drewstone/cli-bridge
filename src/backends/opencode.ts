@@ -343,7 +343,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       return undefined
     }
     // The profile this server was started with, which is this request's own: the launch digests agree.
-    if (server.receipt) req.profile_materialization_receipt = server.receipt
+    if (server.profileReceipt) req.profile_materialization_receipt = server.profileReceipt
     return server
   }
 
@@ -759,7 +759,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     const sessionID = standby.providerSessionId()
     try {
       // The receipt of the profile this server was started with, which is this request's own.
-      if (standby.receipt) req.profile_materialization_receipt = standby.receipt
+      if (standby.profileReceipt) req.profile_materialization_receipt = standby.profileReceipt
       if (standby.runner.pid !== undefined) {
         watch.pid = standby.runner.pid
         yield runnerDelta(this.name, standby.runner.pid, standby.runner, req.mode ?? 'byob', cwd, req)
