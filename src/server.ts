@@ -26,7 +26,7 @@ import { BackendRegistry } from './backends/registry.js'
 import { createLocalBackend } from './backends/local.js'
 import { ClaudishBackend } from './backends/claudish.js'
 import { CodexBackend } from './backends/codex.js'
-import { AcpBackend, acpAgentHooks, acpAgentLaunch } from './backends/live-session-native.js'
+import { WireBackend, acpAgentHooks, acpAgentLaunch } from './backends/wire-backend.js'
 import { OneShotBackend } from './backends/one-shot.js'
 import { DroidBackend } from './backends/droid.js'
 import { ExoBackend } from './backends/exo.js'
@@ -211,7 +211,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       registry.register(createLocalBackend(config, name, { stateDir: join(config.dataDir, name), ...(retained ? { jailEnv } : {}) }))
     } else if (kind === 'acp') {
       const hooks = acpAgentHooks[name]
-      registry.register(new AcpBackend({ launch: acpAgentLaunch[name], ...(hooks ? { hooks } : {}), name: harness, alias: name,
+      registry.register(new WireBackend({ launch: acpAgentLaunch[name], ...(hooks ? { hooks } : {}), name: harness, alias: name,
         bin: config[`${name}Bin`], timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'one-shot') {
       registry.register(new OneShotBackend({ name: harness, alias: name, bin: config[`${name}Bin`], agent: oneShotAgents[name],

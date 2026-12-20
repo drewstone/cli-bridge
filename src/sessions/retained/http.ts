@@ -1,6 +1,7 @@
 /** HTTP bindings for the retained-session service. */
 
 import { streamSSE } from 'hono/streaming'
+import { z } from 'zod'
 import type { Context, Hono } from 'hono'
 import { canonicalCandidateDigest } from '@tangle-network/agent-interface'
 import { BackendError } from '../../backends/types.js'
@@ -8,6 +9,7 @@ import { describeRunFailure } from '../../runs/error-shape.js'
 import { ExecutorSaturatedError } from '../../executors/types.js'
 import { setExactRunIdentityHeaders } from '../../runs/headers.js'
 import { lineageChildEnv } from '../../trace/lineage.js'
+import { wireIdentifierSchema } from '../../runs/identifiers.js'
 import { RETAINED_MAX_HTTP_BODY_BYTES } from './schema.js'
 import { RetainedSessionError } from './types.js'
 import { RetainedBoundaryError } from './context-boundary.js'
@@ -204,6 +206,34 @@ export function mountRetainedSessions(
     }
   })
 
+  app.post('/v1/sessions/:id/fork', async (c) => {
+    try {
+      const body = forkSchema.safeParse(await readBoundedJson(c.req.raw))
+      if (!body.success) throw new RetainedSessionError('fork takes { id }: the new retained session\'s id', 400, 'invalid_request_error')
+      return c.json(await service.fork(c.req.param('id'), body.data.id), 201)
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
+  app.post('/v1/sessions/:id/compact', async (c) => {
+    try {
+      return c.json({ compacted: true, session: await service.compact(c.req.param('id')) })
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
+  app.post('/v1/sessions/:id/controls', async (c) => {
+    try {
+      const body = controlsSchema.safeParse(await readBoundedJson(c.req.raw))
+      if (!body.success) throw new RetainedSessionError('controls takes { model?, effort?, mode? }, each a non-empty string', 400, 'invalid_request_error')
+      return c.json({ session: await service.setControls(c.req.param('id'), body.data) })
+    } catch (error) {
+      return retainedError(c, error)
+    }
+  })
+
   app.post('/v1/sessions/:id/close', async (c) => {
     try {
       return c.json({ closed: true, session: await service.close(c.req.param('id')) })
@@ -227,6 +257,10 @@ export function mountRetainedSessions(
     return c.json(result.acknowledgement, result.status as 200 | 400 | 404 | 409 | 429 | 502)
   })
 }
+
+const forkSchema = z.object({ id: wireIdentifierSchema }).strict()
+const controlValue = z.string().trim().min(1).max(200)
+const controlsSchema = z.object({ model: controlValue.optional(), effort: controlValue.optional(), mode: controlValue.optional() }).strict()
 
 function parseLimit(raw: string | undefined): number {
   const value = Number.parseInt(raw ?? '50', 10)

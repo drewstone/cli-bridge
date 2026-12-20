@@ -4,9 +4,12 @@ import {
   canonicalCandidateDigest,
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
-import { CLAUDE_BACKGROUND_HOLD_MS, ClaudeNativeSession } from './claude-native-session.js'
+import { openNativeSession } from './live-session-native.js'
+import { rowLaunch } from './wire-backend.js'
 import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend, RetainedLaunchCapture } from './types.js'
 import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { BackendError } from './types.js'
@@ -21,25 +24,21 @@ const ACK_TIMEOUT_CAP_MS = 30_000
 const COMMANDS_TIMEOUT_MS = 15_000
 /** A command list is a quick read; it does not queue long behind live sessions for a runner slot. */
 const COMMANDS_SLOT_WAIT_MS = 5_000
+const CLAUDE_LAUNCH = rowLaunch(HARNESS_ROWS['claude-code'], 'claude-stream')
+/** The interactions the shared driver raises with a form or as a tool permission. */
+const CLAUDE_INTERACTIONS = (['permission', 'question', 'plan'] as const).filter((kind) => claudeStreamDriver.serves.has(kind))
 
 /**
- * Claude Code with one retained process per session. Like Pi's, a retained
- * session is interactive: every tool asks the caller (`--permission-prompt-tool
- * stdio`), and a turn that does not admit `permission` has each prompt denied.
+ * Claude Code with one retained process per session, on its row's `claude-stream` wire through the shared driver
+ * and the one live-session adapter. A retained session is interactive: every tool asks the caller
+ * (`--permission-prompt-tool stdio`), and a turn that does not admit `permission` has each prompt denied.
  * One-shot `byob` keeps skipping prompts.
  */
 export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionBackend {
   readonly nativeModes = ['byob'] as const
   readonly userHostConfiguration = true
   readonly nativeImageInput = true
-  readonly nativePlanMode = true
   readonly nativeResume = true
-  private readonly backgroundHoldMs: number
-
-  constructor(opts: ConstructorParameters<typeof ClaudeBackend>[0] & { backgroundHoldMs?: number }) {
-    super(opts)
-    this.backgroundHoldMs = opts.backgroundHoldMs ?? CLAUDE_BACKGROUND_HOLD_MS
-  }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -48,8 +47,8 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       sessions: { continue: true, list: true, messages: true },
       nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
       structuredOutput: { jsonSchema: true },
-      // `question` is Claude's AskUserQuestion and `plan` its ExitPlanMode; both wait on the caller like a permission.
-      interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
+      // `question` is Claude's AskUserQuestion and `plan` its ExitPlanMode, where the driver raises them with a form.
+      interactions: { kinds: CLAUDE_INTERACTIONS, answerFieldTypes: CLAUDE_INTERACTIONS.includes('question') ? ['select', 'text'] : ['select'], responseScopes: ['interaction'],
         secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
       workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
     }
@@ -66,7 +65,8 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const launch = this.retainedLaunch(req, session, cwd, mode, schemaArg)
     let spawned: Awaited<ReturnType<Spawner>> | null = null
     let capture: ReturnType<typeof retainedNativeCapture> | undefined
-    const cleanup = async () => { try { await capture?.close() } finally { launch.cleanup() } }
+    let cleaned: Promise<void> | undefined
+    const cleanup = () => cleaned ??= (async () => { try { await capture?.close() } finally { launch.cleanup() } })()
     try {
       const { args, env, providerSessionId } = launch
       const invocation = { env, args, flags: args, cwd: cwd ?? process.cwd(), model: req.model,
@@ -79,12 +79,23 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       const spawnError = spawned.spawnError?.()
       if (spawnError || !spawned.child.stdin || !spawned.child.stdout)
         throw new BackendError('claude subprocess failed to start with stdin and stdout pipes', 'upstream', spawnError)
-      const native = new ClaudeNativeSession(spawned, this.nativeCapabilities(), providerSessionId,
-        this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : 0,
-        cleanup, schema === undefined ? undefined : canonicalCandidateDigest(schema), this.backgroundHoldMs)
+      // The adapter owns the process from here: a failed open stops it and runs the cleanup.
+      const opened = spawned
+      spawned = null
+      const native = await openNativeSession(CLAUDE_LAUNCH, opened, {
+        name: this.name,
+        capabilities: this.nativeCapabilities(),
+        cwd: cwd ?? process.cwd(),
+        mcpServers: [],
+        // The launch names the session (`--session-id`, or `--resume`), so the driver knows its id before Claude says it.
+        resumeSessionId: providerSessionId,
+        requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : ACK_TIMEOUT_CAP_MS,
+        cleanup,
+        ...(schema === undefined ? {} : { outputSchemaDigest: canonicalCandidateDigest(schema) }),
+      }, signal)
       return Object.assign(native, {
         ...(capture && { captureTurn: capture.bind(native) }),
-        ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
+        ...(opened.slot ? { executorSlot: opened.slot } : {}),
         // A later turn reuses this process, so it re-presents the launch that was admitted.
         async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
           await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)
@@ -133,6 +144,8 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         retained: true,
       })
       if (schemaArg !== undefined) args.push('--json-schema', schemaArg)
+      // The row's wire reads text from partial messages (`text: 'delta'`).
+      if (CLAUDE_LAUNCH.text === 'delta' && !args.includes('--include-partial-messages')) args.push('--include-partial-messages')
       args.push(...provisioned.flags)
       const providerSessionId = session?.internalId || randomUUID()
       if (!session?.internalId) args.push('--session-id', providerSessionId)

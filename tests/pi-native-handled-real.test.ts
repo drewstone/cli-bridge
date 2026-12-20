@@ -12,7 +12,9 @@ import { hostSpawner } from '../src/executors/host.js'
 import { RunRegistry } from '../src/runs/registry.js'
 import { SessionStore } from '../src/sessions/store.js'
 import { RetainedSessionService, mountRetainedSessions } from '../src/sessions/retained.js'
-import { PiNativeSession } from '../src/backends/pi-native-session.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { openNativeSession } from '../src/backends/live-session-native.js'
+import { rowLaunch } from '../src/backends/wire-backend.js'
 import { piNativeCapabilities } from '../src/backends/pi-native-start.js'
 
 // Pi 1.0.2's input hook completes before inference. This gate is independent
@@ -53,11 +55,15 @@ it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('handles two real
   let stdout = ''
   child.stdout.on('data', chunk => { stdout += chunk.toString() })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
-  const native = new PiNativeSession({
+  const native = await openNativeSession(rowLaunch(HARNESS_ROWS.pi, 'pi-rpc'), {
     child, release: () => {},
     terminate: async () => { child.kill('SIGTERM'); await closed },
-  }, {
+  } as never, {
+    name: 'pi',
     capabilities: piNativeCapabilities(),
+    cwd: dir,
+    mcpServers: [],
+    resumeSessionId: null,
     requestTimeoutMs: 5_000,
     cleanup: () => {},
   })
@@ -65,10 +71,8 @@ it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('handles two real
   const deadline = setTimeout(() => controller.abort(), 10_000)
   try {
     for (const prompt of ['first', 'second']) {
-      const events: unknown[] = []
-      for await (const event of native.turn(prompt, controller.signal)) events.push(event)
-      expect(events).toContainEqual(expect.objectContaining({ type: 'extension_ui_request', message: `handled:${prompt}` }))
-      expect(events).toContainEqual(expect.objectContaining({ type: 'response', command: 'prompt', success: true, data: { disposition: 'handled' } }))
+      // The shared pi-rpc driver reads the wire; what Pi answered is checked on its own stdout below.
+      for await (const _event of native.turn(prompt, controller.signal)) { /* drain the turn */ }
       expect(native.isClosed()).toBe(false)
     }
     const messages = stdout.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)

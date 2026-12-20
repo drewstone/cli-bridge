@@ -10,7 +10,7 @@ export declare const maxCodexSubscriptionTurnMs: number;
 /** Native harness identities only; model selection and seat syntax belong to agent-interface. */
 export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
 /**
- * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
+ * Agents driven over ACP (WireBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
  * id, default binary (the registry row's). How each one starts and steers is its row's ACP launch.
  */
 export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', string], readonly ['copilot', 'github-copilot', string], readonly ['qwen', 'qwen-code', string], readonly ['grok', 'grok', string], readonly ['dsh', 'deepseek-harness', string], readonly ['goose', 'goose', string]];
@@ -108,12 +108,6 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
      */
     primePersistentAgentDir: string | null;
     cliTimeoutMsDefault: number;
-    /**
-     * `CLAUDE_BACKGROUND_HOLD_MS`. Longest a retained Claude turn stays open after its `result` while background
-     * tasks it started still run, so the turn Claude starts on its own when one ends is part of it. Absent, 30 min
-     * (`CLAUDE_BACKGROUND_HOLD_MS` in claude-native-session.ts).
-     */
-    claudeBackgroundHoldMs?: number;
     admission: {
         maxActive: number;
         maxQueue: number;

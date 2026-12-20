@@ -25,35 +25,21 @@ import {
 } from '@tangle-network/agent-interface'
 import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
 import {
-  mergePiResponseIdentity,
   piResponseIdentityDelta,
-  piResponseIdentityFromEvent,
-  piUsageReceiptsFromEvent,
   type PiResponseIdentity,
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { Run } from '../../runs/registry.js'
-import { piPermissionPublicTitle, piPermissionTokenFromTitle } from '../../backends/pi-interaction.js'
-import { normalizeClaudeUsage, sanitizeUpstreamErrorDetail, type ClaudeNativeUsage } from '../../backends/claude.js'
-import { CLAUDE_TURN_SETTLED, ClaudeNativeSession } from '../../backends/claude-native-session.js'
-import {
-  CLAUDE_PLAN_ANSWER_SPEC, CLAUDE_PLAN_TOOL, CLAUDE_QUESTION_TOOL, PLAN_FEEDBACK_FIELD, claudeQuestionAnswerSpec, claudeQuestions,
-} from '../../backends/claude-interactions.js'
-import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
-import { CODEX_CHILD_TURN, CODEX_TURN_SETTLED, CodexNativeSession, isCodexToolApproval } from '../../backends/codex-native-session.js'
-import {
-  CODEX_PLAN_ANSWER_SPEC, CODEX_PLAN_REQUEST, CODEX_QUESTION_REQUEST, codexQuestionAnswerSpec, codexQuestions,
-} from '../../backends/codex-interactions.js'
+import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
+import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
 import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
-import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
+import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
-import { ClaudeChildTasks } from './claude-child-tasks.js'
-import { CodexChildTasks } from './codex-child-tasks.js'
 
 export interface NativeTurnInput {
   native: NativeSession
@@ -86,18 +72,12 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. Pi's step is inline below; Claude's is `claudeStep`, opencode's `opencodeStep`, a live session's `liveStep`,
- * Codex's `codexStep`.
+ * and the failing catch. opencode's step is `opencodeStep`, Droid's `droidStep`, OpenClaw's `openclawStep`, and
+ * every shared wire client's (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
-  const { native, run, sessionId, prompt, backendName } = input
+  const { native, run, prompt, backendName } = input
   yield { event: { type: 'status', status: 'started' } }
-  const text = new Map<number, string>()
-  const reasoning = new Map<number, string>()
-  const toolParts = new Map<string, Part>()
-  let nextContentIndex = 0
-  let lastTurnFailure: string | null = null
-  let responseIdentity: PiResponseIdentity | undefined
   const answers: Promise<void>[] = []
   const deferAnswer: DeferAnswer = answer => {
     // A response can fail while the stream is paused at a yield. Observe it now,
@@ -105,13 +85,10 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     void answer.catch(() => {})
     answers.push(answer)
   }
-  const claude = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferAnswer)
-    : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
-    : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
-    : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer)
+  const step = native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof DroidNativeSession ? droidStep(input)
-    : native instanceof ExoServeSession ? exoStep(input)
-    : native instanceof OpenclawNativeSession ? openclawStep(input) : null
+    : native instanceof OpenclawNativeSession ? openclawStep(input)
+    : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
       const event = recordValue(raw)
@@ -119,161 +96,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
         yield { event: { type: 'raw', backend: backendName, event: raw } }
         continue
       }
-      if (claude) {
-        for (const translated of claude(event) ?? [{ type: 'raw', backend: backendName, event: raw } satisfies StreamEvent]) yield { event: translated }
-        continue
-      }
-      const type = String(event.type ?? '')
-      const observedIdentity = piResponseIdentityFromEvent(event)
-      if (observedIdentity) {
-        const merged = mergePiResponseIdentity(responseIdentity, observedIdentity)
-        if (merged.model !== responseIdentity?.model || merged.systemFingerprint !== responseIdentity?.systemFingerprint) {
-          // Preserve the same explicit provider observation as the one-shot path.
-          // Configured native models and compatibility routes never enter this projection.
-          yield { event: { type: 'raw', backend: backendName, event: {
-            type: 'raw', data: piResponseIdentityDelta(merged),
-          } } }
-        }
-        responseIdentity = merged
-      }
-      if (type === 'session') {
-        if (typeof event.id === 'string') input.onProviderSessionId(event.id)
-        if (typeof event.id === 'string')
-          yield {
-            event: { type: 'session.updated', sessionId: boundedRuntimeId(event.id), time: { updated: Date.now() } },
-          }
-        continue
-      }
-      if (type === 'agent_start') {
-        yield { event: { type: 'status', status: 'started' } }
-        continue
-      }
-      if (type === 'turn_start') {
-        yield { event: { type: 'status', status: 'processing' } }
-        continue
-      }
-      if (type === 'message_update') {
-        const messageEvent = recordValue(event.assistantMessageEvent)
-        if (!messageEvent) {
-          yield { event: { type: 'raw', backend: backendName, event: raw } }
-          continue
-        }
-        const messageType = String(messageEvent.type ?? '').replace(/-/g, '_')
-        const index = numberValue(messageEvent.contentIndex ?? messageEvent.content_index) ?? nextContentIndex
-        nextContentIndex = Math.max(nextContentIndex, index + 1)
-        const delta = typeof messageEvent.delta === 'string' ? messageEvent.delta : ''
-        if (messageType === 'text_start' || messageType === 'text_delta' || messageType === 'text_end') {
-          const current = `${text.get(index) ?? ''}${messageType === 'text_delta' ? delta : messageType === 'text_start' ? '' : ''}`
-          text.set(index, current)
-          yield {
-            event: textEvent(sessionId, run.id, index, current, messageType === 'text_delta' ? delta : undefined),
-          }
-          continue
-        }
-        if (messageType === 'thinking_start' || messageType === 'thinking_delta' || messageType === 'thinking_end') {
-          const current = `${reasoning.get(index) ?? ''}${messageType === 'thinking_delta' ? delta : ''}`
-          reasoning.set(index, current)
-          yield {
-            event: reasoningEvent(
-              sessionId,
-              run.id,
-              index,
-              current,
-              messageType === 'thinking_delta' ? delta : undefined,
-            ),
-          }
-          continue
-        }
-        if (messageType.includes('toolcall') || messageType.includes('tool_call')) {
-          const tool = toolFromNative(messageEvent)
-          if (tool) {
-            const part = toolPart(sessionId, run.id, tool.id, tool.name, tool.args, 'pending')
-            toolParts.set(tool.id, part)
-            yield { event: { type: 'message.part.updated', part } }
-          }
-          continue
-        }
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'tool_execution_start' || type === 'tool_execution_update' || type === 'tool_execution_end') {
-        const tool = toolFromNative(event)
-        if (tool) {
-          const status =
-            type === 'tool_execution_start'
-              ? 'running'
-              : type === 'tool_execution_end'
-                ? event.isError
-                  ? 'error'
-                  : 'completed'
-                : 'running'
-          const part = toolPart(sessionId, run.id, tool.id, tool.name, tool.args, status, event)
-          toolParts.set(tool.id, part)
-          yield { event: { type: 'message.part.updated', part } }
-        } else yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'extension_ui_request') {
-        const interaction = interactionFromPi(
-          run,
-          event,
-          sessionId,
-          input.providerName,
-          input.environmentId,
-        )
-        if (interaction) {
-          yield { event: admitInteraction(input, interaction, deferAnswer) }
-        } else if (isFireAndForgetUi(event)) {
-          yield { event: { type: 'raw', backend: backendName, event: raw } }
-        } else {
-          yield {
-            event: {
-              type: 'warning',
-              code: 'unsupported_interaction',
-              message: 'Pi emitted an interaction shape cli-bridge cannot answer safely',
-            },
-          }
-        }
-        continue
-      }
-      if (type === 'turn_end') {
-        lastTurnFailure = nativeTurnFailure(event.message)
-        for (const receipt of piUsageReceiptsFromEvent(event)) {
-          yield { event: { type: 'raw', backend: backendName, event: usageEnvironmentEvent(receipt, responseIdentity) } }
-        }
-        yield { event: { type: 'model-processing', phase: 'generating' } }
-        continue
-      }
-      if (type === 'plan' || type === 'plan_submitted') {
-        const plan = recordValue(event.plan)
-        const parsedPlan = durablePlanFromNative(plan)
-        if (parsedPlan) {
-          yield { event: { type: 'plan.submitted', plan: parsedPlan } }
-        } else yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'error' || event.error) {
-        lastTurnFailure = String(event.message ?? recordValue(event.error)?.message ?? 'pi error')
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'agent_end') {
-        // Pi may retry or compact after this low-level boundary. Keep the
-        // provider record, but wait for agent_settled before publishing a
-        // canonical terminal status.
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      // A successfully handled Pi prompt never starts an agent run and has
-      // no agent_settled event. Its response completes the admitted HTTP turn.
-      if (type === 'agent_settled' || (
-        type === 'response' && event.command === 'prompt' && event.success === true
-        && recordValue(event.data)?.disposition === 'handled'
-      )) {
-        yield { event: settledStatus(lastTurnFailure) }
-        continue
-      }
-      yield { event: { type: 'raw', backend: backendName, event: raw } }
+      for (const translated of step?.(event) ?? [{ type: 'raw', backend: backendName, event: raw } satisfies StreamEvent]) yield { event: translated }
     }
     await Promise.all(answers)
   } catch (thrown) {
@@ -338,207 +161,6 @@ function admitInteraction(
 
 function settledStatus(failure: string | null): StreamEvent {
   return { type: 'status', status: failure ? 'failed' : 'completed', ...(failure ? { detail: failure } : {}) }
-}
-
-/** Per process: Claude's `total_cost_usd` is cumulative per process, so each `result` sends only its increase. */
-const claudeCostTotals = new WeakMap<ClaudeNativeSession, number>()
-const claudeChildTasks = new WeakMap<ClaudeNativeSession, ClaudeChildTasks>()
-const codexChildTasks = new WeakMap<CodexNativeSession, CodexChildTasks>()
-
-/**
- * Claude's step: one stream-json line to canonical events, or null to keep it
- * as `raw`. Claude prints whole content blocks, so each text block is one
- * part. The first failure sticks, as in one-shot.
- */
-function claudeStep(
-  input: NativeTurnInput,
-  native: ClaudeNativeSession,
-  deferAnswer: DeferAnswer,
-): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  const models = new Set<string>()
-  let nextContentIndex = 0
-  let failure: string | null = null
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const children = claudeChildTasks.get(native) ?? new ClaudeChildTasks()
-  claudeChildTasks.set(native, children)
-  return (event) => {
-    const type = String(event.type ?? '')
-    const out: StreamEvent[] = []
-    if (type === 'system' && event.subtype !== 'init') {
-      const child = children.update(event, backendName, boundedRuntimeId)
-      return child ? [child] : null
-    }
-    // A subagent's own messages stay raw: its tool calls and text are not the run's.
-    if ((type === 'assistant' || type === 'user') && children.ownsMessage(event)) return null
-    if (type === 'system' && event.subtype === 'init') {
-      const id = stringValue(event.session_id)
-      if (id) {
-        input.onProviderSessionId(id)
-        out.push({ type: 'session.updated', sessionId: boundedRuntimeId(id), time: { updated: Date.now() } })
-      }
-      out.push({ type: 'status', status: 'processing' })
-      return out
-    }
-    if (type === 'assistant') {
-      const message = recordValue(event.message)
-      const model = stringValue(message?.model)
-      const observation = `${String(message?.id)}:${model}`
-      // Served model identity, reported as one-shot and Pi report it.
-      if (event.isApiErrorMessage !== true && model && model !== '<synthetic>' && !models.has(observation)) {
-        models.add(observation)
-        out.push(raw({ type: 'raw', data: { model, provider_models: [model] } }))
-      }
-      let unrecognised = false
-      for (const item of message && Array.isArray(message.content) ? message.content : []) {
-        const block = recordValue(item)
-        const text = stringValue(block?.text)
-        const thinking = stringValue(block?.thinking)
-        const id = stringValue(block?.id)
-        const name = stringValue(block?.name)
-        if (block?.type === 'text' && text) {
-          if (event.isApiErrorMessage === true) failure ??= sanitizeUpstreamErrorDetail(text)
-          out.push(textEvent(sessionId, run.id, nextContentIndex++, text, text))
-        } else if (block?.type === 'thinking' && thinking) {
-          out.push(reasoningEvent(sessionId, run.id, nextContentIndex++, thinking, thinking))
-        } else if (block?.type === 'tool_use' && id && name) {
-          const args = recordValue(block.input) ?? {}
-          tools.set(id, { name, args })
-          out.push({ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, name, args, 'pending') })
-        } else if (block?.type !== 'thinking') unrecognised = true
-      }
-      // Blocks with no canonical form (redacted thinking, server tools) keep the whole line as raw.
-      if (unrecognised) out.push(raw(event))
-      return out
-    }
-    if (type === 'user') {
-      const message = recordValue(event.message)
-      for (const item of message && Array.isArray(message.content) ? message.content : []) {
-        const block = recordValue(item)
-        const id = block?.type === 'tool_result' ? stringValue(block.tool_use_id) : null
-        const tool = id ? tools.get(id) : undefined
-        if (!block || !id || !tool) continue
-        const failed = block.is_error === true
-        const outcome = failed
-          ? { error: typeof block.content === 'string' ? block.content : JSON.stringify(block.content), result: block.content }
-          : { result: block.content }
-        out.push({ type: 'message.part.updated',
-          part: toolPart(sessionId, run.id, id, tool.name, tool.args, failed ? 'error' : 'completed', outcome) })
-      }
-      // The prompt and steer echoes stay raw: they are the consumption receipts.
-      return out.length > 0 ? out : null
-    }
-    if (type === 'control_request') {
-      const request = recordValue(event.request)
-      const nativeId = stringValue(event.request_id)
-      if (request?.subtype !== 'can_use_tool' || !nativeId) return null
-      const interaction = interactionFromClaude(run, request, nativeId, sessionId, input.providerName, input.environmentId)
-      if (interaction) {
-        const admitted = admitInteraction(input, interaction, deferAnswer)
-        return interaction.plan ? [{ type: 'plan.submitted', plan: interaction.plan }, admitted] : [admitted]
-      }
-      // Claude waits on every permission request; one the bridge cannot publish is refused.
-      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-      return [{ type: 'warning', code: 'unsupported_interaction', message: 'Claude emitted a permission request cli-bridge cannot publish' }]
-    }
-    if (type === 'error') {
-      failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(event.error)?.message) ?? stringValue(event.message) ?? undefined)
-      return null
-    }
-    if (type === 'result') {
-      const total = typeof event.total_cost_usd === 'number' && Number.isFinite(event.total_cost_usd) ? event.total_cost_usd : undefined
-      const previous = claudeCostTotals.get(native) ?? 0
-      if (total !== undefined) claudeCostTotals.set(native, Math.max(total, previous))
-      const usage = claudeUsageEvent(event, total === undefined || total < previous ? undefined : total - previous)
-      if (event.is_error === true || event.subtype !== 'success')
-        failure ??= sanitizeUpstreamErrorDetail(stringValue(event.result) ?? `result ${String(event.subtype ?? 'error')}`)
-      if (usage) out.push(raw(usage))
-      if (native.outputSchemaDigest !== undefined && failure === null) {
-        const receipt = agentStructuredOutputReceiptSchema.safeParse({
-          schemaDigest: native.outputSchemaDigest,
-          value: event.structured_output,
-        })
-        if (!receipt.success) failure = 'Claude completed without the required native structured output'
-        else out.push(raw({ type: 'structured_output', data: receipt.data }))
-      }
-      return [...out, raw(event)]
-    }
-    if (type === CLAUDE_TURN_SETTLED) return [settledStatus(failure)]
-    return null
-  }
-}
-
-/**
- * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
- * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
- * starts when the other kind or a tool call comes between; a tool call is one tool part. The settle frame
- * carries the turn's usage. A steer's receipt stays raw.
- */
-function liveStep(
-  input: NativeTurnInput,
-  native: LiveNativeSession,
-  deferAnswer: DeferAnswer,
-): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId } = input
-  const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let open: { kind: 'text' | 'reasoning'; index: number; text: string } | null = null
-  let nextContentIndex = 0
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
-  return (frame) => {
-    const type = String(frame.type ?? '')
-    if (type === LIVE_TURN_SETTLED) {
-      const failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
-        : frame.stopReason === 'refusal' ? 'the agent refused the prompt' : null
-      const usage = recordValue(frame.usage)
-      const read = (key: string) => numberValue(usage?.[key]) ?? undefined
-      const counted = usage && [read('input'), read('output')].some((count) => count !== undefined && count > 0)
-      return [
-        ...(counted ? [raw(usageEnvironmentEvent({ input: read('input'), output: read('output'), reasoning: read('reasoning'),
-          cacheRead: read('cacheRead'), cacheWrite: read('cacheWrite') }, undefined))] : []),
-        settledStatus(failure),
-      ]
-    }
-    if (type !== LIVE_WIRE_EVENT) return null
-    const event = recordValue(frame.event) ?? {}
-    const kind = String(event.kind ?? '')
-    if (kind === 'text' || kind === 'reasoning') {
-      const delta = stringValue(event.delta)
-      if (!delta) return []
-      if (open?.kind !== kind) open = { kind, index: nextContentIndex++, text: '' }
-      open.text += delta
-      return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, open.index, open.text, delta)]
-    }
-    if (kind === 'tool') {
-      const id = stringValue(event.id)
-      if (!id) return null
-      open = null
-      const known = tools.get(id) ?? { name: stringValue(event.name) ?? 'tool', args: {} }
-      const args = recordValue(event.input) ?? known.args
-      tools.set(id, { name: known.name, args })
-      const output = typeof event.output === 'string' ? event.output : event.output === undefined ? undefined : JSON.stringify(event.output)
-      const status = event.phase === 'result' ? (event.isError === true ? 'error' : 'completed') : event.phase === 'update' ? 'running' : 'pending'
-      return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, known.name, args, status,
-        status === 'completed' ? { output: output ?? null } : status === 'error' ? { error: output || 'tool failed' } : undefined) }]
-    }
-    if (kind === 'interaction') {
-      const nativeId = stringValue(event.id)
-      if (!nativeId) return []
-      const payload = recordValue(event.payload) ?? {}
-      const call = recordValue(payload.toolCall) ?? {}
-      if (event.ask !== 'question') {
-        const title = (stringValue(call.title) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
-        const body = call.rawInput === undefined ? null : JSON.stringify(call.rawInput).slice(0, 4_000)
-        const interaction = permissionInteraction(run, nativeId, `Permission: ${title}`, body, sessionId, input.providerName, input.environmentId)
-        if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
-      }
-      // The agent waits on every interaction; one the Bridge cannot publish is cancelled.
-      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-      return [{ type: 'warning', code: 'unsupported_interaction', message: `the agent asked a ${String(event.ask)} cli-bridge cannot publish; it was cancelled` }]
-    }
-    // Todos, commands, compaction and background notices are not a turn's output.
-    return []
-  }
 }
 
 /**
@@ -609,66 +231,6 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
 }
 
 /**
- * Exo's step: one thread event to canonical events, or null to keep it as `raw`. Each assistant message's
- * text (or reasoning) is one content part; a tool call is one tool part, running from its request and ended
- * by its result, or by the steer that cancelled its turn. The settle frame carries the turn's usage. A
- * steer's receipt stays raw.
- */
-function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId } = input
-  const tools = new Map<string, { name: string; args: Record<string, unknown>; turnId: unknown; ended: boolean }>()
-  let nextContentIndex = 0
-  const tool = (id: string, status: 'running' | 'completed' | 'error', outcome?: Record<string, unknown>): StreamEvent[] => {
-    const known = tools.get(id)
-    if (!known) return []
-    known.ended = status !== 'running'
-    return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, known.name, known.args, status, outcome) }]
-  }
-  return (event) => {
-    const type = String(event.type ?? '')
-    if (type === EXO_TURN_SETTLED) {
-      const usage = recordValue(event.usage)
-      const read = (key: string) => numberValue(usage?.[key]) ?? 0
-      const cached = read('cacheRead') > 0 && read('cacheRead') <= read('input')
-      return [
-        ...(read('calls') > 0 ? [{ type: 'raw', backend: input.backendName, event: usageEnvironmentEvent({ input: read('input'), output: read('output'),
-          ...(cached ? { cacheRead: read('cacheRead'), freshInput: read('input') - read('cacheRead') } : {}) }, undefined) } satisfies StreamEvent] : []),
-        settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null),
-      ]
-    }
-    if (type === 'messages') {
-      return exoAssistantParts(event).map((part) => (part.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, nextContentIndex++, part.text, part.text))
-    }
-    if (type === 'tool_requested') {
-      const id = stringValue(event.tool_call_id)
-      const request = recordValue(event.request)
-      if (!id) return null
-      tools.set(id, { name: stringValue(request?.function_name) ?? 'tool', args: recordValue(request?.arguments) ?? {}, turnId: event.turnId, ended: false })
-      return tool(id, 'running')
-    }
-    if (type === 'tool_result') {
-      const id = stringValue(event.tool_call_id)
-      if (!id) return null
-      const result = recordValue(event.result)
-      const text = Array.isArray(result?.content)
-        ? result.content.map((part) => stringValue(recordValue(part)?.text) ?? '').join('')
-        : JSON.stringify(event.result ?? null)
-      const failed = result?.ok === false || result?.isError === true || typeof result?.error === 'string'
-      return failed ? tool(id, 'error', { error: stringValue(result?.error) ?? (text || 'tool failed') }) : tool(id, 'completed', { output: text })
-    }
-    if (type === EXO_TURN_SUPERSEDED) {
-      return [...tools.entries()].filter(([, known]) => known.turnId === event.turnId && !known.ended)
-        .flatMap(([id]) => tool(id, 'error', { error: 'the steer cancelled this tool call' }))
-    }
-    // Turn and session boundaries, errors (the settle frame reports the failure), runtime status, sandbox and
-    // artifact records are not a turn's output.
-    if (['session_started', 'session_ended', 'turn_started', 'turn_ended', 'error', 'custom', 'artifact_written'].includes(type)
-      || type.startsWith('sandbox_')) return []
-    return null
-  }
-}
-
-/**
  * OpenClaw's step: each answered `openclaw agent` call of the turn (the prompt, and any `/steer`) is
  * one text part with that call's usage; the settle frame ends the turn with the first failure.
  */
@@ -693,184 +255,108 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 }
 
 /**
- * Codex's step: one app-server message to canonical events, or null to keep it as `raw`. An agent message or
- * reasoning item is one content part, fed by its deltas and its completed snapshot; a command, MCP tool call, file
- * change, web search or image view item is one tool part, named as the one-shot path names it (`codex exec --json`
- * reports no image view, so `view_image` is Codex's own tool name). Each `thread/tokenUsage/updated`
- * that moved the thread's total is one model call's usage. A `userMessage` item (the prompt or a steer) stays raw: it
- * is the consumption receipt. The first failure sticks, as in one-shot. A question Codex asks in plan mode and the
- * decision on a finished plan are interactions; the plan itself is also a `plan.submitted` event. A sub-agent is a
- * `child-task` (codex-child-tasks.ts); its own items are not the run's and never arrive here.
+ * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
+ * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
+ * starts when the other kind or a tool call comes between; a tool call is one tool part. The settle frame
+ * carries the turn's usage. A steer's receipt stays raw.
  */
-function codexStep(
+function liveStep(
   input: NativeTurnInput,
-  native: CodexNativeSession,
+  native: LiveNativeSession,
   deferAnswer: DeferAnswer,
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  const parts = new Map<string, { index: number; text: string }>()
-  const tools = new Map<string, 'pending' | 'running' | 'completed' | 'error'>()
-  const models = new Set<string>()
-  let lastTotal: string | null = null
+  const { run, sessionId } = input
+  const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
+  let open: { kind: 'text' | 'reasoning'; index: number; text: string } | null = null
   let nextContentIndex = 0
-  let processing = false
-  let failure: string | null = null
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const children = codexChildTasks.get(native) ?? new CodexChildTasks()
-  codexChildTasks.set(native, children)
-  // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
-  const content = (key: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
-    let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
-    const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
-    if (!appended) return []
-    entry.text += appended
-    return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, appended)]
+  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
+  return (frame) => {
+    const type = String(frame.type ?? '')
+    if (type === LIVE_TURN_SETTLED) {
+      let failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
+        : frame.stopReason === 'refusal' ? 'the agent refused the prompt' : null
+      const usage = recordValue(frame.usage)
+      const read = (key: string) => numberValue(usage?.[key]) ?? undefined
+      const counted = usage && [read('input'), read('output')].some((count) => count !== undefined && count > 0)
+      const out: StreamEvent[] = counted ? [raw(usageEnvironmentEvent({ input: read('input'), output: read('output'), reasoning: read('reasoning'),
+        cacheRead: read('cacheRead'), cacheWrite: read('cacheWrite') }, undefined))] : []
+      // A session launched with an output schema owes a structured value at every successful turn's end.
+      if (native.outputSchemaDigest !== undefined && failure === null) {
+        const receipt = agentStructuredOutputReceiptSchema.safeParse({ schemaDigest: native.outputSchemaDigest, value: frame.structured })
+        if (!receipt.success) failure = `${input.backendName} completed without the required native structured output`
+        else out.push(raw({ type: 'structured_output', data: receipt.data }))
+      }
+      return [...out, settledStatus(failure)]
+    }
+    if (type !== LIVE_WIRE_EVENT) return null
+    const event = recordValue(frame.event) ?? {}
+    const kind = String(event.kind ?? '')
+    if (kind === 'text' || kind === 'reasoning') {
+      const delta = stringValue(event.delta)
+      if (!delta) return []
+      if (open?.kind !== kind) open = { kind, index: nextContentIndex++, text: '' }
+      open.text += delta
+      return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, open.index, open.text, delta)]
+    }
+    if (kind === 'tool') {
+      const id = stringValue(event.id)
+      if (!id) return null
+      open = null
+      const known = tools.get(id) ?? { name: stringValue(event.name) ?? 'tool', args: {} }
+      const args = recordValue(event.input) ?? known.args
+      tools.set(id, { name: known.name, args })
+      const output = typeof event.output === 'string' ? event.output : event.output === undefined ? undefined : JSON.stringify(event.output)
+      const status = event.phase === 'result' ? (event.isError === true ? 'error' : 'completed') : event.phase === 'update' ? 'running' : 'pending'
+      return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, known.name, args, status,
+        status === 'completed' ? { output: output ?? null } : status === 'error' ? { error: output || 'tool failed' } : undefined) }]
+    }
+    if (kind === 'interaction') {
+      const nativeId = stringValue(event.id)
+      if (!nativeId) return []
+      const payload = recordValue(event.payload) ?? {}
+      const form = interactionForm(payload, event.ask)
+      if (form) {
+        const interaction = boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
+        if (interaction) {
+          const admitted = admitInteraction(input, interaction, deferAnswer)
+          const plan = form.kind === 'plan' ? durablePlanFromNative(recordValue(payload.plan) ?? null) : null
+          return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
+        }
+      }
+      // An ACP request names its tool call; a stream wire's (Claude's) names the tool and its input.
+      const call = recordValue(payload.toolCall) ?? { title: payload.toolName, rawInput: payload.input }
+      if (!form && event.ask !== 'question') {
+        const title = (stringValue(call.title) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
+        const body = call.rawInput === undefined ? null : JSON.stringify(call.rawInput).slice(0, 4_000)
+        const interaction = permissionInteraction(run, nativeId, `Permission: ${title}`, body, sessionId, input.providerName, input.environmentId)
+        if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
+      }
+      // The agent waits on every interaction; one the Bridge cannot publish is cancelled.
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
+      return [{ type: 'warning', code: 'unsupported_interaction', message: `the agent asked a ${String(event.ask)} cli-bridge cannot publish; it was cancelled` }]
+    }
+    // Todos, commands, compaction and background notices are not a turn's output.
+    return []
   }
-  const tool = (item: Record<string, unknown>, ended: boolean): StreamEvent[] | null => {
-    const id = stringValue(item.id)
-    const kind = item.type
-    if (!id) return null
-    const named = kind === 'commandExecution' ? { name: 'bash', args: { command: item.command ?? '' } }
-      : kind === 'mcpToolCall' ? { name: [stringValue(item.server), stringValue(item.tool)].filter(Boolean).join('_') || 'mcp',
-        args: recordValue(item.arguments) ?? {} }
-      : kind === 'fileChange' ? { name: 'apply_patch', args: { changes: item.changes ?? [] } }
-      : kind === 'webSearch' ? { name: 'websearch', args: { query: item.query ?? '' } }
-      : kind === 'imageView' ? { name: 'view_image', args: { path: item.path ?? '' } }
-      : null
-    if (!named) return null
-    const failed = item.status === 'failed' || item.status === 'declined'
-      || (typeof item.exitCode === 'number' && item.exitCode !== 0)
-    const status = !ended ? 'running' : failed ? 'error' : 'completed'
-    if (tools.get(id) === status) return []
-    tools.set(id, status)
-    const output = item.result ?? item.aggregatedOutput ?? null
-    const outcome = status === 'completed' ? { output }
-      : status === 'error' ? { error: stringValue(recordValue(item.error)?.message) ?? `${String(kind)} ${String(item.status ?? 'failed')}`, result: output }
-      : undefined
-    return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, named.name, named.args, status, outcome) }]
-  }
-  // Codex waits on every request it makes; one the bridge cannot publish is declined.
-  const dialog = (nativeId: string, form: InteractionForm | null, what: string): StreamEvent => {
-    const interaction = form && boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
-    if (interaction) return admitInteraction(input, interaction, deferAnswer)
-    deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-    return { type: 'warning', code: 'unsupported_interaction', message: `Codex asked ${what} cli-bridge cannot publish; it was declined` }
-  }
-  const approval = (method: string, nativeId: string, params: Record<string, unknown>): StreamEvent => {
-    const title = method === 'item/commandExecution/requestApproval' ? 'Permission: command'
-      : method === 'item/fileChange/requestApproval' ? 'Permission: file change'
-      : `Permission: ${[stringValue(params.serverName), stringValue(recordValue(params._meta)?.tool_name)].filter(Boolean).join('.')
-        .replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'MCP tool'}`
-    const meta = recordValue(params._meta)
-    const body = [stringValue(params.command), stringValue(params.cwd), stringValue(params.reason), stringValue(params.message),
-      meta?.tool_params === undefined ? null : JSON.stringify(meta.tool_params)]
-      .filter((part): part is string => Boolean(part)).join('\n').slice(0, 4_000)
-    return dialog(nativeId, { kind: 'permission', title, ...(body ? { body } : {}), answerSpec: permissionAnswerSpec({ allowFeedback: false }) }, 'an approval')
-  }
-  return (event) => {
-    if (event.type === CODEX_TURN_SETTLED) {
-      const confirmed = native.confirmedModels().filter(model => !models.has(model))
-      return [...confirmed.map(model => raw({ type: 'raw', data: { model, provider_models: [model] } })), settledStatus(failure)]
-    }
-    if (event.type === 'warning') {
-      return [{ type: 'warning', code: 'unsupported_interaction', message: `Codex sent ${String(event.method)}, which cli-bridge does not answer; it was refused` }]
-    }
-    const method = stringValue(event.method)
-    const params = recordValue(event.params) ?? {}
-    if (!method) return null
-    if (event.type === CODEX_CHILD_TURN) return children.turn(method, params, backendName, boundedRuntimeId)
-    if (event.id !== undefined) {
-      const nativeId = String(event.id)
-      if (method === CODEX_QUESTION_REQUEST) {
-        const questions = codexQuestions(params)
-        return [dialog(nativeId, questions && { kind: 'question', title: (questions[0]?.header ?? 'Question').slice(0, 120),
-          body: questions.map((item) => item.question).join('\n').slice(0, 4_000), answerSpec: codexQuestionAnswerSpec(questions) }, 'a question')]
-      }
-      if (method === CODEX_PLAN_REQUEST) {
-        const body = (stringValue(params.plan) ?? '').trim().slice(0, 16_000) || 'Codex finished planning and asks to proceed.'
-        return [dialog(nativeId, { kind: 'plan', title: 'Plan', body, answerSpec: CODEX_PLAN_ANSWER_SPEC }, 'a plan decision')]
-      }
-      if (method === 'mcpServer/elicitation/request' && !isCodexToolApproval(params)) {
-        // An MCP server's own form has no Bridge interaction; it is declined.
-        deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-        return [{ type: 'warning', code: 'unsupported_interaction', message: 'an MCP server asked for input cli-bridge cannot publish; it was declined' }]
-      }
-      return [approval(method, nativeId, params)]
-    }
-    if (method === 'turn/started') {
-      if (processing) return []
-      processing = true
-      return [{ type: 'status', status: 'processing' }]
-    }
-    if (method === 'turn/completed') {
-      const turn = recordValue(params.turn)
-      if (turn?.status === 'failed')
-        failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(turn.error)?.message) ?? 'turn failed')
-      return null
-    }
-    if (method === 'error') {
-      if (params.willRetry !== true) failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(params.error)?.message) ?? 'codex error')
-      return null
-    }
-    if (method === 'item/agentMessage/delta') {
-      const id = stringValue(params.itemId)
-      return id && typeof params.delta === 'string' ? content(id, 'text', params.delta) : null
-    }
-    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
-      const id = stringValue(params.itemId)
-      const key = `${id}:${method === 'item/reasoning/textDelta' ? 'text' : 'summary'}`
-      return id && typeof params.delta === 'string' ? content(key, 'reasoning', params.delta) : null
-    }
-    if (method === 'item/started' || method === 'item/completed') {
-      const item = recordValue(params.item) ?? {}
-      const id = stringValue(item.id)
-      if (item.type === 'agentMessage' && id) return content(id, 'text', null, typeof item.text === 'string' ? item.text : '')
-      if (item.type === 'reasoning' && id) {
-        const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === 'string').join('\n') : ''
-        return summary ? content(`${id}:summary`, 'reasoning', null, summary) : []
-      }
-      if (item.type === 'plan' && id) {
-        const body = (stringValue(item.text) ?? '').trim().slice(0, 16_000)
-        const plan = method === 'item/completed' && body ? durablePlanFromNative({
-          id: boundedRuntimeId(`${run.id}:plan:${id}`), revision: 1, body, submittedAt: new Date().toISOString(),
-        }) : null
-        return plan ? [{ type: 'plan.submitted', plan }] : []
-      }
-      if (item.type === 'subAgentActivity' || item.type === 'collabAgentToolCall') {
-        const updates = children.item(item, backendName, boundedRuntimeId)
-        return updates.length > 0 ? updates : null
-      }
-      return tool(item, method === 'item/completed')
-    }
-    if (method === 'thread/tokenUsage/updated') {
-      const usage = recordValue(params.tokenUsage)
-      const total = JSON.stringify(usage?.total ?? null)
-      const last = recordValue(usage?.last)
-      if (!last || total === lastTotal) return []
-      lastTotal = total
-      const inputTokens = numberValue(last.inputTokens), cacheRead = numberValue(last.cachedInputTokens)
-      return [raw(usageEnvironmentEvent({
-        input: inputTokens ?? undefined,
-        freshInput: inputTokens !== null && cacheRead !== null && inputTokens >= cacheRead ? inputTokens - cacheRead : undefined,
-        cacheRead: cacheRead ?? undefined,
-        cacheWrite: numberValue(last.cacheWriteInputTokens) ?? undefined,
-        output: numberValue(last.outputTokens) ?? undefined,
-        reasoning: numberValue(last.reasoningOutputTokens) ?? undefined,
-      }, undefined))]
-    }
-    if (method === 'model/rerouted') {
-      // Keep reroutes even if an earlier call in this turn also confirmed the original model.
-      const model = stringValue(params.toModel)
-      if (!model || models.has(model)) return []
-      models.add(model)
-      return [raw({ type: 'raw', data: { model, provider_models: [model] } })]
-    }
-    // Thread, account, MCP startup and output-stream bookkeeping carry nothing a turn's consumer reads.
-    if (['thread/started', 'thread/status/changed', 'account/rateLimits/updated', 'mcpServer/startupStatus/updated',
-      'serverRequest/resolved', 'item/commandExecution/outputDelta', 'item/fileChange/outputDelta', 'item/mcpToolCall/progress',
-      'turn/diff/updated', 'remoteControl/status/changed', 'thread/settings/updated', 'thread/readState/changed', 'item/plan/delta'].includes(method)) return []
-    return null
+}
+
+/**
+ * A wire's interaction as a canonical form, where the wire sent one: `{ kind, title, body?, answerSpec? }`, as the
+ * shared drivers build for a permission, a question and a plan. A permission without an answer spec takes the
+ * Bridge's allow-once or deny; a question or plan must name its own. An ACP request (`toolCall`) has no form.
+ */
+function interactionForm(payload: Record<string, unknown>, ask: unknown): InteractionForm | null {
+  const kind = payload.kind
+  const title = stringValue(payload.title)
+  if ((kind !== 'permission' && kind !== 'question' && kind !== 'plan') || kind !== ask || !title) return null
+  const body = stringValue(payload.body) ?? (payload.subject === undefined ? null : JSON.stringify(payload.subject).slice(0, 4_000))
+  const spec = recordValue(payload.answerSpec)
+  if (!spec && kind !== 'permission') return null
+  return {
+    kind,
+    title: title.slice(0, 200),
+    ...(body ? { body } : {}),
+    answerSpec: (spec as InteractionForm['answerSpec'] | null) ?? permissionAnswerSpec({ allowFeedback: false }),
   }
 }
 
@@ -1041,70 +527,7 @@ function opencodeStep(
   }
 }
 
-function interactionFromClaude(
-  run: Run,
-  request: Record<string, unknown>,
-  nativeId: string,
-  sessionId: string,
-  providerName: string,
-  environmentId: string,
-): { request: InteractionRequest; nativeId: string; plan?: DurablePlan } | null {
-  const tool = (stringValue(request.display_name) ?? stringValue(request.tool_name) ?? 'tool')
-    .replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 120) || 'tool'
-  const input = recordValue(request.input)
-  const bind = (form: InteractionForm) => boundInteraction(run, nativeId, form, sessionId, providerName, environmentId)
-  if (request.tool_name === CLAUDE_QUESTION_TOOL) {
-    const questions = claudeQuestions(input ?? undefined)
-    return questions && bind({
-      kind: 'question',
-      title: (questions[0]?.header ?? 'Question').slice(0, 120),
-      body: questions.map((item) => item.question).join('\n').slice(0, 4_000),
-      answerSpec: claudeQuestionAnswerSpec(questions),
-    })
-  }
-  if (request.tool_name === CLAUDE_PLAN_TOOL) {
-    const text = (stringValue(input?.plan) ?? '').trim().slice(0, 16_000)
-    const bound = bind({ kind: 'plan', title: 'Plan', body: text || 'Claude finished planning and asks to proceed.', answerSpec: CLAUDE_PLAN_ANSWER_SPEC })
-    const plan = text ? durablePlanFromNative({
-      id: boundedRuntimeId(`${run.id}:plan:${stringValue(request.tool_use_id) ?? nativeId}`), revision: 1, body: text, submittedAt: new Date().toISOString(),
-    }) : null
-    return bound && plan ? { ...bound, plan } : bound
-  }
-  const body = [stringValue(request.description), input ? JSON.stringify(input) : null]
-    .filter((part): part is string => part !== null)
-    .join('\n')
-    .slice(0, 4_000)
-  return permissionInteraction(run, nativeId, `Permission: ${tool}`, body || null, sessionId, providerName, environmentId)
-}
-
-/** Claude's per-result usage receipt; `cost` is this result's share of Claude Code's own estimate. */
-function claudeUsageEvent(result: Record<string, unknown>, cost: number | undefined): AgentEnvironmentEvent | null {
-  const usage = normalizeClaudeUsage((recordValue(result.usage) ?? undefined) as ClaudeNativeUsage | undefined)
-  if (!usage) return null
-  const rawUsage = {
-    ...(usage.input_tokens === undefined ? {} : { prompt_tokens: usage.input_tokens }),
-    ...(usage.output_tokens === undefined ? {} : { completion_tokens: usage.output_tokens }),
-    ...(usage.fresh_input_tokens === undefined ? {} : { fresh_input_tokens: usage.fresh_input_tokens }),
-    ...(usage.cache_read_input_tokens === undefined ? {} : { cache_read_input_tokens: usage.cache_read_input_tokens }),
-    ...(usage.cache_write_input_tokens === undefined ? {} : { cache_write_input_tokens: usage.cache_write_input_tokens }),
-    estimated: false,
-    cost_known: false,
-  }
-  return {
-    type: 'usage',
-    data: { usage: rawUsage, ...(cost === undefined ? {} : { estimatedCostUsd: cost }) },
-    ...(usage.input_tokens === undefined || usage.output_tokens === undefined ? {} : { usage: {
-      inputTokens: usage.input_tokens,
-      outputTokens: usage.output_tokens,
-      ...(usage.cache_read_input_tokens === undefined ? {} : { cacheReadInputTokens: usage.cache_read_input_tokens }),
-      ...(usage.cache_write_input_tokens === undefined ? {} : { cacheCreationInputTokens: usage.cache_write_input_tokens }),
-    } }),
-    usageMode: 'delta',
-    providerEvent: { usage: rawUsage },
-  }
-}
-
-/** The inverse of {@link interactionFromPi} — a canonical answer as Pi expects it. */
+/** A canonical answer as the native session takes it (`respondToNativeInteraction`). */
 export function nativeResponseFor(request: InteractionRequest, response: InteractionResponse): Record<string, unknown> {
   // A question or a plan carries its whole answer; a refusal may still carry the reason for the runner.
   const structured = request.kind === 'question' || request.kind === 'plan'
@@ -1193,56 +616,6 @@ function toolPart(
   }
 }
 
-function toolFromNative(
-  event: Record<string, unknown>,
-): { id: string; name: string; args: Record<string, unknown> } | null {
-  const nested =
-    recordValue(event.toolCall) ??
-    recordValue(event.tool_call) ??
-    recordValue(event.partial) ??
-    recordValue(event.content) ??
-    event
-  const nestedContent = Array.isArray(nested.content) ? recordValue(nested.content[0]) : null
-  const candidate = nestedContent ?? nested
-  const id = stringValue(
-    event.toolCallId ??
-      event.toolCallID ??
-      event.tool_call_id ??
-      candidate.id ??
-      candidate.callID ??
-      candidate.toolCallId,
-  )
-  const name = stringValue(event.toolName ?? event.tool_name ?? candidate.name ?? candidate.tool)
-  if (!id || !name) return null
-  const rawArgs =
-    event.args ?? event.input ?? event.arguments ?? candidate.args ?? candidate.arguments ?? candidate.input ?? {}
-  if (typeof rawArgs === 'string') {
-    try {
-      const parsed = JSON.parse(rawArgs) as unknown
-      return { id, name, args: recordValue(parsed) ?? { raw: rawArgs } }
-    } catch {
-      return { id, name, args: { raw: rawArgs } }
-    }
-  }
-  return { id, name, args: recordValue(rawArgs) ?? {} }
-}
-
-function interactionFromPi(
-  run: Run,
-  event: Record<string, unknown>,
-  sessionId: string,
-  providerName: string,
-  environmentId: string,
-): { request: InteractionRequest; nativeId: string } | null {
-  const nativeId = stringValue(event.id)
-  const method = stringValue(event.method)
-  if (!nativeId || method !== 'select') return null
-  const title = stringValue(event.title)
-  if (!title || !piPermissionTokenFromTitle(title)) return null
-  return permissionInteraction(run, nativeId, piPermissionPublicTitle(title), stringValue(event.message), sessionId,
-    providerName, environmentId)
-}
-
 /** One provider permission prompt as a canonical interaction bound to this exact run. */
 function permissionInteraction(
   run: Run,
@@ -1281,19 +654,6 @@ function boundInteraction(
   const request: InteractionRequest = { ...material, requestDigest: interactionRequestDigest(material) }
   const parsed = InteractionRequestSchema.safeParse(request)
   return parsed.success ? { request: parsed.data, nativeId } : null
-}
-
-function isFireAndForgetUi(event: Record<string, unknown>): boolean {
-  return ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_text'].includes(String(event.method ?? ''))
-}
-
-function nativeTurnFailure(message: unknown): string | null {
-  const value = recordValue(message)
-  if (!value) return null
-  const stopReason = typeof value.stopReason === 'string' ? value.stopReason : undefined
-  const errorMessage = typeof value.errorMessage === 'string' ? value.errorMessage.trim() : ''
-  if (stopReason !== 'error' && errorMessage === '') return null
-  return errorMessage !== '' ? errorMessage : `stopReason=${stopReason ?? 'error'}`
 }
 
 function durablePlanFromNative(value: Record<string, unknown> | null): DurablePlan | null {

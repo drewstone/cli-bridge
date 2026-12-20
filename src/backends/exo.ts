@@ -1,11 +1,12 @@
 /**
- * Exo on its HTTP service (exo-serve-session.ts). A retained session holds one `exo run <file> --serve`
- * process across turns; a chat turn runs one for its one message and continues the Bridge session's thread.
+ * Exo on its HTTP service, through the shared `exo-serve` wire client (live-session-native.ts). A retained
+ * session holds one `exo run <file> --serve` process across turns, launched as Exo's registry row says; a chat
+ * turn runs one for its one message and continues the Bridge session's thread.
  *
  * Exo serves one service per state root, so each Bridge session has its own root,
  * `<EXO_HOME>/bridge-sessions/<digest of the session id>`, which keeps its thread for a later process; a turn
  * outside a session gets a root of its own, removed after it. The root holds the agent definition the
- * service runs (`bridge.md`): its model (`exo/<model>` or `EXO_MODEL`), the route `EXO_MODEL_BASE_URL`, a
+ * service runs (`exo/agent.md`, the row's `{privateRoot}/exo/agent.md`): its model (`exo/<model>` or `EXO_MODEL`), the route `EXO_MODEL_BASE_URL`, a
  * vault credential holding `EXO_MODEL_API_KEY` for the process's life, and the turn's MCP servers by URL.
  * Exo takes MCP servers by URL only, so the Bridge serves stdio servers by URL (mcp-url-relay.ts) and lets
  * each one's tools run without asking (`permission_policy: always_allow`). A session's relay URLs are
@@ -18,10 +19,14 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type { ChildProcess } from 'node:child_process'
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
 import type { BackendHealth, ChatDelta, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
-import { EXO_TURN_SETTLED, ExoServeSession, exoAssistantParts, type ExoUsage } from './exo-serve-session.js'
+import { acpNativeCapabilities, openNativeSession, type LiveNativeSession } from './live-session-native.js'
+import { liveChat, rowLaunch } from './wire-backend.js'
 import { McpUrlRelay } from './mcp-url-relay.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { assertModeSupported } from '../modes.js'
@@ -29,7 +34,6 @@ import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { hostRequestJail } from '../jail/host-request.js'
-import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { versionHealth } from './health.js'
 import { flattenMessages } from './content.js'
 import { resolvePromptMessages } from './profile-prompt.js'
@@ -42,6 +46,40 @@ const EXO_ENV_KEYS = ['EXO_HOME', 'EXO_SECRET_BACKEND', 'EXO_MASTER_KEY_PATH', '
 /** Bound on every service request; a turn itself has none. */
 const REQUEST_TIMEOUT_CAP_MS = 60_000
 const relay = new McpUrlRelay()
+const EXO_ROW = HARNESS_ROWS.exo
+const EXO_LAUNCH = rowLaunch(EXO_ROW, 'exo-serve')
+const EXO_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[EXO_ROW.events.usage] ?? null
+/** How long the service has to name its listener. */
+const READY_MS = 30_000
+
+/** The service's URL, once its stdout names it (`ready: stdout-url`). */
+function listening(child: ChildProcess): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let stdout = '', stderr = ''
+    const timer = setTimeout(() => { done(); reject(new Error(`exo serve did not listen within ${READY_MS} ms`)) }, READY_MS)
+    const onData = (part: string): void => {
+      stdout = (stdout + part).slice(-64 * 1024)
+      const url = /^listening: (http:\/\/127\.0\.0\.1:\d+\/exo)\s*$/mu.exec(stdout)?.[1]
+      if (url) { done(); resolve(url) }
+    }
+    const onErr = (part: string): void => { stderr = (stderr + part).slice(-4 * 1024) }
+    const onExit = (code: number | null, signal: string | null): void => {
+      done()
+      reject(new Error(`exo serve exited (${signal ?? code}) before listening: ${stderr.slice(-300)}`))
+    }
+    const done = (): void => {
+      clearTimeout(timer)
+      child.stdout?.off('data', onData)
+      child.stderr?.off('data', onErr)
+      child.off('exit', onExit)
+    }
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', onData)
+    child.stderr?.on('data', onErr)
+    child.on('exit', onExit)
+  })
+}
 
 export interface ExoBackendOptions {
   bin: string
@@ -72,7 +110,7 @@ export class ExoBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return exoNativeCapabilities()
+    return acpNativeCapabilities(this.name, {}, EXO_ROW)
   }
 
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
@@ -94,44 +132,13 @@ export class ExoBackend implements NativeSessionBackend {
     const prompt = flattenMessages(resolvePromptMessages(req, session, this.name))
     signal.throwIfAborted()
     // The run's cancel reaches the session, which cancels Exo's turn before stopping it; the spawner would only kill it.
-    const native = await this.open(req, session, signal)
-    // The service holds the root's lock until it exits, so the turn ends only once it has: the session's
-    // next turn starts a service on the same root.
-    let closed: Promise<void> | null = null
-    const close = (): Promise<void> => (closed ??= native.close().catch(() => {}))
-    try {
-      yield { internal_session_id: native.providerSessionId()! }
-      let text = '', usage: ExoUsage | null = null, failure: string | null = null
-      try {
-        for await (const raw of native.turn(prompt, signal)) {
-          const event = raw as Record<string, unknown>
-          if (event.type === 'messages') {
-            // Each assistant message is a line of the reply.
-            for (const part of exoAssistantParts(event)) {
-              if (part.kind !== 'text') continue
-              const content = `${text ? '\n' : ''}${part.text}`
-              text += content
-              yield { content }
-            }
-          } else if (event.type === EXO_TURN_SETTLED) {
-            usage = event.usage as ExoUsage
-            failure = typeof event.error === 'string' ? event.error : null
-          }
-        }
-      } catch (error) {
-        if (!signal.aborted) throw error
-      }
-      await close()
-      if (signal.aborted) { yield { finish_reason: 'error' }; return }
-      if (failure) throw new BackendError(`${this.name}: ${failure}`, 'upstream')
-      yield { final_text: text, usage: { ...exoTurnUsage(usage), cost_known: false }, finish_reason: 'stop' }
-    } finally {
-      await close()
-    }
+    // The service holds the root's lock until it exits; closing the session stops it before the turn ends, so the
+    // session's next turn starts a service on the same root.
+    yield* liveChat(await this.open(req, session, signal), prompt, signal, this.name, EXO_LAUNCH.kind)
   }
 
   /** `stopOn` ends the process with that signal; without it the session's own abort does. */
-  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<ExoServeSession> {
+  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<LiveNativeSession> {
     const model = this.modelOf(req.model) ?? process.env.EXO_MODEL
     const baseUrl = process.env.EXO_MODEL_BASE_URL
     if (!model || !baseUrl || !process.env[EXO_KEY_ENV]) {
@@ -162,7 +169,8 @@ export class ExoBackend implements NativeSessionBackend {
       await exoCli(['vault', 'secret', 'create', 'global', credential, '--token-env', EXO_KEY_ENV, '--allow-origin', new URL(baseUrl).origin])
         .catch((error: { stderr?: string }) => { throw new BackendError(`exo vault secret create failed: ${String(error.stderr ?? '').slice(-300)}`, 'not_configured') })
       secret = true
-      const file = join(root, 'bridge.md')
+      await mkdir(join(root, 'exo'), { recursive: true, mode: 0o700 })
+      const file = join(root, 'exo', 'agent.md')
       // JSON strings are YAML scalars, so no value can break the front matter.
       await writeFile(file, [
         '---', 'harness: basic', 'model:', `  name: ${JSON.stringify(model)}`, `  base_url: ${JSON.stringify(baseUrl)}`, `  credential: ${credential}`,
@@ -170,7 +178,8 @@ export class ExoBackend implements NativeSessionBackend {
           '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', '      type: always_allow'])] : []),
         '---', '', 'You are a coding agent working in this directory.', '',
       ].join('\n'), { mode: 0o600 })
-      spawned = await this.spawner(this.opts.bin, ['run', file, '--serve', '--bind', '127.0.0.1:0'], {
+      const args = EXO_LAUNCH.args.map((arg) => arg.replaceAll('{privateRoot}', () => root))
+      spawned = await this.spawner(this.opts.bin, args, {
         ...(stopOn ? { signal: stopOn } : {}), stdio: ['ignore', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: EXO_ENV_KEYS,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
@@ -183,67 +192,31 @@ export class ExoBackend implements NativeSessionBackend {
       throw error
     }
     const spawnError = spawned.spawnError?.()
-    if (spawnError || !spawned.child.stdout) {
+    let serviceUrl: string
+    try {
+      if (spawnError || !spawned.child.stdout) throw spawnError ?? new Error('exo failed to start with a stdout pipe')
+      serviceUrl = await listening(spawned.child)
+    } catch (error) {
       const failed = spawned
       await terminateSpawned(failed).finally(() => failed.release())
       await cleanup()
-      throw new BackendError('exo failed to start with a stdout pipe', 'upstream', spawnError)
+      throw new BackendError(`exo serve did not start: ${error instanceof Error ? error.message : String(error)}`, 'upstream', error)
     }
-    const native = new ExoServeSession(spawned, {
-      capabilities: exoNativeCapabilities(),
+    return await openNativeSession(EXO_LAUNCH, spawned, {
+      name: this.name,
+      capabilities: this.nativeCapabilities(),
       cwd,
-      resumeThreadId: session?.internalId || null,
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      http: { baseUrl: serviceUrl },
+      ...(EXO_USAGE ? { usageRow: EXO_USAGE } : {}),
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
       cleanup,
-    })
-    try {
-      await native.start(signal)
-    } catch (error) {
-      await native.close().catch(() => {})
-      throw error
-    }
-    return native
+    }, signal)
   }
 
   /** The model named after the harness id (`exo/<model>`), or null for the operator's `EXO_MODEL`. */
   private modelOf(model: string): string | null {
     return model.startsWith(`${this.name}/`) ? model.slice(this.name.length + 1) || null : null
-  }
-}
-
-/** A turn's counts as the Bridge reports them; a turn whose model calls reported none reports nothing. */
-export function exoTurnUsage(usage: ExoUsage | null): NonNullable<ChatDelta['usage']> {
-  if (!usage || usage.calls === 0) return {}
-  // Exo's prompt count includes the cached part, as OpenAI's does.
-  return {
-    model_requests: usage.calls, input_tokens: usage.input, output_tokens: usage.output, estimated: false,
-    ...(usage.cacheRead > 0 && usage.cacheRead <= usage.input
-      ? { cache_read_input_tokens: usage.cacheRead, fresh_input_tokens: usage.input - usage.cacheRead } : {}),
-  }
-}
-
-/**
- * What an Exo session proves: continuation in one process and across processes, input for a running turn
- * (it interrupts the turn), MCP servers from the profile, and tools on the workspace. Exo runs its tools
- * without asking, so it raises no interactions; its system prompt is not wired, so no prompt intent,
- * instructions or tool controls are offered.
- */
-export function exoNativeCapabilities(): AgentEnvironmentCapabilities {
-  const generic = genericCliBridgeCapabilities('exo')
-  return {
-    ...generic,
-    profile: {
-      ...generic.profile,
-      systemPrompt: { replace: false, append: false },
-      instructions: false,
-      tools: false,
-      permissions: false,
-      subagents: false,
-      resources: { files: false, instructions: false, tools: false, skills: false, agents: false, commands: false },
-      modes: false,
-    },
-    sessions: { continue: true, list: true, messages: true },
-    nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
 }

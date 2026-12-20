@@ -35,7 +35,10 @@ import {
   resolvePiMcpAdapterInstallPath,
 } from './pi.js'
 import { piInteractionExtension } from './pi-interaction.js'
-import { PiNativeSession } from './pi-native-session.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
+import { openNativeSession } from './live-session-native.js'
+import { rowLaunch } from './wire-backend.js'
 import {
   ensurePiSessionFile,
   provisionPiInferenceTransport,
@@ -49,6 +52,9 @@ import { resolveJailSpec } from '../jail/resolve-spec.js'
 import { traceContextToChildEnv } from '../trace/ids.js'
 
 const PI_RPC_REQUEST_TIMEOUT_CAP_MS = 30_000
+const PI_ROW = HARNESS_ROWS.pi
+const PI_LAUNCH = rowLaunch(PI_ROW, 'pi-rpc')
+const PI_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[PI_ROW.events.usage] ?? null
 
 export interface PiNativeStartOptions {
   jailEnv?: NodeJS.ProcessEnv
@@ -152,7 +158,9 @@ export async function startPiNativeSession(
     phaseStarted = performance.now()
   }
 
-  const cleanupOwnedFiles = async (): Promise<void> => {
+  // Once: a failed open has the adapter run it, and the failure path below runs it again.
+  let cleaned: Promise<void> | undefined
+  const cleanupOwnedFiles = (): Promise<void> => cleaned ??= (async () => {
     const failures: unknown[] = []
     try { mcpMounted?.cleanup() } catch (error) { failures.push(error) }
     try { provisioned?.cleanup() } catch (error) { failures.push(error) }
@@ -160,12 +168,12 @@ export async function startPiNativeSession(
     try { interactionRoot?.cleanup() } catch (error) { failures.push(error) }
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'pi native session file cleanup failed')
-  }
+  })()
 
   try {
     interactionRoot = createPrivateTemporaryRoot(tmpdir(), '.cli-bridge-pi-rpc-')
     const interactionExtension = join(interactionRoot.path, 'interaction-gate.mjs')
-    writeFileSync(interactionExtension, piInteractionExtension(randomUUID().replaceAll('-', '')), {
+    writeFileSync(interactionExtension, piInteractionExtension(), {
       encoding: 'utf8',
       mode: 0o600,
       flag: 'wx',
@@ -249,14 +257,20 @@ export async function startPiNativeSession(
       throw new BackendError('pi RPC subprocess has no stdin/stdout pipes', 'upstream')
     }
     advancePhase('construct_session')
-    const native = new PiNativeSession(spawned, {
+    // The session runs on the shared pi-rpc client; the Bridge's launch above (its args, jail, inference
+    // transport and profile) is the caller's part. A failed open stops the process and runs the cleanup.
+    const opened = spawned
+    spawned = null
+    const native = await openNativeSession(PI_LAUNCH, opened, {
+      name: 'pi',
       capabilities: piNativeCapabilities(),
-      requestTimeoutMs: options.timeoutMs > 0
-        ? Math.min(options.timeoutMs, PI_RPC_REQUEST_TIMEOUT_CAP_MS)
-        : 0,
-      providerSessionId,
+      cwd: runCwd ?? process.cwd(),
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      ...(PI_USAGE ? { usageRow: PI_USAGE } : {}),
+      requestTimeoutMs: options.timeoutMs > 0 ? Math.min(options.timeoutMs, PI_RPC_REQUEST_TIMEOUT_CAP_MS) : PI_RPC_REQUEST_TIMEOUT_CAP_MS,
       cleanup: cleanupOwnedFiles,
-    })
+    }, signal)
     advancePhase('started')
     console.info(`[pi-native-prestart] id=${prestartId} outcome=ok code=none phases_ms=${phaseDurations.join(',')}`)
     return Object.assign(native, {
