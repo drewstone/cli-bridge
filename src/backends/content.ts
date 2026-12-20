@@ -91,9 +91,12 @@ export function estimateMessagesChars(messages: ChatMessage[]): number {
   return n
 }
 
-/** A tool call the harness ran itself, as `delta.tool_results` reports it; `content` is what the model got back. */
+/**
+ * A tool call the harness ran itself, as `delta.tool_results` reports it; `content` is what the model got back.
+ * A text result is kept verbatim; a list of parts is rendered as the model reads it.
+ */
 export function toolResult(id: string, name: string, isError: boolean, content: unknown): NonNullable<ChatDelta['tool_results']>[number] {
-  const text = typeof content === 'string' || Array.isArray(content) ? contentToText(content as ChatMessageContent) : undefined
+  const text = typeof content === 'string' ? content : Array.isArray(content) ? contentToText(content as ChatContentPart[]) : undefined
   return isError ? { id, name, status: 'error', ...(text ? { error: text } : {}) } : { id, name, status: 'completed', ...(text === undefined ? {} : { output: text }) }
 }
 

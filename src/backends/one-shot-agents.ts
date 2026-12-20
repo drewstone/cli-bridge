@@ -3,7 +3,7 @@
  * (one-shot.ts). Each entry was measured on the version agent-container's image pins
  * (`infra/nix/agent-clis.json`), against the Router's scripted model with no vendor login.
  *
- * - nanocode 0.7.0 (`nc exec`) takes its route from `NANOCODE_OPENAI_BASE_URL`, `NANOCODE_OPENAI_API_KEY`
+ * - nanocode 0.7.0 (`nanocode exec`) takes its route from `NANOCODE_OPENAI_BASE_URL`, `NANOCODE_OPENAI_API_KEY`
  *   and `NANOCODE_MODELS_URL`. It prints the reply alone on stdout and `session <id>` on stderr, and `-r`
  *   resumes. It reads no MCP server configuration in `exec`, so a turn with MCP servers is refused. Its
  *   usage is in its OpenTelemetry traces, one `<NANOCODE_HOME>/log/otel/<time>-<pid>/traces.jsonl` per
@@ -51,7 +51,7 @@ const nanocode: OneShotAgent = {
   envPassthroughKeys: [...(NANOCODE.wires.find((wire) => wire.kind === 'exec')?.envPassthrough ?? [])],
   async launch(turn) {
     if (turn.mcp) {
-      throw new BackendError('nanocode reads no MCP server configuration in `nc exec`; send this turn without MCP servers', 'capability_denied')
+      throw new BackendError('nanocode reads no MCP server configuration in `nanocode exec`; send this turn without MCP servers', 'capability_denied')
     }
     const home = process.env.NANOCODE_HOME || join(homedir(), '.nanocode')
     const otel = join(home, 'log', 'otel')
