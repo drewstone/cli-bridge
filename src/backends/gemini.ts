@@ -65,8 +65,19 @@ export const GEMINI_ENV_PASSTHROUGH_KEYS: readonly string[] = ['GEMINI_API_KEY',
 /** Bound on every retained-session request except a prompt. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 60_000
 
-/** Gemini's ACP session wire: its registry row's launch (args, steer, MCP, usage, load). */
-const GEMINI_ACP_LAUNCH: AcpLaunch = rowAcpLaunch('gemini')
+/**
+ * Gemini's ACP session wire: its registry row's launch (args, steer, MCP, load), but with each prompt's usage read as
+ * that prompt's own. The row says the prompt result carries a running total; Gemini CLI does not: 0.71.1's ACP
+ * `prompt()` starts its token totals at zero for every prompt (bundle gemini-LBFFF5NZ.js, `buildPromptResponse`),
+ * as the Bridge measured on 0.68. Read as a running total, a session's second and later turns would report the
+ * difference from the turn before, which is near zero. The row's `steer: 'interrupt'` stands: 0.71.1 aborts the
+ * running prompt when another arrives (`this.pendingPrompt?.abort()`), so an explicit cancel first changes nothing.
+ */
+const GEMINI_ACP_LAUNCH: AcpLaunch = perPromptUsage(rowAcpLaunch('gemini'))
+
+function perPromptUsage({ cumulativeUsage: _runningTotal, ...launch }: AcpLaunch): AcpLaunch {
+  return launch
+}
 
 /**
  * How the Bridge states folder trust to the CLI. Measured on Gemini CLI 0.68: in a folder it does not
