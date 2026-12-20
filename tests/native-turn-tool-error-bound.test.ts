@@ -57,7 +57,7 @@ describe('a failed tool with long output', () => {
     expect(state.output).toBe(output)
   })
 
-  it('keeps a multi-megabyte failure within the event's serialized bound', async () => {
+  it("keeps a multi-megabyte failure within the event's serialized bound", async () => {
     const output = '\u0001'.repeat(2_000_000) + 'tail'
     const events = await turnEvents([
       { type: LIVE_WIRE_EVENT, event: { kind: 'tool', id: 'call-3', name: 'exec_command', phase: 'result', isError: true, output } },
