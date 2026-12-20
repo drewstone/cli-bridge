@@ -144,6 +144,21 @@ async function usageSince(source: AcpUsageSource, agentSessionId: string, before
   }
 }
 
+/**
+ * An ACP failure as the agent sent it: a JSON-RPC error's code, message and data (where an agent names its own
+ * failure, such as `storage_unavailable`), through the client's wrapping errors.
+ */
+function acpErrorDetail(error: unknown): string {
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    const rpc = current as Error & { code?: unknown; data?: unknown }
+    if (typeof rpc.code === 'number') return JSON.stringify({ code: rpc.code, message: rpc.message, data: rpc.data })
+    if (!(current.cause instanceof Error)) break
+    current = current.cause
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void): Extract<Transport, { kind: 'stdio' }> {
   const { child } = spawned
@@ -261,7 +276,7 @@ export class LiveNativeSession implements NativeSession {
       this.live = await Promise.race([opening, aborted])
     } catch (error) {
       if (error instanceof BackendError) throw error
-      const detail = error instanceof Error ? error.message : String(error)
+      const detail = acpErrorDetail(error)
       // A config option the agent refused is the request's, and no prompt was sent.
       if (setup?.config.length && /config|option|model/iu.test(detail)) {
         throw new BackendError(`${name} refused the session's ${setup.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`).join(', ')}: ${detail.slice(0, 300)}`,
@@ -299,7 +314,7 @@ export class LiveNativeSession implements NativeSession {
         }
       } catch (error) {
         if (signal.aborted || this.life.closed) throw error
-        stop = { kind: 'stop', reason: 'error', error: error instanceof Error ? error.message : String(error) }
+        stop = { kind: 'stop', reason: 'error', error: acpErrorDetail(error) }
       }
       if (source && stop?.reason !== 'error') {
         const seen = await usageSince(source, live.nativeSessionId, this.storeTotals ?? {})
@@ -598,7 +613,8 @@ export class AcpBackend implements NativeSessionBackend {
 
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
-    const native = await this.open(req, session, [...(this.launch.unattendedArgs ?? this.launch.args)], signal)
+    // The turn's signal cancels through the agent (`session/cancel`), then stops the process; it is not the spawn's.
+    const native = await this.open(req, session, [...(this.launch.unattendedArgs ?? this.launch.args)])
     try {
       const id = native.providerSessionId()
       if (id) yield { internal_session_id: id }
