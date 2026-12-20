@@ -20,9 +20,14 @@ import {
 import type { WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, type UsageState } from '@tangle-network/harness-sessions'
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
-import type { ContentBlock, Transport, WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
+import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
+import { codexAppServerDriver } from '@tangle-network/sdk-cli-runner/wire/codex-app-server'
+import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-jsonrpc'
+import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
+import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
+import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type SessionStart, type Transport, type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
 import type {
-  BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend,
+  BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend, NativeSessionControl,
 } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
@@ -40,6 +45,17 @@ import { versionHealth } from './health.js'
 
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
+/** A launch of a wire that keeps one session in one process; the per-turn `exec` wire is not one. */
+export type NativeLaunch = Exclude<WireLaunch, { kind: 'exec' | 'opencode-http' }>
+
+/** The shared driver for each session wire other than ACP, which the Bridge opens itself for its MCP servers. */
+const DRIVERS = {
+  'claude-stream': claudeStreamDriver,
+  'codex-app-server': codexAppServerDriver,
+  'droid-jsonrpc': droidJsonRpcDriver,
+  'exo-serve': exoServeDriver,
+  'pi-rpc': piRpcDriver,
+} as const
 
 /** A frame carrying one of the driver's `WireEvent`s. */
 export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
@@ -160,14 +176,14 @@ function acpErrorDetail(error: unknown): string {
 }
 
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
-function stdioTransport(spawned: SpawnResult, stop: () => void): Extract<Transport, { kind: 'stdio' }> {
+function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
   const { child } = spawned
-  if (!child.stdin || !child.stdout || !child.stderr) throw new Error('the process has no stdio pipes')
+  if (pipes && (!child.stdin || !child.stdout || !child.stderr)) throw new Error('the process has no stdio pipes')
   const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) resolve({ code: child.exitCode, signal: child.signalCode })
     else child.once('close', (code, signal) => resolve({ code, signal }))
   })
-  return { kind: 'stdio', stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exited, kill: () => stop() }
+  return { kind: 'stdio', stdin: child.stdin!, stdout: child.stdout!, stderr: child.stderr!, exited, kill: () => stop() }
 }
 
 export interface OpenNativeSessionOptions {
@@ -185,16 +201,30 @@ export interface OpenNativeSessionOptions {
   promptBlocks?: (prompt: string) => ContentBlock[]
   /** Session calls the Bridge makes once the session is open, before its first prompt (Kimi's model and permission mode). */
   afterOpen?: (live: AcpSession) => Promise<void>
+  /** The usage row of a non-ACP launch: the harness row's `events.usage`, which reads the wire's own records. */
+  usageRow?: UsageRow | null
+  /** Where an HTTP wire's server listens (exo-serve); a stdio wire speaks on the spawned process's pipes. */
+  http?: { baseUrl: string; authorization?: string }
+  /** Open by forking `resumeSessionId` instead of continuing it. */
+  fork?: boolean
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
+}
+
+/** Open `launch` with its shared driver. */
+function openDriver(launch: Exclude<NativeLaunch, AcpLaunch>, transport: Transport, start: SessionStart,
+  session: { meta: Record<string, unknown>; configOptions: Array<{ id: string; value: string }> }): Promise<LiveSession> {
+  const driver = (DRIVERS as Partial<Record<string, WireDriver>>)[launch.kind]
+  if (!driver) throw new Error(`the Bridge has no ${launch.kind} session driver`)
+  return driver.open(launch, transport, start, session)
 }
 
 /**
  * Open a live session on `launch` over the process the Bridge spawned, and wrap it as a `NativeSession`. On
  * failure the process is stopped and its cleanup has run.
  */
-export async function openNativeSession(launch: AcpLaunch, spawned: SpawnResult, options: OpenNativeSessionOptions, signal?: AbortSignal):
+export async function openNativeSession(launch: NativeLaunch, spawned: SpawnResult, options: OpenNativeSessionOptions, signal?: AbortSignal):
   Promise<LiveNativeSession> {
   const native = new LiveNativeSession(launch, spawned, options)
   try {
@@ -217,9 +247,9 @@ interface TurnState {
 export class LiveNativeSession implements NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
   private readonly life: NativeChild
-  private readonly transport: Extract<Transport, { kind: 'stdio' }>
+  private readonly transport: Transport
   private connection: AcpConnection | null = null
-  private live: AcpSession | null = null
+  private live: LiveSession | null = null
   private turnState: TurnState | null = null
   private completedTurns = 0
   /** The update just read was a steer command's reply, not model text. */
@@ -230,19 +260,21 @@ export class LiveNativeSession implements NativeSession {
   private storeTotals: AcpUsage | null = null
   private abortInFlight: Promise<void> | null = null
 
-  constructor(private readonly launch: AcpLaunch, spawned: SpawnResult, private readonly options: OpenNativeSessionOptions) {
+  constructor(private readonly launch: NativeLaunch, spawned: SpawnResult, private readonly options: OpenNativeSessionOptions) {
     this.capabilities = options.capabilities
-    if (launch.usage === 'session-store' && !options.usageSource) {
+    if (launch.kind === 'acp' && launch.usage === 'session-store' && !options.usageSource) {
       throw new Error(`${options.name} reports its usage in its session store, and the Bridge has no reader for it`)
     }
-    this.usageRow = usageRowFor(launch)
+    this.usageRow = launch.kind === 'acp' ? usageRowFor(launch) : options.usageRow ?? null
     this.life = new NativeChild(spawned, {
-      names: { process: `${options.name} acp`, session: `${options.name} native session` },
+      names: { process: `${options.name} ${launch.kind}`, session: `${options.name} native session` },
       onStdout: () => {},
       onEnd: () => { this.connection?.close() },
       cleanup: options.cleanup,
     })
-    this.transport = stdioTransport(spawned, () => { void this.life.terminate().catch(() => {}) })
+    const stop = (): void => { void this.life.terminate().catch(() => {}) }
+    const stdio = stdioTransport(spawned, stop, !options.http)
+    this.transport = options.http ? { kind: 'http', ...options.http, exited: stdio.exited, kill: stop } : stdio
   }
 
   providerSessionId(): string | null { return this.live?.nativeSessionId ?? null }
@@ -253,11 +285,12 @@ export class LiveNativeSession implements NativeSession {
   /** Initialize the agent, then open the session: continue the given one, or create one with its setup. */
   async start(signal?: AbortSignal): Promise<void> {
     const { name, cwd, mcpServers, resumeSessionId, setup, requestTimeoutMs } = this.options
-    const opening = (async () => {
+    const start: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId } : { mode: 'new', cwd }
+    const session = { meta: resumeSessionId ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
+    const launch = this.launch
+    const opening = launch.kind !== 'acp' ? openDriver(launch, this.transport, start, session) : (async () => {
       this.connection = await connectAcp(this.transport, { timeoutMs: requestTimeoutMs })
-      return await this.connection.open(this.launch,
-        resumeSessionId ? { mode: 'resume', cwd, nativeSessionId: resumeSessionId } : { mode: 'new', cwd },
-        { meta: resumeSessionId ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] },
+      return await this.connection.open(launch, start, session,
         {
           mcpServers: mcpServers as unknown as AcpMcpServer[],
           onUpdate: (frame) => {
@@ -275,8 +308,9 @@ export class LiveNativeSession implements NativeSession {
     })
     aborted.catch(() => {})
     try {
-      this.live = await Promise.race([opening, aborted])
-      if (this.options.afterOpen) await Promise.race([this.options.afterOpen(this.live), aborted])
+      const live = await Promise.race([opening, aborted])
+      this.live = live
+      if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
     } catch (error) {
       if (error instanceof BackendError) throw error
       const detail = acpErrorDetail(error)
@@ -286,7 +320,7 @@ export class LiveNativeSession implements NativeSession {
         throw new BackendError(`${name} refused the session's ${asked}: ${detail.slice(0, 300)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
-      throw new BackendError(`${name} acp could not open its session: ${detail.slice(0, 300)}${this.stderrTail()}`, 'upstream')
+      throw new BackendError(`${name} ${launch.kind} could not open its session: ${detail.slice(0, 300)}${this.stderrTail()}`, 'upstream')
     }
   }
 
@@ -348,7 +382,8 @@ export class LiveNativeSession implements NativeSession {
   private decode(record: unknown, total: LiveUsage | undefined): LiveUsage | undefined {
     if (!this.usageRow) return total
     try {
-      const { usage, state } = decodeUsage(this.usageRow, usageCarrier(this.launch, record), this.usage)
+      const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record) : record
+      const { usage, state } = decodeUsage(this.usageRow, carried, this.usage)
       this.usage = state
       if (!usage) return total
       return addUsage(total, {
@@ -375,14 +410,14 @@ export class LiveNativeSession implements NativeSession {
     if (this.life.closed || !live || !state || state.settled) {
       throw new BackendError(`${this.options.name} native session has no running turn to steer`, 'upstream')
     }
-    const command = typeof this.launch.steer === 'object' && 'command' in this.launch.steer
+    const command = this.launch.kind === 'acp' && typeof this.launch.steer === 'object' && 'command' in this.launch.steer
     if (command) state.receipts += 1
     try {
       const { applied } = await live.steer(this.blocks(prompt), operationId ?? '')
       if (!state.settled) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
     } catch (error) {
       if (command) state.receipts = Math.max(0, state.receipts - 1)
-      throw new BackendError(`${this.options.name} acp did not take the steer: ${error instanceof Error ? error.message : String(error)}`, 'upstream')
+      throw new BackendError(`${this.options.name} ${this.launch.kind} did not take the steer: ${error instanceof Error ? error.message : String(error)}`, 'upstream')
     }
   }
 
@@ -397,6 +432,41 @@ export class LiveNativeSession implements NativeSession {
       await live.respond(id, reply)
     } catch (error) {
       throw new BackendError(`${this.options.name} has no pending interaction with this id`, 'capability_denied', error instanceof Error ? error : undefined)
+    }
+  }
+
+  /** Fork the agent's session; the agent opens it from this one's history and this session is unchanged. */
+  async fork(): Promise<{ nativeSessionId: string }> {
+    return await this.control('fork', (live) => live.fork())
+  }
+
+  async compact(): Promise<void> {
+    await this.control('compact', (live) => live.compact())
+  }
+
+  async set(control: NativeSessionControl, value: string): Promise<void> {
+    await this.control(`set ${control}`, (live) => live.set(control, value))
+  }
+
+  /**
+   * One session control between turns. A member the wire cannot serve is refused with the wire's reason, and a
+   * control the agent refused is the request's; neither reached a turn.
+   */
+  private async control<T>(name: string, call: (live: LiveSession) => Promise<T>): Promise<T> {
+    const live = this.live
+    if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
+    if (this.turnState) throw new BackendError(`${this.options.name} native session has a running turn; ${name} waits for it to end`, 'upstream')
+    try {
+      return await call(live)
+    } catch (error) {
+      if (error instanceof UnsupportedOnWire) {
+        throw new BackendError(`${this.options.name} cannot ${name} on its ${this.launch.kind} wire (${error.reason}): ${error.message}`,
+          'capability_denied', undefined, { providerDispatch: 'not_started' })
+      }
+      if (error instanceof ControlRefusedOnWire) {
+        throw new BackendError(`${this.options.name} refused ${name}: ${error.message.slice(0, 300)}`, 'not_configured', undefined, { providerDispatch: 'not_started' })
+      }
+      throw new BackendError(`${this.options.name} ${name} failed: ${acpErrorDetail(error).slice(0, 300)}${this.stderrTail()}`, 'upstream')
     }
   }
 
@@ -434,7 +504,7 @@ export class LiveNativeSession implements NativeSession {
   }): Promise<NativeContextBoundaryProof | null> {
     const sessionId = this.live?.nativeSessionId
     if (this.life.closed || this.turnState || !sessionId || this.completedTurns === 0) return null
-    const revision = `acp:${sessionId}:${this.completedTurns}`
+    const revision = `${this.launch.kind}:${sessionId}:${this.completedTurns}`
     return {
       ...input,
       requestDigest: input.requestDigest as `sha256:${string}`,

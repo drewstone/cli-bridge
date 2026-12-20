@@ -801,6 +801,15 @@ export interface NativeSession {
   respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void>
   /** The runner's commands, asked of this live runner. A session without it is listed by {@link NativeSessionBackend.nativeCommands}. */
   commands?(signal?: AbortSignal): Promise<NativeRunnerCommand[]>
+  /**
+   * Fork the runner's session between turns: the runner opens a new session from this one's history and this
+   * one is unchanged. A wire that cannot fork refuses with a `capability_denied` BackendError naming its reason.
+   */
+  fork?(): Promise<{ nativeSessionId: string }>
+  /** Compact the runner's context between turns; refused as `fork` is where the wire cannot. */
+  compact?(): Promise<void>
+  /** Change the session's model, reasoning effort or permission mode for its next turn; refused as `fork` is. */
+  set?(control: NativeSessionControl, value: string): Promise<void>
   contextBoundary(input: {
     runId: string
     provider: string
@@ -811,6 +820,9 @@ export interface NativeSession {
   }): Promise<NativeContextBoundaryProof | null>
   close(): Promise<void>
 }
+
+/** What {@link NativeSession.set} changes mid-session. */
+export type NativeSessionControl = 'model' | 'effort' | 'mode'
 
 /** One command the runner itself offers. A turn whose text starts with `/name` runs it. */
 export interface NativeRunnerCommand {
