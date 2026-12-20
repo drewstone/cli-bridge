@@ -1,7 +1,7 @@
 /**
  * One harness as a Bridge backend, from its registry launch: a one-shot turn and a retained session both run on
  * the harness's shared wire driver (sdk-cli-runner `wire/<kind>`) through {@link openNativeSession}. The ACP
- * agents (`acpAgentLaunch` below) are each one of these, built from their launch; what only the Bridge prepares for a launch (a credential file, a model-id alias, a usage
+ * agents (`wireAgentLaunch` below) are each one of these, built from their launch; what only the Bridge prepares for a launch (a credential file, a model-id alias, a usage
  * reader outside the wire) is the agent's {@link WireAgentHooks}.
  *
  * The agent answers with the model its own configuration names: the model id is the bare backend name (the
@@ -34,7 +34,7 @@ import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile, type Materia
 import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
 import { versionHealth } from './health.js'
-import { acpHarnesses, type AcpHarnessName } from '../config.js'
+import { wireHarnesses, type WireHarnessName } from '../config.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
 
 /** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
@@ -396,20 +396,26 @@ function storeUsageSource(row: UsageRow): AcpUsageSource {
  */
 const HERMES_ACP_LAUNCH: AcpLaunch = { kind: 'acp', args: ['acp'], steer: { command: '/steer' }, mcp: 'session', usage: 'prompt-result', load: 'load' }
 
-/** Each ACP agent the Bridge serves (config.ts `acpHarnesses`), launched from its registry row. */
-export const acpAgentLaunch = Object.fromEntries(acpHarnesses.map(([name, harness]) =>
-  [name, harness === 'hermes' ? HERMES_ACP_LAUNCH : rowAcpLaunch(harness)])) as Record<AcpHarnessName, AcpLaunch>
+/**
+ * Each wire agent the Bridge serves (config.ts `wireHarnesses`), launched from its registry row's wire of the
+ * kind its entry names.
+ */
+export const wireAgentLaunch = Object.fromEntries(wireHarnesses.map(([name, harness, , wire]) =>
+  [name, harness === 'hermes' ? HERMES_ACP_LAUNCH
+    : wire === 'acp' ? rowAcpLaunch(harness)
+    : rowLaunch((HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[harness]!, wire)])) as Record<WireHarnessName, NativeLaunch>
 
 /**
  * What only the Bridge does for an agent, keyed by backend name: Grok's Cursor key from its owner-only token
  * file, Cursor's model-id prefix and Grok's session controls; and, for a launch whose usage is in the agent's
  * session store, the reader its row's usage row names (DeepSeek Harness, `events.usage`).
  */
-export const acpAgentHooks: Partial<Record<AcpHarnessName, WireAgentHooks>> = {
-  ...Object.fromEntries(acpHarnesses.flatMap(([name, harness]) => {
+export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = {
+  ...Object.fromEntries(wireHarnesses.flatMap(([name, harness]) => {
     const key = (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[harness]?.events.usage
     const row = key ? (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[key] : undefined
-    return acpAgentLaunch[name].usage === 'session-store' && row ? [[name, { usageSource: storeUsageSource(row) }]] : []
+    const launch = wireAgentLaunch[name]
+    return launch.kind === 'acp' && launch.usage === 'session-store' && row ? [[name, { usageSource: storeUsageSource(row) }]] : []
   })),
   grok: {
     credentials: cursorEnvironment,

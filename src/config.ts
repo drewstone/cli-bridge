@@ -10,6 +10,7 @@
 import { JAIL_RO_PATHS_ENV, JAIL_RW_PATHS_ENV, jailFloor, parseJailNetwork, parseJailPathList, parseRelayAllow } from './jail/resolve-spec.js'
 import { defaultChangeLedgerDir } from './change-ledger/recorder.js'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { NativeLaunch } from './backends/live-session-native.js'
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
@@ -26,31 +27,39 @@ export const localHarnesses = [
   ['pi', 'pi', 'pi', ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null],
 ] as const
 
-/** An ACP agent's routing entry: the Bridge's key for it, its harness id, and its registry row's binary. */
-function acpHarness<const Name extends string, const Harness extends keyof typeof HARNESS_ROWS>(name: Name, harness: Harness) {
-  return [name, harness, HARNESS_ROWS[harness].names.binary] as const
+/**
+ * A wire agent's routing entry: the Bridge's key for it, its harness id, its registry row's binary, and the
+ * kind of its row's session wire the Bridge drives.
+ */
+function wireHarness<const Name extends string, const Harness extends keyof typeof HARNESS_ROWS, const Wire extends WireKind>(
+  name: Name, harness: Harness, wire: Wire,
+) {
+  return [name, harness, HARNESS_ROWS[harness].names.binary, wire] as const
 }
+/** A session wire the Bridge opens through the shared clients (backends/live-session-native.ts). */
+type WireKind = NativeLaunch['kind']
 
 /**
- * Agents driven over ACP (WireBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
- * id, default binary (the registry row's). How each one starts and steers is its row's ACP launch
- * (`acpAgentLaunch` in backends/wire-backend.ts).
+ * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
+ * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind. A harness
+ * whose row names a session wire the shared clients speak becomes a backend by one entry here
+ * (`wireAgentLaunch` in backends/wire-backend.ts builds its launch).
  */
-export const acpHarnesses = [
-  acpHarness('hermes', 'hermes'),
-  acpHarness('copilot', 'github-copilot'),
-  acpHarness('qwen', 'qwen-code'),
-  acpHarness('grok', 'grok'),
-  acpHarness('dsh', 'deepseek-harness'),
-  acpHarness('goose', 'goose'),
+export const wireHarnesses = [
+  wireHarness('hermes', 'hermes', 'acp'),
+  wireHarness('copilot', 'github-copilot', 'acp'),
+  wireHarness('qwen', 'qwen-code', 'acp'),
+  wireHarness('grok', 'grok', 'acp'),
+  wireHarness('dsh', 'deepseek-harness', 'acp'),
+  wireHarness('goose', 'goose', 'acp'),
 ] as const
-export type AcpHarnessName = typeof acpHarnesses[number][0]
+export type WireHarnessName = typeof wireHarnesses[number][0]
 
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
  * agent-host, so `cursor` (BRIDGE_BACKENDS and the `cursor/<model>` route) reaches the grok backend.
  */
-export const backendAliases: Readonly<Record<string, AcpHarnessName>> = { cursor: 'grok' }
+export const backendAliases: Readonly<Record<string, WireHarnessName>> = { cursor: 'grok' }
 
 /**
  * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
@@ -72,7 +81,7 @@ export type OneShotHarnessName = typeof oneShotHarnesses[number][0]
  */
 export const localBackends = [
   ...localHarnesses.map(([name, harness]) => ({ name, harness, kind: 'native' as const })),
-  ...acpHarnesses.map(([name, harness]) => ({ name, harness, kind: 'acp' as const })),
+  ...wireHarnesses.map(([name, harness]) => ({ name, harness, kind: 'wire' as const })),
   ...oneShotHarnesses.map(([name, harness]) => ({ name, harness, kind: 'one-shot' as const })),
   { name: 'droid', harness: 'factory-droids', kind: 'droid' },
   { name: 'exo', harness: 'exo', kind: 'exo' },
@@ -83,7 +92,7 @@ export const localBackends = [
 type NativeHarnessConfig = {
   [Key in typeof localHarnesses[number][0] as `${Key}Bin`]: string
 } & { [Key in typeof localHarnesses[number][0] as `${Key}TimeoutMs`]: number }
-type AcpHarnessConfig = { [Key in AcpHarnessName | OneShotHarnessName as `${Key}Bin`]: string }
+type WireHarnessConfig = { [Key in WireHarnessName | OneShotHarnessName as `${Key}Bin`]: string }
 
 /** Operator assertion only; never accepted from a request or exposed as a capability key. */
 export const JAIL_HOST_EGRESS_ENV = 'BRIDGE_JAIL_HOST_EGRESS_ENFORCED'
@@ -107,7 +116,7 @@ export function configuredJailBackend(env: NodeJS.ProcessEnv = process.env): Lin
   throw new Error(`invalid ${JAIL_BACKEND_ENV}: expected bwrap|landlock`)
 }
 
-export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
+export interface Config extends NativeHarnessConfig, WireHarnessConfig {
   host: string
   port: number
   bearer: string | null
@@ -379,7 +388,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],
       [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],
     ])) as NativeHarnessConfig,
-    ...Object.fromEntries([...acpHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as AcpHarnessConfig,
+    ...Object.fromEntries([...wireHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as WireHarnessConfig,
     droidBin: env.DROID_BIN ?? 'droid',
     exoBin: env.EXO_BIN ?? 'exo',
     openclawBin: env.OPENCLAW_BIN ?? 'openclaw',
