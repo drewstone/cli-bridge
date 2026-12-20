@@ -190,8 +190,8 @@ export async function openNativeSession(launch: AcpLaunch, spawned: SpawnResult,
 
 interface TurnState {
   settled: boolean
-  /** Steers sent with an agent command and not yet answered: a chunk without a `messageId` is their receipt. */
-  steering: number
+  /** Replies owed for steers sent as an agent command: the next chunks without a `messageId` are those replies. */
+  receipts: number
 }
 
 export class LiveNativeSession implements NativeSession {
@@ -242,7 +242,9 @@ export class LiveNativeSession implements NativeSession {
           mcpServers: mcpServers as unknown as AcpMcpServer[],
           onUpdate: (frame) => {
             const update = frame.update as Record<string, unknown> | undefined
-            this.receipt = (this.turnState?.steering ?? 0) > 0 && update?.sessionUpdate === 'agent_message_chunk' && update.messageId === undefined
+            const state = this.turnState
+            this.receipt = !!state && state.receipts > 0 && update?.sessionUpdate === 'agent_message_chunk' && update.messageId === undefined
+            if (this.receipt && state) state.receipts -= 1
           },
         })
     })()
@@ -275,7 +277,7 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} native session is closed`, 'upstream')
     if (this.turnState) throw new BackendError(`${this.options.name} native session already has an active turn`, 'upstream')
-    const state: TurnState = { settled: false, steering: 0 }
+    const state: TurnState = { settled: false, receipts: 0 }
     this.turnState = state
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
@@ -350,13 +352,12 @@ export class LiveNativeSession implements NativeSession {
       throw new BackendError(`${this.options.name} native session has no running turn to steer`, 'upstream')
     }
     const command = typeof this.launch.steer === 'object' && 'command' in this.launch.steer
-    if (command) state.steering += 1
+    if (command) state.receipts += 1
     try {
       await live.steer(this.blocks(prompt), operationId ?? '')
     } catch (error) {
+      if (command) state.receipts = Math.max(0, state.receipts - 1)
       throw new BackendError(`${this.options.name} acp did not take the steer: ${error instanceof Error ? error.message : String(error)}`, 'upstream')
-    } finally {
-      if (command) state.steering -= 1
     }
   }
 
