@@ -53,6 +53,8 @@ import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } fro
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import { resolveControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
 import { claudeUserMessage } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import type { EncodedInput } from '@tangle-network/sdk-cli-runner/wire/content'
 import { terminateSpawned } from '../executors/process-tree.js'
@@ -118,7 +120,29 @@ export interface ClaudeNativeUsage {
 const MAX_UPSTREAM_ERROR_DETAIL_CHARS = 512
 export const CLAUDE_ARGV_LIMIT_BYTES = 120 * 1024
 /** What Claude's wire carries itself, from its registry row: images as base64. */
-const CLAUDE_CONTENT = HARNESS_ROWS['claude-code'].content
+const CLAUDE_ROW: HarnessRow = HARNESS_ROWS['claude-code']
+const CLAUDE_CONTENT = CLAUDE_ROW.content
+
+/**
+ * The resolved control arguments, each within the kernel's single-argument limit. A system prompt over it rides
+ * Claude's `-file` form of the same flag; an output schema over it is refused, since Claude has no file form for it.
+ */
+function claudeArgvFit(args: readonly string[], promptFile?: (kind: 'system' | 'append', text: string) => string): string[] {
+  const fitted: string[] = []
+  for (let at = 0; at < args.length; at++) {
+    const flag = args[at]!
+    const value = args[at + 1]
+    const oversized = value !== undefined && Buffer.byteLength(value, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES
+    if (oversized && (flag === '--system-prompt' || flag === '--append-system-prompt')) {
+      if (!promptFile) throw new BackendError('Claude needs a launch directory for large system instructions', 'not_configured')
+      fitted.push(`${flag}-file`, promptFile(flag === '--system-prompt' ? 'system' : 'append', value))
+      at++
+    } else if (oversized) {
+      throw new BackendError(flag === '--json-schema' ? 'Claude findings schema exceeds the argument limit' : `Claude ${flag} exceeds the argument limit`, 'not_configured')
+    } else fitted.push(flag)
+  }
+  return fitted
+}
 
 /** Claude Code computes this amount locally from token prices, not a billing receipt.
  * https://code.claude.com/docs/en/costs#using-the-usage-command */
@@ -695,20 +719,6 @@ export class ClaudeBackend implements Backend {
       : ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
     // Echoes each consumed stdin message with its uuid: the receipt a retained turn reads.
     if (opts?.retained) args.push('--replay-user-messages')
-    const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
-    if (effort) args.push('--effort', effort)
-
-    // Claude accepts one replacement and one addition. Keep each in its native role
-    // even when a large profile exceeds the kernel's single-argument limit.
-    const prompt = (kind: 'system' | 'append', text: string) => {
-      const flag = kind === 'system' ? '--system-prompt' : '--append-system-prompt'
-      if (Buffer.byteLength(text, 'utf8') <= CLAUDE_ARGV_LIMIT_BYTES) args.push(flag, text)
-      else {
-        if (!opts?.promptFile) throw new BackendError('Claude needs a launch directory for large system instructions', 'not_configured')
-        args.push(flag + '-file', opts.promptFile(kind, text))
-      }
-    }
-    if (opts?.profilePrompt?.systemPrompt !== undefined) prompt('system', opts.profilePrompt.systemPrompt)
     const systemMessages = (req.messages ?? [])
       .filter((m) => m.role === 'system')
       .map((m) => contentToText(m.content))
@@ -719,7 +729,27 @@ export class ClaudeBackend implements Backend {
       renderLocalHarnessProfilePreamble(resolveAgentProfile(req, session)),
       wantsJsonObject(req) ? JSON_MODE_DIRECTIVE : null,
     ].filter((value): value is string => Boolean(value))
-    if (systemBlocks.length > 0) prompt('append', systemBlocks.join('\n\n'))
+
+    // Model, effort, system prompt, unattended permission and output schema come from Claude's registry row,
+    // the same resolver the Sandbox uses. The canonical wire id is `<harness>/<provider>/<model>`; anthropic is
+    // claude-code's only provider, so its segment is stripped and any other passes through to fail in the CLI.
+    // The output schema is the same profile field Codex passes to `exec --output-schema`.
+    const modelArg = this.extractModel(req.model)?.replace(/^anthropic\//u, '') ?? null
+    const effort = nativeReasoningControl('claude-code', resolveRequestedReasoningEffort(req, session))
+    const findingsSchema = codexExecOutputSchema(req)
+    const controls = resolveControls(CLAUDE_ROW, opts?.retained ? 'claude-stream' : 'exec', {
+      ...(modelArg ? { model: modelArg } : {}),
+      ...(effort ? { effort } : {}),
+      systemPrompt: {
+        ...(opts?.profilePrompt?.systemPrompt !== undefined ? { replace: opts.profilePrompt.systemPrompt } : {}),
+        ...(systemBlocks.length > 0 ? { append: systemBlocks.join('\n\n') } : {}),
+      },
+      ...(mode === 'byob' && !opts?.retained ? { permissionMode: 'bypass' as const } : {}),
+      ...(findingsSchema !== undefined ? { outputSchema: findingsSchema } : {}),
+    })
+    const refused = controls.refused[0]
+    if (refused) throw new BackendError(`claude-code: ${refused.detail}`, 'capability_denied')
+    args.push(...claudeArgvFit(controls.launch.args, opts?.promptFile))
 
     // MCP wiring — the canonical custom-tool surface. A profile-less request
     // may pass body/header MCP; an exact profile uses `agent_profile.mcp` and
@@ -770,33 +800,10 @@ export class ClaudeBackend implements Backend {
       )
     } else if (opts?.retained) {
       args.push('--permission-prompt-tool', 'stdio')
-    } else if (mode === 'byob') {
-      args.push('--dangerously-skip-permissions')
     }
 
     if (session?.internalId) {
       args.push('--resume', session.internalId)
-    }
-
-    // The canonical wire id is `<harness>/<provider>/<model>` (agent-runtime's
-    // profileBridgeWireModel), and anthropic is claude-code's only provider —
-    // the CLI's --model takes the bare model id, so the provider segment is
-    // stripped here. Any OTHER provider segment passes through untouched and
-    // fails loud in the CLI rather than being silently reinterpreted.
-    const modelArg = this.extractModel(req.model)?.replace(/^anthropic\//u, '') ?? null
-    if (modelArg) {
-      args.push('--model', modelArg)
-    }
-
-    // The same profile field Codex passes to `exec --output-schema`. Claude
-    // Code constrains the turn with `--json-schema`; the inner schema is the
-    // argument, and a prose result stays prose for the analyst to reject.
-    const findingsSchema = codexExecOutputSchema(req)
-    if (findingsSchema !== undefined) {
-      const schemaArg = JSON.stringify(findingsSchema)
-      if (Buffer.byteLength(schemaArg, 'utf8') > CLAUDE_ARGV_LIMIT_BYTES)
-        throw new BackendError('Claude findings schema exceeds the argument limit', 'not_configured')
-      args.push('--json-schema', schemaArg)
     }
 
     return args
