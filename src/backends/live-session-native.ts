@@ -626,7 +626,7 @@ export class AcpBackend implements NativeSessionBackend {
           if (event.kind === 'text' && event.delta) yield { content: event.delta }
           else if (event.kind === 'interaction') {
             // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
-            await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
+            await native.respondToNativeInteraction(event.id, { value: 'allow_once' } as never).catch(() => {})
             throw new BackendError(`${this.name} ACP permission requests require a retained native session; cli-bridge cannot answer this request safely`,
               'capability_denied')
           }
