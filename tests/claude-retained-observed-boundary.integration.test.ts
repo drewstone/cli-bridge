@@ -36,6 +36,9 @@ let line = 0
 const id = (prefix) => prefix + '-' + (++line)
 const system = (subtype, fields) => emit({ type: 'system', subtype, session_id: session, uuid: id('s'), ...fields })
 const finish = (text) => {
+  // Claude streams its text as deltas (--include-partial-messages); the shared driver reads the text from them.
+  emit({ type: 'stream_event', uuid: id('e'), session_id: session, parent_tool_use_id: null,
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
   emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: null, message: { id: id('m'), model: 'claude-sonnet', content: [{ type: 'text', text }] } })
   emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false, usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0 })
 }
@@ -45,7 +48,6 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
   if (message.type !== 'user') return
   const text = String(message.message.content[0].text)
   log('turn ' + JSON.stringify(text))
-  log('raw ' + raw.slice(0, 400))
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'queued' })
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'started' })
   emit({ type: 'user', uuid: id('u'), parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text }] } })
@@ -168,7 +170,7 @@ describe('retained Claude session: a continuation that names the boundary the ru
       const namedBody = await named.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
       expect(named.status, JSON.stringify(namedBody)).toBe(200)
       expect(namedBody.acknowledgement.status).toBe('accepted')
-      expect(namedBody.result?.text, `${JSON.stringify(turnsReceived())} ${JSON.stringify(namedBody).slice(0, 2000)}`).toContain('RAN second')
+      expect(namedBody.result?.text, JSON.stringify(namedBody).slice(0, 2000)).toContain('RAN second')
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
     } finally {
       await call(`/v1/sessions/${id}/close`, {})
@@ -204,7 +206,7 @@ describe('retained Claude session: a continuation that names the boundary the ru
       expect(named.status, JSON.stringify(namedBody)).toBe(200)
       expect(namedBody.acknowledgement.status).toBe('accepted')
       expect(namedBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
-      expect(namedBody.result?.text, `${JSON.stringify(turnsReceived())} ${JSON.stringify(namedBody).slice(0, 2000)}`).toContain('RAN second')
+      expect(namedBody.result?.text, JSON.stringify(namedBody).slice(0, 2000)).toContain('RAN second')
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
       // The refusal in 3 named where the live session was, not the stale record.
       expect(wrongBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
