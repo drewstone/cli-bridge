@@ -25,15 +25,11 @@ import {
 } from '@tangle-network/agent-interface'
 import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
 import {
-  mergePiResponseIdentity,
   piResponseIdentityDelta,
-  piResponseIdentityFromEvent,
-  piUsageReceiptsFromEvent,
   type PiResponseIdentity,
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { Run } from '../../runs/registry.js'
-import { piPermissionPublicTitle, piPermissionTokenFromTitle } from '../../backends/pi-interaction.js'
 import { normalizeClaudeUsage, sanitizeUpstreamErrorDetail, type ClaudeNativeUsage } from '../../backends/claude.js'
 import { CLAUDE_TURN_SETTLED, ClaudeNativeSession } from '../../backends/claude-native-session.js'
 import {
@@ -78,18 +74,12 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. Pi's step is inline below; Claude's is `claudeStep`, opencode's `opencodeStep`,
- * and every shared wire client's (live-session-native.ts) is `liveStep`.
+ * and the failing catch. Claude's step is `claudeStep`, opencode's `opencodeStep`, and every shared wire
+ * client's (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
-  const { native, run, sessionId, prompt, backendName } = input
+  const { native, run, prompt, backendName } = input
   yield { event: { type: 'status', status: 'started' } }
-  const text = new Map<number, string>()
-  const reasoning = new Map<number, string>()
-  const toolParts = new Map<string, Part>()
-  let nextContentIndex = 0
-  let lastTurnFailure: string | null = null
-  let responseIdentity: PiResponseIdentity | undefined
   const answers: Promise<void>[] = []
   const deferAnswer: DeferAnswer = answer => {
     // A response can fail while the stream is paused at a yield. Observe it now,
@@ -97,7 +87,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     void answer.catch(() => {})
     answers.push(answer)
   }
-  const claude = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferAnswer)
+  const step = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferAnswer)
     : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer) : null
   try {
@@ -107,161 +97,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
         yield { event: { type: 'raw', backend: backendName, event: raw } }
         continue
       }
-      if (claude) {
-        for (const translated of claude(event) ?? [{ type: 'raw', backend: backendName, event: raw } satisfies StreamEvent]) yield { event: translated }
-        continue
-      }
-      const type = String(event.type ?? '')
-      const observedIdentity = piResponseIdentityFromEvent(event)
-      if (observedIdentity) {
-        const merged = mergePiResponseIdentity(responseIdentity, observedIdentity)
-        if (merged.model !== responseIdentity?.model || merged.systemFingerprint !== responseIdentity?.systemFingerprint) {
-          // Preserve the same explicit provider observation as the one-shot path.
-          // Configured native models and compatibility routes never enter this projection.
-          yield { event: { type: 'raw', backend: backendName, event: {
-            type: 'raw', data: piResponseIdentityDelta(merged),
-          } } }
-        }
-        responseIdentity = merged
-      }
-      if (type === 'session') {
-        if (typeof event.id === 'string') input.onProviderSessionId(event.id)
-        if (typeof event.id === 'string')
-          yield {
-            event: { type: 'session.updated', sessionId: boundedRuntimeId(event.id), time: { updated: Date.now() } },
-          }
-        continue
-      }
-      if (type === 'agent_start') {
-        yield { event: { type: 'status', status: 'started' } }
-        continue
-      }
-      if (type === 'turn_start') {
-        yield { event: { type: 'status', status: 'processing' } }
-        continue
-      }
-      if (type === 'message_update') {
-        const messageEvent = recordValue(event.assistantMessageEvent)
-        if (!messageEvent) {
-          yield { event: { type: 'raw', backend: backendName, event: raw } }
-          continue
-        }
-        const messageType = String(messageEvent.type ?? '').replace(/-/g, '_')
-        const index = numberValue(messageEvent.contentIndex ?? messageEvent.content_index) ?? nextContentIndex
-        nextContentIndex = Math.max(nextContentIndex, index + 1)
-        const delta = typeof messageEvent.delta === 'string' ? messageEvent.delta : ''
-        if (messageType === 'text_start' || messageType === 'text_delta' || messageType === 'text_end') {
-          const current = `${text.get(index) ?? ''}${messageType === 'text_delta' ? delta : messageType === 'text_start' ? '' : ''}`
-          text.set(index, current)
-          yield {
-            event: textEvent(sessionId, run.id, index, current, messageType === 'text_delta' ? delta : undefined),
-          }
-          continue
-        }
-        if (messageType === 'thinking_start' || messageType === 'thinking_delta' || messageType === 'thinking_end') {
-          const current = `${reasoning.get(index) ?? ''}${messageType === 'thinking_delta' ? delta : ''}`
-          reasoning.set(index, current)
-          yield {
-            event: reasoningEvent(
-              sessionId,
-              run.id,
-              index,
-              current,
-              messageType === 'thinking_delta' ? delta : undefined,
-            ),
-          }
-          continue
-        }
-        if (messageType.includes('toolcall') || messageType.includes('tool_call')) {
-          const tool = toolFromNative(messageEvent)
-          if (tool) {
-            const part = toolPart(sessionId, run.id, tool.id, tool.name, tool.args, 'pending')
-            toolParts.set(tool.id, part)
-            yield { event: { type: 'message.part.updated', part } }
-          }
-          continue
-        }
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'tool_execution_start' || type === 'tool_execution_update' || type === 'tool_execution_end') {
-        const tool = toolFromNative(event)
-        if (tool) {
-          const status =
-            type === 'tool_execution_start'
-              ? 'running'
-              : type === 'tool_execution_end'
-                ? event.isError
-                  ? 'error'
-                  : 'completed'
-                : 'running'
-          const part = toolPart(sessionId, run.id, tool.id, tool.name, tool.args, status, event)
-          toolParts.set(tool.id, part)
-          yield { event: { type: 'message.part.updated', part } }
-        } else yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'extension_ui_request') {
-        const interaction = interactionFromPi(
-          run,
-          event,
-          sessionId,
-          input.providerName,
-          input.environmentId,
-        )
-        if (interaction) {
-          yield { event: admitInteraction(input, interaction, deferAnswer) }
-        } else if (isFireAndForgetUi(event)) {
-          yield { event: { type: 'raw', backend: backendName, event: raw } }
-        } else {
-          yield {
-            event: {
-              type: 'warning',
-              code: 'unsupported_interaction',
-              message: 'Pi emitted an interaction shape cli-bridge cannot answer safely',
-            },
-          }
-        }
-        continue
-      }
-      if (type === 'turn_end') {
-        lastTurnFailure = nativeTurnFailure(event.message)
-        for (const receipt of piUsageReceiptsFromEvent(event)) {
-          yield { event: { type: 'raw', backend: backendName, event: usageEnvironmentEvent(receipt, responseIdentity) } }
-        }
-        yield { event: { type: 'model-processing', phase: 'generating' } }
-        continue
-      }
-      if (type === 'plan' || type === 'plan_submitted') {
-        const plan = recordValue(event.plan)
-        const parsedPlan = durablePlanFromNative(plan)
-        if (parsedPlan) {
-          yield { event: { type: 'plan.submitted', plan: parsedPlan } }
-        } else yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'error' || event.error) {
-        lastTurnFailure = String(event.message ?? recordValue(event.error)?.message ?? 'pi error')
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      if (type === 'agent_end') {
-        // Pi may retry or compact after this low-level boundary. Keep the
-        // provider record, but wait for agent_settled before publishing a
-        // canonical terminal status.
-        yield { event: { type: 'raw', backend: backendName, event: raw } }
-        continue
-      }
-      // A successfully handled Pi prompt never starts an agent run and has
-      // no agent_settled event. Its response completes the admitted HTTP turn.
-      if (type === 'agent_settled' || (
-        type === 'response' && event.command === 'prompt' && event.success === true
-        && recordValue(event.data)?.disposition === 'handled'
-      )) {
-        yield { event: settledStatus(lastTurnFailure) }
-        continue
-      }
-      yield { event: { type: 'raw', backend: backendName, event: raw } }
+      for (const translated of step?.(event) ?? [{ type: 'raw', backend: backendName, event: raw } satisfies StreamEvent]) yield { event: translated }
     }
     await Promise.all(answers)
   } catch (thrown) {
@@ -876,56 +712,6 @@ function toolPart(
   }
 }
 
-function toolFromNative(
-  event: Record<string, unknown>,
-): { id: string; name: string; args: Record<string, unknown> } | null {
-  const nested =
-    recordValue(event.toolCall) ??
-    recordValue(event.tool_call) ??
-    recordValue(event.partial) ??
-    recordValue(event.content) ??
-    event
-  const nestedContent = Array.isArray(nested.content) ? recordValue(nested.content[0]) : null
-  const candidate = nestedContent ?? nested
-  const id = stringValue(
-    event.toolCallId ??
-      event.toolCallID ??
-      event.tool_call_id ??
-      candidate.id ??
-      candidate.callID ??
-      candidate.toolCallId,
-  )
-  const name = stringValue(event.toolName ?? event.tool_name ?? candidate.name ?? candidate.tool)
-  if (!id || !name) return null
-  const rawArgs =
-    event.args ?? event.input ?? event.arguments ?? candidate.args ?? candidate.arguments ?? candidate.input ?? {}
-  if (typeof rawArgs === 'string') {
-    try {
-      const parsed = JSON.parse(rawArgs) as unknown
-      return { id, name, args: recordValue(parsed) ?? { raw: rawArgs } }
-    } catch {
-      return { id, name, args: { raw: rawArgs } }
-    }
-  }
-  return { id, name, args: recordValue(rawArgs) ?? {} }
-}
-
-function interactionFromPi(
-  run: Run,
-  event: Record<string, unknown>,
-  sessionId: string,
-  providerName: string,
-  environmentId: string,
-): { request: InteractionRequest; nativeId: string } | null {
-  const nativeId = stringValue(event.id)
-  const method = stringValue(event.method)
-  if (!nativeId || method !== 'select') return null
-  const title = stringValue(event.title)
-  if (!title || !piPermissionTokenFromTitle(title)) return null
-  return permissionInteraction(run, nativeId, piPermissionPublicTitle(title), stringValue(event.message), sessionId,
-    providerName, environmentId)
-}
-
 /** One provider permission prompt as a canonical interaction bound to this exact run. */
 function permissionInteraction(
   run: Run,
@@ -964,19 +750,6 @@ function boundInteraction(
   const request: InteractionRequest = { ...material, requestDigest: interactionRequestDigest(material) }
   const parsed = InteractionRequestSchema.safeParse(request)
   return parsed.success ? { request: parsed.data, nativeId } : null
-}
-
-function isFireAndForgetUi(event: Record<string, unknown>): boolean {
-  return ['notify', 'setStatus', 'setWidget', 'setTitle', 'set_editor_text'].includes(String(event.method ?? ''))
-}
-
-function nativeTurnFailure(message: unknown): string | null {
-  const value = recordValue(message)
-  if (!value) return null
-  const stopReason = typeof value.stopReason === 'string' ? value.stopReason : undefined
-  const errorMessage = typeof value.errorMessage === 'string' ? value.errorMessage.trim() : ''
-  if (stopReason !== 'error' && errorMessage === '') return null
-  return errorMessage !== '' ? errorMessage : `stopReason=${stopReason ?? 'error'}`
 }
 
 function durablePlanFromNative(value: Record<string, unknown> | null): DurablePlan | null {

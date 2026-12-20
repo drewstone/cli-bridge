@@ -15,7 +15,7 @@ import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interfa
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
 import type { WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
-import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend, NativeSessionControl } from './types.js'
+import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import {
   LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, acpNativeCapabilities, openNativeSession,
@@ -74,8 +74,8 @@ export interface WireBackendOptions {
 const REQUEST_TIMEOUT_CAP_MS = 60_000
 
 /** The registry launch of `row`'s `kind` wire. */
-export function rowLaunch<K extends NativeLaunch['kind']>(row: HarnessRow, kind: K): Extract<NativeLaunch, { kind: K }> {
-  const launch = row.wires.find((wire): wire is Extract<NativeLaunch, { kind: K }> => wire.kind === kind)
+export function rowLaunch<K extends NativeLaunch['kind']>(row: HarnessRow, kind: K): NativeLaunch & { kind: K } {
+  const launch = row.wires.find((wire): wire is NativeLaunch & { kind: K } => wire.kind === kind)
   if (!launch) throw new Error(`the registry row of ${row.names.id} has no ${kind} launch`)
   return launch
 }
@@ -134,15 +134,16 @@ function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined
  * One one-shot turn on a live session, as the chat stream: its text, usage and finish reason. An interaction is
  * refused, since a one-shot turn has no one to answer it. The session is closed when the turn ends.
  */
-export async function* liveChat(native: LiveNativeSession, prompt: string, signal: AbortSignal, name: string, wire: string):
-  AsyncIterable<ChatDelta> {
+export async function* liveChat(native: LiveNativeSession, prompt: string, signal: AbortSignal, name: string, wire: string,
+  turn?: { options?: NativeTurnOptions; inspect?: (event: WireEvent) => void }): AsyncIterable<ChatDelta> {
   try {
     const id = native.providerSessionId()
     if (id) yield { internal_session_id: id }
-    for await (const frame of native.turn(prompt, signal)) {
+    for await (const frame of native.turn(prompt, signal, undefined, turn?.options)) {
       const record = frame as Record<string, unknown>
       if (record.type === LIVE_WIRE_EVENT) {
         const event = record.event as WireEvent
+        turn?.inspect?.(event)
         // Reasoning, plans and tool calls stay off the OpenAI content stream.
         if (event.kind === 'text' && event.delta) yield { content: event.delta }
         else if (event.kind === 'interaction') {

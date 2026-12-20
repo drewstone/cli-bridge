@@ -1,38 +1,21 @@
 /**
  * Prime Agent backend — drives prime-agent (the `@earendil-works` fork of the
- * Pi coding agent, package `@earendil-works/pi-coding-agent`) in `--mode rpc`:
- * JSONL commands on stdin, JSONL responses plus raw agent events on stdout.
+ * Pi coding agent) on H-prime's harness row: `--mode acp`, through the shared
+ * ACP client and the one live-session adapter (live-session-native.ts), for
+ * one-shot turns and retained sessions alike.
  *
  * Model id scheme: `prime/<provider>/<model>` — provider and model are both
  * required so the run binds to an explicit entry in the materialized
  * `models.json` before the CLI starts. There is no ambient default model in an
- * isolated agent dir, so a bare `prime` id has nothing to run.
+ * isolated agent dir, so a bare `prime` id has nothing to run. The model is the
+ * session's `model` config option, `[provider, model]` as JSON; reasoning
+ * effort is the row's `--thinking` flag.
  *
- * Transport choice, verified against the fork's source (v0.7.0 lineage):
- *
- *   - Every non-daemon client mode (print/json/rpc/acp) rides the fork's
- *     background daemon by default (`shouldUseDaemonClient` in main.ts). That
- *     daemon is spawned `detached` + `unref` on a shared per-uid socket
- *     (`$TMPDIR/prime-agent-<uid>/daemon.sock`), outlives the request, and
- *     would carry one session's HOME into every later session on the box.
- *   - `--mode rpc` with `PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND=1`
- *     runs the whole session in an owned worker inside this backend's own
- *     process tree (cli/owned-session-worker.ts): no daemon, and the worker
- *     self-terminates when its IPC channel to the frontend drops, so a
- *     SIGKILLed request cannot orphan it.
- *   - `--daemon-socket <per-run path>` is passed as a fail-closed backstop: if
- *     a future fork release drops the legacy frontend and reaches for a
- *     daemon anyway, that daemon binds a socket private to this run instead of
- *     the shared per-uid one, so cross-session state bleed stays impossible.
- *   - `--mode acp` has no daemon-free path in the fork
- *     (`classifyOwnedSessionWorkerInvocation` recognizes rpc/json/print only),
- *     and ACP's `session/update` stream collapses the tool/usage detail the
- *     rpc stream carries — so ACP is deliberately not used.
- *
- * The rpc stdout stream interleaves `{type:'response',...}` command replies
- * with the same AgentEvent lineage the Pi backend already parses
- * (`message_update` / `turn_end` / `agent_end` / `tool_execution_*`), so event
- * translation is shared with pi.ts rather than forked.
+ * `--daemon-socket <per-run path>` keeps any daemon prime-agent reaches private
+ * to this run instead of the shared per-uid socket, so one session's HOME never
+ * rides into another's. Usage: prime's ACP surface reports none (the row's
+ * `usage` is `session-store`), so a turn's usage is read from the run's own
+ * session files (`primeSessionUsage`).
  *
  * Isolation (fail-closed): prime-agent persists self-modification state
  * (`<agentDir>/harness/harness_state.json`) that rides every future system
@@ -52,8 +35,7 @@
  * fork's `PRIME_*` knobs pass by prefix there, and the apiKey names are
  * declared per spawn as `envPassthroughKeys`.
  *
- * Vision: images in the request ride the rpc `prompt` command's native
- * `images` field (base64 + mimeType) instead of being flattened away.
+ * Vision: images in the request ride the prompt as ACP image blocks.
  *
  * AgentProfile coverage is the SHARED prime agent-dir lowering in
  * `@tangle-network/agent-profile-materialize` — the same implementation
@@ -65,7 +47,7 @@
  * while prime-agent 0.10 (the Rust build) mounts a settings.json `mcpServers`
  * entry in its REPL as `mcp.call_tool(server, tool, args)` (measured on
  * 0.10.3), so this backend writes the request's servers there. This file keeps
- * only what is genuinely transport-specific: the rpc argv/stream contract,
+ * only what is genuinely transport-specific: the argv,
  * host-process isolation (HOME + XDG + per-run daemon socket), MCP settings,
  * and operator credential handling.
  *
@@ -77,9 +59,11 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import {
   assertPrimeModelAgreement,
   matchPrimeKernelDeadMarker,
@@ -120,21 +104,12 @@ import {
 import { contentToText, extractImageAttachments } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
-import { readProcessLines, waitForHarnessExit } from './process-lines.js'
-import { PiNativeSession } from './pi-native-session.js'
-import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { openNativeSession, type AcpUsage, type LiveNativeSession } from './live-session-native.js'
+import { liveChat, rowLaunch } from './wire-backend.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
-import {
-  piAssistantFailure,
-  piFailureKind,
-  PiToolCallTracker,
-  piTokenUsage,
-  piUsageReceiptsFromEvent,
-  recordPiUsageCost,
-  type PiUsageCost,
-} from './pi.js'
+import { piUsageReceiptsFromEvent } from './pi.js'
 
 export interface PrimeBackendOptions {
   bin: string
@@ -434,6 +409,8 @@ function translatePrimeProfileError<T>(run: () => T): T {
 
 /** One prime run, prepared and not yet started (see `PrimeBackend.prepareRun`). */
 interface PreparedPrimeRun {
+  provider: string
+  model: string
   args: string[]
   env: NodeJS.ProcessEnv
   envPassthroughKeys: string[]
@@ -441,8 +418,11 @@ interface PreparedPrimeRun {
   home: ProvisionedPrimeHome
 }
 
-/** Bound on one rpc command's answer (get_state, steer, abort), as for retained Pi. */
-const PRIME_RPC_REQUEST_TIMEOUT_CAP_MS = 30_000
+/** Bound on every ACP request except a prompt (initialize, session/new, session/load, cancel). */
+const PRIME_REQUEST_TIMEOUT_CAP_MS = 30_000
+
+const PRIME_ROW = HARNESS_ROWS.prime
+const PRIME_LAUNCH = rowLaunch(PRIME_ROW, 'acp')
 
 interface ProvisionedPrimeHome {
   home: string
@@ -497,39 +477,17 @@ export class PrimeBackend implements NativeSessionBackend {
   }
 
   /**
-   * One retained `prime-agent --mode rpc` per session, launched exactly like a
-   * one-shot turn (same isolated HOME and agent dir, models.json, MCP settings,
-   * profile flags and env allowlist) but with stdin held open. prime's rpc mode
-   * is Pi's: `prompt`, `steer` (applied after the running tool call), `abort`
-   * and `get_state`, so the Pi session adapter drives it. prime 0.10 ends a
-   * prompt at `agent_end` and emits no `agent_settled`; the adapter settles a
-   * turn once `get_state` reports the session idle after that `agent_end`.
+   * One retained `prime-agent --mode acp` per session (H-prime's row), launched exactly like a one-shot turn:
+   * the same isolated HOME and agent dir, models.json, MCP settings, profile flags and env allowlist.
    */
   async startNativeSession(
     req: ChatRequest,
     session: SessionRecord | null,
     signal?: AbortSignal,
   ): Promise<NativeSession> {
-    this.assertRunnable(req)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const prepared = this.prepareRun(req, session, resolvePromptMessages(req, session, this.name))
-    const spawned = await this.spawnRun(req, prepared, signal)
-    const spawnError = spawned.spawnError?.()
-    if (spawnError || !spawned.child.stdin || !spawned.child.stdout) {
-      await terminateSpawned(spawned)
-      spawned.release()
-      prepared.home.cleanup()
-      throw new BackendError('prime rpc failed to start with stdin and stdout pipes', 'upstream', spawnError)
-    }
-    return new PiNativeSession(spawned, {
-      capabilities: primeNativeCapabilities(),
-      requestTimeoutMs: this.defaultExecutionTimeoutMs > 0
-        ? Math.min(this.defaultExecutionTimeoutMs, PRIME_RPC_REQUEST_TIMEOUT_CAP_MS)
-        : PRIME_RPC_REQUEST_TIMEOUT_CAP_MS,
-      settleWhenIdleAfterAgentEnd: true,
-      cleanup: () => prepared.home.cleanup(),
-    })
+    return this.open(req, session, resolvePromptMessages(req, session, this.name), signal)
   }
 
   async *chat(
@@ -537,270 +495,74 @@ export class PrimeBackend implements NativeSessionBackend {
     session: SessionRecord | null,
     signal: AbortSignal,
   ): AsyncIterable<ChatDelta> {
-    this.assertRunnable(req)
     const promptMessages = resolvePromptMessages(req, session, this.name)
     const promptText = buildPromptText(promptMessages)
     if (!promptText) {
       throw new BackendError('backend prime received no prompt text', 'parse_error')
     }
-    const images = extractImageAttachments(req.messages).map((image) => ({
-      type: 'image' as const,
-      data: image.data.toString('base64'),
-      mimeType: image.mediaType,
-    }))
-    const prepared = this.prepareRun(req, session, promptMessages)
-    const home = prepared.home
-    const spawned = await this.spawnRun(req, prepared)
-    const child = spawned.child
-    const releaseSpawner = spawned.release
-
-    let spawnErrorMessage = ''
-    child.on('error', (err) => { spawnErrorMessage = err.message })
-    const earlySpawnError = spawned.spawnError?.()
-    if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
-
-    const onAbort = (): void => { void terminateSpawned(spawned) }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      if (!child.stdin || !child.stdout) {
-        throw new BackendError('prime subprocess is missing stdio pipes', 'upstream')
-      }
-      // One shot over the rpc channel: state (for the session id), the prompt,
-      // then EOF — stdin end is the fork's own idle-then-exit signal, so the
-      // worker terminates itself after the turn settles.
-      child.stdin.write(`${JSON.stringify({ id: 'bridge-get-state', type: 'get_state' })}\n`)
-      child.stdin.write(`${JSON.stringify({
-        id: 'bridge-prompt',
-        type: 'prompt',
-        message: promptText,
-        ...(images.length > 0 ? { images } : {}),
-      })}\n`)
-      child.stdin.end()
-
-      let internalSessionId: string | undefined
-      const stderr = new BoundedDiagnosticBuffer()
-      let emittedContent = false
-      let emittedToolCall = false
-      let sawError: string | null = null
-      let promptFailure: string | null = null
-      let sawTurnUsage = false
-      // Only the LAST turn decides: the fork auto-retries transient provider
-      // failures and the retry's turn_end supersedes the failed one.
-      let turnFailure: string | null = null
-      // The fork's AssistantMessage carries stopReason ('stop' | 'length' |
-      // 'toolUse' | ...); 'length' is the output-cap cut the CALLER needs to
-      // see — a repair turn that mistakes a cut for a complete reply re-runs
-      // into the same wall. piAssistantFailure reads stopReason for errors
-      // only, so length is captured here.
-      let lengthStop = false
-      let kernelDeadMarker: string | undefined
-      const usageCost: PiUsageCost = { receipts: 0, total: 0, complete: true }
-      const toolCalls = new PiToolCallTracker()
-
-      child.stderr?.on('data', (b) => { stderr.append(b) })
-
-      const progressIntervalMs = Math.max(10, Number(process.env.PRIME_PROGRESS_MS ?? 30_000))
-
-      for await (const next of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
-        if (next.kind === 'progress') {
-          yield { keepalive: { source: 'prime', elapsedMs: next.elapsedMs } }
-          continue
-        }
-
-        const line = next.line
-        if (!line.trim()) continue
-        let ev: Record<string, unknown>
-        try {
-          ev = JSON.parse(line) as Record<string, unknown>
-        } catch {
-          continue
-        }
-
-        const type = String(ev.type ?? '')
-        const assistantEvent = type === 'message_update' ? record(ev.assistantMessageEvent) : undefined
-        const assistantEventType = assistantEvent ? String(assistantEvent.type ?? '') : ''
-
-        // Kernel death: a crashed IPython kernel is never re-provisioned
-        // headlessly, so every later `ipython` call fails with a known marker
-        // and the session is unrecoverable rather than retryable. Scan every
-        // non-prose frame — tool results, errors, turn failures. The model's
-        // own text rides text_delta/thinking_delta and is deliberately
-        // excluded, so an answer that quotes a marker cannot fail the run.
-        if (
-          kernelDeadMarker === undefined
-          && assistantEventType !== 'text_delta'
-          && assistantEventType !== 'thinking_delta'
-        ) {
-          kernelDeadMarker = matchPrimeKernelDeadMarker(line)
-        }
-
-        // Command replies. A failed prompt is the run's failure; any other
-        // failed reply is retained as context for the terminal verdict.
-        if (type === 'response') {
-          const command = String(ev.command ?? '')
-          if (ev.success === false) {
-            const message = typeof ev.error === 'string' && ev.error
-              ? ev.error
-              : `prime rpc ${command || 'command'} failed`
-            if (command === 'prompt') promptFailure = message
-            else if (!sawError) sawError = message
-            continue
-          }
-          if (command === 'get_state' && !internalSessionId) {
-            const data = record(ev.data)
-            const sessionId = data?.sessionId
-            if (typeof sessionId === 'string' && sessionId) {
-              internalSessionId = sessionId
-              yield { internal_session_id: internalSessionId }
-            }
-          }
-          continue
-        }
-
-        if (type === 'error' || ev.error !== undefined) {
-          sawError = String(
-            ev.message
-            ?? record(ev.error)?.message
-            ?? (typeof ev.error === 'string' ? ev.error : undefined)
-            ?? 'prime error',
+    const native = await this.open(req, session, promptMessages, signal)
+    const images = this.imageFiles(req, native.promptDir)
+    yield* liveChat(native.session, promptText, signal, this.name, PRIME_LAUNCH.kind, {
+      options: { images },
+      // A crashed IPython kernel is never re-provisioned headlessly, so every later `ipython` call fails with a
+      // known marker: the session is unrecoverable rather than retryable. The model's own text is not scanned,
+      // so an answer that quotes a marker cannot fail the run.
+      inspect: (event) => {
+        if (event.kind === 'text' || event.kind === 'reasoning') return
+        const marker = matchPrimeKernelDeadMarker(JSON.stringify(event))
+        if (marker !== undefined) {
+          throw new BackendError(
+            `prime IPython kernel died (${JSON.stringify(marker)}) and prime-agent never `
+            + 're-provisions it headlessly; this session is unrecoverable — start a new one',
+            'upstream',
           )
-          continue
         }
+      },
+    })
+  }
 
-        // One usage receipt per model call, emitted immediately: waiting for
-        // agent_end loses completed calls when the outer run is cancelled.
-        if (type === 'turn_end') {
-          turnFailure = piAssistantFailure(ev.message)
-          lengthStop = (ev.message as { stopReason?: unknown } | undefined)?.stopReason === 'length'
-          const receipts = piUsageReceiptsFromEvent(ev)
-          if (receipts.length > 0) sawTurnUsage = true
-          for (const receipt of receipts) {
-            recordPiUsageCost(usageCost, receipt)
-            yield { usage: { ...piTokenUsage(receipt), model_requests: 1, cost_known: false } }
-          }
-          continue
-        }
+  /** The request's images as files in the run's prompt dir, which the jail exposes readable. */
+  private imageFiles(req: ChatRequest, promptDir: string): Array<{ path: string; mediaType: string }> {
+    return extractImageAttachments(req.messages).map((image, index) => {
+      const path = join(promptDir, `image-${index}`)
+      writeFileSync(path, image.data, { mode: 0o600 })
+      return { path, mediaType: image.mediaType }
+    })
+  }
 
-        if (type === 'agent_end') {
-          if (!sawTurnUsage) {
-            for (const receipt of piUsageReceiptsFromEvent(ev)) {
-              recordPiUsageCost(usageCost, receipt)
-              yield { usage: { ...piTokenUsage(receipt), model_requests: 1, cost_known: false } }
-            }
-          }
-          continue
-        }
-
-        if (type === 'message_update') {
-          const ame = assistantEvent
-          if (!ame) continue
-          const ameType = assistantEventType
-          if (ameType === 'text_delta') {
-            const delta = typeof ame.delta === 'string' ? ame.delta : ''
-            if (delta) {
-              emittedContent = true
-              yield { content: delta }
-            }
-          }
-          const toolCall = toolCalls.observe(ame, ameType)
-          if (toolCall) {
-            emittedToolCall = true
-            yield { tool_calls: [toolCall] }
-          }
-          continue
-        }
-
-        const toolCall = toolCalls.observe(ev, type)
-        if (toolCall) {
-          emittedToolCall = true
-          yield { tool_calls: [toolCall] }
-          continue
-        }
-
-        // agent_start / turn_start / message_start / message_end / unknown
-        // additions — drop silently; the stream may gain event types.
-      }
-
-      const { code: exitCode, signal: exitSignal } = await waitForHarnessExit(spawned)
-      signal.removeEventListener('abort', onAbort)
-      releaseSpawner()
-
-      // Prime prices calls from its local model catalog: an estimate, never
-      // provider-billed spend.
-      if (usageCost.receipts > 0 && usageCost.complete) {
-        yield {
-          usage: {
-            estimated_cost: usageCost.total,
-            cost_known: false,
-            cost_provenance: 'catalog-estimate',
-            cost_scope: 'total',
-          },
-        }
-      }
-
-      if (signal.aborted) {
-        yield { finish_reason: 'error' }
-        return
-      }
-
-      kernelDeadMarker ??= matchPrimeKernelDeadMarker(stderr.render(4000))
-
-      // A kernel-dead sighting OUTRANKS every other failure shape: whatever the
-      // turn reported, the session is unrecoverable rather than retryable, and
-      // the caller must be told that rather than left to retry into the same
-      // dead tool (or to burn its whole deadline against a wedged one).
-      if (kernelDeadMarker !== undefined) {
-        throw new BackendError(
-          `prime IPython kernel died (${JSON.stringify(kernelDeadMarker)}) and prime-agent never `
-          + 're-provisions it headlessly; this session is unrecoverable — start a new one',
-          'upstream',
-        )
-      }
-
-      if (spawnErrorMessage) {
-        throw new BackendError(`prime spawn failed: ${spawnErrorMessage}`, 'upstream')
-      }
-
-      if (promptFailure) {
-        throw new BackendError(`prime prompt rejected: ${promptFailure}`, piFailureKind(promptFailure))
-      }
-
-      if (exitCode !== 0) {
-        const retainedStderr = stderr.render()
-        const detail = [sawError, retainedStderr]
-          .filter((part): part is string => Boolean(part))
-          .join('\nstderr:\n')
-          || `exit ${exitCode ?? 'unknown'}`
-        throw new BackendError(
-          describePrimeExit({
-            exitCode,
-            signal: exitSignal,
-            detail,
-            daemonSocketPath: home.daemonSocketPath,
-          }),
-          primeExitFailureKind(sawError, retainedStderr),
-        )
-      }
-
-      // A failed provider call must never complete as success — the fork exits
-      // 0 with the failure only on the assistant message, and any text it did
-      // stream is a truncated answer.
-      if (turnFailure) {
-        throw new BackendError(`prime assistant turn failed: ${turnFailure}`, piFailureKind(turnFailure))
-      }
-
-      if (sawError && !emittedContent && !emittedToolCall) {
-        throw new BackendError(`prime error: ${sawError}`, 'upstream')
-      }
-
-      yield { finish_reason: emittedToolCall ? 'tool_calls' : (lengthStop ? 'length' : 'stop') }
-    } finally {
-      signal.removeEventListener('abort', onAbort)
+  /** Start prime on its ACP wire and open (or load) the session; the run's HOME is released when it closes. */
+  private async open(
+    req: ChatRequest,
+    session: SessionRecord | null,
+    promptMessages: ChatMessage[],
+    signal?: AbortSignal,
+  ): Promise<{ session: LiveNativeSession; promptDir: string }> {
+    this.assertRunnable(req)
+    const prepared = this.prepareRun(req, session, promptMessages)
+    const spawned = await this.spawnRun(req, prepared, signal)
+    const spawnError = spawned.spawnError?.()
+    if (spawnError) {
       await terminateSpawned(spawned)
-      try { releaseSpawner() } catch { /* best effort */ }
-      home.cleanup()
+      spawned.release()
+      prepared.home.cleanup()
+      throw new BackendError(`prime spawn failed: ${spawnError.message}`, 'upstream', spawnError)
     }
+    const home = prepared.home
+    const live = await openNativeSession(PRIME_LAUNCH, spawned, {
+      name: this.name,
+      capabilities: primeNativeCapabilities(),
+      cwd: prepared.runCwd ?? process.cwd(),
+      // MCP servers ride the agent dir's settings.json (prepareRun), where prime-agent mounts them in its REPL.
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      setup: { config: [{ id: 'model', value: JSON.stringify([prepared.provider, prepared.model]) }] },
+      usageSource: () => primeSessionUsage(home),
+      requestTimeoutMs: this.defaultExecutionTimeoutMs > 0
+        ? Math.min(this.defaultExecutionTimeoutMs, PRIME_REQUEST_TIMEOUT_CAP_MS)
+        : PRIME_REQUEST_TIMEOUT_CAP_MS,
+      cleanup: () => home.cleanup(),
+    }, signal)
+    return { session: live, promptDir: home.promptDir }
   }
 
   private assertRunnable(req: ChatRequest): void {
@@ -868,7 +630,8 @@ export class PrimeBackend implements NativeSessionBackend {
         )
       }
     }
-    const args: string[] = ['--mode', 'rpc', '--provider', spec.provider, '--model', spec.model]
+    // The model is the session's `model` config option (`open`); the row's launch carries no model flag.
+    const args: string[] = [...PRIME_LAUNCH.args]
     const requestedReasoningEffort = resolveRequestedReasoningEffort(req, session)
     const thinking = translatePrimeProfileError(() =>
       primeThinkingLevel(requestedReasoningEffort),
@@ -943,15 +706,9 @@ export class PrimeBackend implements NativeSessionBackend {
       }
       args.push('--append-system-prompt', appendPath)
     }
-    if (req.session_id) {
-      args.push('--session-dir', home.sessionArtifactDir)
-      // The artifact dir is exclusive to this bridge session, so `--continue`
-      // deterministically resumes its single most-recent session. The fork
-      // dropped upstream Pi's `--session <id>` flag; resume-by-dir replaces it.
-      if (session?.internalId) args.push('--continue')
-    } else {
-      args.push('--no-session')
-    }
+    // The session dir is the run's own (per bridge session, or ephemeral), so the session files the usage
+    // reader sums are this session's alone; a continued session is loaded by its id over ACP.
+    args.push('--session-dir', home.sessionArtifactDir)
     args.push('--daemon-socket', home.daemonSocketPath)
 
     const runCwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
@@ -979,11 +736,12 @@ export class PrimeBackend implements NativeSessionBackend {
       XDG_CONFIG_HOME: join(home.home, '.config'),
       XDG_CACHE_HOME: join(home.home, '.cache'),
       ...primeAgentDirEnv(home.agentDir),
-      PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND: '1',
       ...home.apiKeyEnv,
       ...(mcp?.env ?? {}),
     }
     return {
+      provider: spec.provider,
+      model: spec.model,
       args,
       env: primeProcessEnvironment(process.env, requestEnv),
       // The host executors re-filter the child env through their own
@@ -1097,67 +855,6 @@ export class PrimeBackend implements NativeSessionBackend {
   }
 }
 
-/**
- * The fork's daemon-launch failures (cli/daemon-launch.ts). Each embeds the
- * daemon log path and its tail, the only place the daemon's own error
- * survives: the daemon is spawned detached with stdio ignored.
- */
-const PRIME_DAEMON_LAUNCH_FAILURE =
-  /Prime Agent daemon exited during startup|Failed to spawn Prime Agent daemon|Timed out waiting for daemon to start/u
-
-/**
- * Classify a non-zero exit from the structured signal when the fork gave one
- * (an rpc error reply or an `error` event), else from the first line of
- * stderr only. The message carries the whole retained stderr, but the daemon
- * log tail it now includes is kilobytes of timestamped, line-numbered text; a
- * `401` inside `04:50:15.401Z` or `chunk.js:4031` must not turn a daemon
- * crash into a never-retried `not_configured`. The first line is where the
- * fork prints a CLI-level auth refusal, the case the stderr scan exists for.
- */
-export function primeExitFailureKind(
-  sawError: string | null | undefined,
-  retainedStderr: string,
-): 'not_configured' | 'upstream' {
-  if (sawError) return piFailureKind(sawError)
-  const firstLine = retainedStderr.split('\n').find((line) => line.trim() !== '') ?? ''
-  return piFailureKind(firstLine.slice(0, 300))
-}
-
-/**
- * Render a non-zero prime-agent exit with what an operator needs to act
- * without rebuilding the bridge's environment by hand: the exit status (or
- * the terminating signal) and the retained stderr in full. The diagnostic
- * buffer already bounds memory (head + tail, omissions marked), so nothing
- * here clips it again — a 300-byte clip is what hid the daemon log tail and
- * exit code behind `[... clipped ...]` in cli-bridge#194.
- *
- * A daemon-launch failure gets one more line: this backend asks for the
- * owned-worker frontend precisely so no daemon is reached, and the pinned fork
- * (be9e2fa0) honors that for `--mode rpc`, so reaching the daemon means either
- * the build behind PRIME_BIN ignores the request or something between the
- * bridge and the fork dropped the variable (a wrapper script, an env filter —
- * the host sanitizer did exactly that before cli-bridge#194).
- */
-export function describePrimeExit(input: {
-  exitCode: number | null
-  signal: NodeJS.Signals | null | undefined
-  detail: string
-  daemonSocketPath: string
-}): string {
-  const status = input.exitCode ?? (input.signal ? `signal ${input.signal}` : 'unknown')
-  const lines = [`prime exit ${status}: ${input.detail}`]
-  if (PRIME_DAEMON_LAUNCH_FAILURE.test(input.detail)) {
-    lines.push(
-      `[bridge] prime-agent reached its background daemon (socket ${input.daemonSocketPath}) although the bridge `
-      + 'requested the owned-worker frontend (PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND=1): either the build '
-      + 'behind PRIME_BIN ignores that frontend for --mode rpc (fork be9e2fa0 honors it) or a PRIME_BIN wrapper or env '
-      + 'filter between the bridge and the fork dropped the variable; the daemon\'s own error is in the daemon log '
-      + 'named above',
-    )
-  }
-  return lines.join('\n')
-}
-
 /** Preserve a single user task exactly; serialize only genuine multi-message input. */
 function buildPromptText(messages: ChatMessage[]): string {
   const parts = messages.flatMap((message) => {
@@ -1174,8 +871,43 @@ function buildPromptText(messages: ChatMessage[]): string {
     .join('\n\n')
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined
+/**
+ * The running token totals of one run's prime session, from its session files: prime-agent's ACP surface reports
+ * no usage, and writes each model call's usage on that call's assistant message row. The session dir is the run's
+ * own, so its root files are this session's; a subagent's calls are in `session-artifacts/<root id>/` below the
+ * agent dir (or beside the session dir), however deep, and in no root file.
+ */
+async function primeSessionUsage(home: ProvisionedPrimeHome): Promise<AcpUsage | undefined> {
+  const totals: Required<AcpUsage> = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 }
+  let calls = 0
+  const entries = async (dir: string) => readdir(dir, { withFileTypes: true }).catch(() => [])
+  const scan = async (file: string): Promise<void> => {
+    for (const line of (await readFile(file, 'utf8').catch(() => '')).split('\n')) {
+      let row: { type?: unknown; message?: { role?: unknown } } | undefined
+      try { row = JSON.parse(line) as typeof row } catch { continue }
+      if (row?.type !== 'message' || row.message?.role !== 'assistant') continue
+      for (const receipt of piUsageReceiptsFromEvent({ message: row.message })) {
+        calls += 1
+        totals.inputTokens += receipt.input ?? 0
+        totals.outputTokens += receipt.output ?? 0
+        totals.thoughtTokens += receipt.reasoning ?? 0
+        totals.cachedReadTokens += receipt.cacheRead ?? 0
+        totals.cachedWriteTokens += receipt.cacheWrite ?? 0
+      }
+    }
+  }
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    for (const entry of await entries(dir)) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && depth < 16) await walk(path, depth + 1)
+      else if (entry.isFile() && entry.name.endsWith('.jsonl')) await scan(path)
+    }
+  }
+  const artifactRoots = new Set([resolve(home.agentDir, 'session-artifacts'), resolve(home.sessionArtifactDir, '..', 'session-artifacts')])
+  for (const entry of await entries(home.sessionArtifactDir)) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+    await scan(join(home.sessionArtifactDir, entry.name))
+    for (const root of artifactRoots) await walk(join(root, entry.name.slice(0, -'.jsonl'.length)), 0)
+  }
+  return calls > 0 ? totals : undefined
 }

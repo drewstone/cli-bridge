@@ -192,10 +192,10 @@ export class ExoBackend implements NativeSessionBackend {
       throw error
     }
     const spawnError = spawned.spawnError?.()
-    let baseUrl: string
+    let serviceUrl: string
     try {
       if (spawnError || !spawned.child.stdout) throw spawnError ?? new Error('exo failed to start with a stdout pipe')
-      baseUrl = await listening(spawned.child)
+      serviceUrl = await listening(spawned.child)
     } catch (error) {
       const failed = spawned
       await terminateSpawned(failed).finally(() => failed.release())
@@ -208,7 +208,7 @@ export class ExoBackend implements NativeSessionBackend {
       cwd,
       mcpServers: [],
       resumeSessionId: session?.internalId || null,
-      http: { baseUrl },
+      http: { baseUrl: serviceUrl },
       ...(EXO_USAGE ? { usageRow: EXO_USAGE } : {}),
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, REQUEST_TIMEOUT_CAP_MS) : REQUEST_TIMEOUT_CAP_MS,
       cleanup,

@@ -53,6 +53,7 @@ import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agen
 import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
 import { acpNativeCapabilities, openNativeSession } from './live-session-native.js'
 import { rowLaunch } from './wire-backend.js'
+import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { hostRequestJail } from '../jail/host-request.js'
 
 export interface CodexBackendOptions {
@@ -230,7 +231,8 @@ export class CodexBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return acpNativeCapabilities(this.name, {}, CODEX_ROW)
+    // The session's wire and interactions from the row; Codex lowers an agent profile itself (provisionProfileWorkspace).
+    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW), profile: genericCliBridgeCapabilities(this.name).profile }
   }
 
   /**

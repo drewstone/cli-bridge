@@ -52,6 +52,9 @@ export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
 /** The Bridge-made frame that ends a turn: `{ stopReason, usage?, error? }`. */
 export const LIVE_TURN_SETTLED = 'cli-bridge.live.turn_settled'
 
+/** An interaction reply's answers, as agent-interface types them. */
+type ReplyData = NonNullable<Extract<InteractionResponse, { outcome: 'accepted' }>['data']>
+
 /** Grants that outlive the one request. */
 const SESSION_GRANTS = new Set(['allow_session', 'allow_always'])
 
@@ -452,9 +455,11 @@ export class LiveNativeSession implements NativeSession {
       throw new BackendError(`${this.options.name} cannot allow a tool for the session: its wire grants that permanently (agent-container #28852)`,
         'capability_denied')
     }
-    const feedback = typeof response.feedback === 'string' ? { data: { feedback: response.feedback } } : {}
-    const reply: InteractionResponse = response.cancelled === true ? { id, outcome: feedback.data ? 'declined' : 'cancelled', ...feedback }
-      : response.answers && typeof response.answers === 'object' ? { id, outcome: 'accepted', data: response.answers as Record<string, unknown> }
+    const feedback = typeof response.feedback === 'string' ? response.feedback : undefined
+    // A refusal that carries the caller's reason declines with it (a plan sent back); a bare one cancels.
+    const reply: InteractionResponse = response.cancelled === true
+      ? feedback !== undefined ? { id, outcome: 'declined', data: { feedback } } : { id, outcome: 'cancelled' }
+      : response.answers && typeof response.answers === 'object' ? { id, outcome: 'accepted', data: response.answers as ReplyData }
       // ACP's answer has no session scope the Bridge offers: only allow-once accepts there, as before.
       : grant === 'allow_once' || (grant && SESSION_GRANTS.has(grant) && this.launch.kind !== 'acp') ? { id, outcome: 'accepted', data: { grant } }
       : response.confirmed === true ? { id, outcome: 'accepted' }
