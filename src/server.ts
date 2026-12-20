@@ -26,7 +26,9 @@ import { BackendRegistry } from './backends/registry.js'
 import { createLocalBackend } from './backends/local.js'
 import { ClaudishBackend } from './backends/claudish.js'
 import { CodexBackend } from './backends/codex.js'
-import { WireBackend, acpAgentHooks, acpAgentLaunch } from './backends/wire-backend.js'
+import { WireBackend, wireAgentHooks, wireAgentLaunch } from './backends/wire-backend.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { OneShotBackend } from './backends/one-shot.js'
 import { DroidBackend } from './backends/droid.js'
 import { ExoBackend } from './backends/exo.js'
@@ -209,9 +211,12 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       // The backends whose retained session resolves its own jail.
       const retained = ['pi', 'opencode', 'kimi', 'codex', 'gemini'].includes(name)
       registry.register(createLocalBackend(config, name, { stateDir: join(config.dataDir, name), ...(retained ? { jailEnv } : {}) }))
-    } else if (kind === 'acp') {
-      const hooks = acpAgentHooks[name]
-      registry.register(new WireBackend({ launch: acpAgentLaunch[name], ...(hooks ? { hooks } : {}), name: harness, alias: name,
+    } else if (kind === 'wire') {
+      const hooks = wireAgentHooks[name]
+      const launch = wireAgentLaunch[name]
+      // A non-ACP wire reads its usage with its row's decoder; an ACP agent offers ACP's permission request alone.
+      const row = launch.kind === 'acp' ? {} : { row: HARNESS_ROWS[harness] as HarnessRow }
+      registry.register(new WireBackend({ launch, ...row, ...(hooks ? { hooks } : {}), name: harness, alias: name,
         bin: config[`${name}Bin`], timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'one-shot') {
       registry.register(new OneShotBackend({ name: harness, alias: name, bin: config[`${name}Bin`], agent: oneShotAgents[name],

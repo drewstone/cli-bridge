@@ -36,7 +36,7 @@ import { resolveAgentProfile } from './profile-support.js'
  *
  *  - grok 2.0.13 (the agent Cursor's CLI now runs): `session/new` `_meta`
  *    `systemPromptOverride` replaces its system prompt and `_meta.rules` is
- *    appended to it; a resumed session keeps both (`acpAgentHooks` in backends/live-session-native.ts).
+ *    appended to it; a resumed session keeps both (`wireAgentHooks` in backends/wire-backend.ts).
  *
  * Everything else is `null` on both intents, INCLUDING the backends whose
  * prompt path is a `role: 'system'` message. That message is flattened into

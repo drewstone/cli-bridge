@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { expect, test } from 'vitest'
-import { WireBackend, acpAgentLaunch } from '../src/backends/wire-backend.js'
+import { WireBackend, wireAgentLaunch } from '../src/backends/wire-backend.js'
 import { BackendRegistry } from '../src/backends/registry.js'
 import { hostExecutorSnapshot, hostSpawner } from '../src/executors/host.js'
 import { mountHealth } from '../src/routes/health.js'
@@ -48,7 +48,7 @@ const wait = setInterval(() => { if (!fs.existsSync(${JSON.stringify(hold)})) { 
 `, { mode: 0o755 })
   }
   const registry = new BackendRegistry()
-  bins.forEach((bin, i) => registry.register(new WireBackend({ launch: acpAgentLaunch.hermes, name: `failing-${i}`, bin, timeoutMs: 2000, spawner: hostSpawner })))
+  bins.forEach((bin, i) => registry.register(new WireBackend({ launch: wireAgentLaunch.hermes, name: `failing-${i}`, bin, timeoutMs: 2000, spawner: hostSpawner })))
   const app = new Hono()
   mountHealth(app, { registry })
   const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 })
@@ -110,7 +110,7 @@ setInterval(() => {}, 1000)
     ? (await readFile(pids, 'utf8')).split('\n').filter(Boolean).map(Number)
     : []
   const registry = new BackendRegistry()
-  registry.register(new WireBackend({ launch: acpAgentLaunch.hermes, name: 'wedged', bin, timeoutMs: 2000, spawner: hostSpawner }))
+  registry.register(new WireBackend({ launch: wireAgentLaunch.hermes, name: 'wedged', bin, timeoutMs: 2000, spawner: hostSpawner }))
   const app = new Hono()
   // cacheMs 0: every request is past the TTL and probes.
   mountHealth(app, { registry }, { cacheMs: 0, probeTimeoutMs: 1000 })
