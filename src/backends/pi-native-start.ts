@@ -158,7 +158,9 @@ export async function startPiNativeSession(
     phaseStarted = performance.now()
   }
 
-  const cleanupOwnedFiles = async (): Promise<void> => {
+  // Once: a failed open has the adapter run it, and the failure path below runs it again.
+  let cleaned: Promise<void> | undefined
+  const cleanupOwnedFiles = (): Promise<void> => cleaned ??= (async () => {
     const failures: unknown[] = []
     try { mcpMounted?.cleanup() } catch (error) { failures.push(error) }
     try { provisioned?.cleanup() } catch (error) { failures.push(error) }
@@ -166,7 +168,7 @@ export async function startPiNativeSession(
     try { interactionRoot?.cleanup() } catch (error) { failures.push(error) }
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'pi native session file cleanup failed')
-  }
+  })()
 
   try {
     interactionRoot = createPrivateTemporaryRoot(tmpdir(), '.cli-bridge-pi-rpc-')
