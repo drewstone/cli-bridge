@@ -277,6 +277,10 @@ export class GeminiBackend implements NativeSessionBackend {
       let incremental = false
       const tools = new Map<string, string>()
       let nativeSessionId: string | undefined
+      // Gemini CLI 0.71.1 saves a session only once its model answers: a turn whose first model call is refused
+      // leaves none, and `--resume` of its id exits 42 ("No previous sessions found"). So the id is kept from the
+      // first answer on, and a turn refused before one leaves the Bridge session free to start a new one.
+      let sessionKept = false
       let nativeUsage: ChatDelta['usage']
       let nativeProtocol = false
       let terminalResult = false
@@ -300,9 +304,14 @@ export class GeminiBackend implements NativeSessionBackend {
                 throw new BackendError('gemini resumed a different native session', 'upstream')
               }
               nativeSessionId = parsed.session_id
-              yield { internal_session_id: nativeSessionId }
             }
             continue
+          }
+          const answered = (type === 'message' && parsed.role === 'assistant') || type === 'tool_use' || type === 'tool_result'
+            || (type === 'result' && !parsed.error && (parsed.status === undefined || parsed.status === 'success'))
+          if (answered && nativeSessionId && !sessionKept) {
+            sessionKept = true
+            yield { internal_session_id: nativeSessionId }
           }
           if (type === 'message' && parsed.role !== 'assistant') continue
           if (type === 'result') {
@@ -361,7 +370,9 @@ export class GeminiBackend implements NativeSessionBackend {
         yield { finish_reason: 'error' }
         return
       }
-      await assertSuccessfulHarnessExit(spawned, 'gemini', () => stderr.render())
+      // A failed turn's cause is the error its result event states (an API refusal exits with the HTTP status
+      // mod 256: 403 is exit 147); its stderr opens with startup notices longer than a relayed failure.
+      await assertSuccessfulHarnessExit(spawned, 'gemini', () => sawError ?? stderr.render())
       if (sawError) throw new BackendError(`gemini: ${sawError}`, 'upstream')
       if (nativeProtocol && !terminalResult) {
         throw new BackendError('gemini stream ended without a terminal result', 'upstream')
