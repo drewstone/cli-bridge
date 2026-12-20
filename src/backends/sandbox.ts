@@ -27,7 +27,7 @@ import type { Backend, ChatDelta, ChatRequest, BackendHealth } from './types.js'
 import { BackendError } from './types.js'
 import type { SessionRecord } from '../sessions/store.js'
 import type { AgentProfile } from '@tangle-network/agent-interface'
-import { contentToText } from './content.js'
+import { flattenMessages } from './content.js'
 
 export interface SandboxBackendOptions {
   /** Tangle sandbox-api base URL, e.g. `https://sandbox.tangle.tools`. */
@@ -87,7 +87,7 @@ export class SandboxBackend implements Backend {
     // OpenAI-compat surface. The taskId is stable for the session so
     // sandbox-api can reuse the warm sandbox across follow-up turns.
     const taskId = session?.internalId ?? `chat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-    const message = flattenPrompt(req.messages)
+    const message = flattenMessages(req.messages)
 
     // Backend type: caller can override via metadata (set by the
     // execution-router when delegating from another harness). Defaults
@@ -226,11 +226,6 @@ export class SandboxBackend implements Backend {
     }
     return profile
   }
-}
-
-function flattenPrompt(messages: ChatRequest['messages']): string {
-  if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-  return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
 }
 
 interface SSEEvent {
