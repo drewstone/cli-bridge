@@ -95,7 +95,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       }, signal)
       return Object.assign(native, {
         ...(capture && { captureTurn: capture.bind(native) }),
-        ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
+        ...(opened.slot ? { executorSlot: opened.slot } : {}),
         // A later turn reuses this process, so it re-presents the launch that was admitted.
         async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
           await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)
