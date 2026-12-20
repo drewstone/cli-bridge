@@ -30,18 +30,14 @@ import {
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { Run } from '../../runs/registry.js'
-import { normalizeClaudeUsage, sanitizeUpstreamErrorDetail, type ClaudeNativeUsage } from '../../backends/claude.js'
-import { CLAUDE_TURN_SETTLED, ClaudeNativeSession } from '../../backends/claude-native-session.js'
-import {
-  CLAUDE_PLAN_ANSWER_SPEC, CLAUDE_PLAN_TOOL, CLAUDE_QUESTION_TOOL, PLAN_FEEDBACK_FIELD, claudeQuestionAnswerSpec, claudeQuestions,
-} from '../../backends/claude-interactions.js'
+import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
+import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
 import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
-import { ClaudeChildTasks } from './claude-child-tasks.js'
 
 export interface NativeTurnInput {
   native: NativeSession
@@ -74,8 +70,8 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. Claude's step is `claudeStep`, opencode's `opencodeStep`, and every shared wire
- * client's (live-session-native.ts) is `liveStep`.
+ * and the failing catch. opencode's step is `opencodeStep`, and every shared wire client's
+ * (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
   const { native, run, prompt, backendName } = input
@@ -87,8 +83,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     void answer.catch(() => {})
     answers.push(answer)
   }
-  const step = native instanceof ClaudeNativeSession ? claudeStep(input, native, deferAnswer)
-    : native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
+  const step = native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
     : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
@@ -164,134 +159,6 @@ function settledStatus(failure: string | null): StreamEvent {
   return { type: 'status', status: failure ? 'failed' : 'completed', ...(failure ? { detail: failure } : {}) }
 }
 
-/** Per process: Claude's `total_cost_usd` is cumulative per process, so each `result` sends only its increase. */
-const claudeCostTotals = new WeakMap<ClaudeNativeSession, number>()
-const claudeChildTasks = new WeakMap<ClaudeNativeSession, ClaudeChildTasks>()
-
-/**
- * Claude's step: one stream-json line to canonical events, or null to keep it
- * as `raw`. Claude prints whole content blocks, so each text block is one
- * part. The first failure sticks, as in one-shot.
- */
-function claudeStep(
-  input: NativeTurnInput,
-  native: ClaudeNativeSession,
-  deferAnswer: DeferAnswer,
-): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  const models = new Set<string>()
-  let nextContentIndex = 0
-  let failure: string | null = null
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const children = claudeChildTasks.get(native) ?? new ClaudeChildTasks()
-  claudeChildTasks.set(native, children)
-  return (event) => {
-    const type = String(event.type ?? '')
-    const out: StreamEvent[] = []
-    if (type === 'system' && event.subtype !== 'init') {
-      const child = children.update(event, backendName, boundedRuntimeId)
-      return child ? [child] : null
-    }
-    // A subagent's own messages stay raw: its tool calls and text are not the run's.
-    if ((type === 'assistant' || type === 'user') && children.ownsMessage(event)) return null
-    if (type === 'system' && event.subtype === 'init') {
-      const id = stringValue(event.session_id)
-      if (id) {
-        input.onProviderSessionId(id)
-        out.push({ type: 'session.updated', sessionId: boundedRuntimeId(id), time: { updated: Date.now() } })
-      }
-      out.push({ type: 'status', status: 'processing' })
-      return out
-    }
-    if (type === 'assistant') {
-      const message = recordValue(event.message)
-      const model = stringValue(message?.model)
-      const observation = `${String(message?.id)}:${model}`
-      // Served model identity, reported as one-shot and Pi report it.
-      if (event.isApiErrorMessage !== true && model && model !== '<synthetic>' && !models.has(observation)) {
-        models.add(observation)
-        out.push(raw({ type: 'raw', data: { model, provider_models: [model] } }))
-      }
-      let unrecognised = false
-      for (const item of message && Array.isArray(message.content) ? message.content : []) {
-        const block = recordValue(item)
-        const text = stringValue(block?.text)
-        const thinking = stringValue(block?.thinking)
-        const id = stringValue(block?.id)
-        const name = stringValue(block?.name)
-        if (block?.type === 'text' && text) {
-          if (event.isApiErrorMessage === true) failure ??= sanitizeUpstreamErrorDetail(text)
-          out.push(textEvent(sessionId, run.id, nextContentIndex++, text, text))
-        } else if (block?.type === 'thinking' && thinking) {
-          out.push(reasoningEvent(sessionId, run.id, nextContentIndex++, thinking, thinking))
-        } else if (block?.type === 'tool_use' && id && name) {
-          const args = recordValue(block.input) ?? {}
-          tools.set(id, { name, args })
-          out.push({ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, name, args, 'pending') })
-        } else if (block?.type !== 'thinking') unrecognised = true
-      }
-      // Blocks with no canonical form (redacted thinking, server tools) keep the whole line as raw.
-      if (unrecognised) out.push(raw(event))
-      return out
-    }
-    if (type === 'user') {
-      const message = recordValue(event.message)
-      for (const item of message && Array.isArray(message.content) ? message.content : []) {
-        const block = recordValue(item)
-        const id = block?.type === 'tool_result' ? stringValue(block.tool_use_id) : null
-        const tool = id ? tools.get(id) : undefined
-        if (!block || !id || !tool) continue
-        const failed = block.is_error === true
-        const outcome = failed
-          ? { error: typeof block.content === 'string' ? block.content : JSON.stringify(block.content), result: block.content }
-          : { result: block.content }
-        out.push({ type: 'message.part.updated',
-          part: toolPart(sessionId, run.id, id, tool.name, tool.args, failed ? 'error' : 'completed', outcome) })
-      }
-      // The prompt and steer echoes stay raw: they are the consumption receipts.
-      return out.length > 0 ? out : null
-    }
-    if (type === 'control_request') {
-      const request = recordValue(event.request)
-      const nativeId = stringValue(event.request_id)
-      if (request?.subtype !== 'can_use_tool' || !nativeId) return null
-      const interaction = interactionFromClaude(run, request, nativeId, sessionId, input.providerName, input.environmentId)
-      if (interaction) {
-        const admitted = admitInteraction(input, interaction, deferAnswer)
-        return interaction.plan ? [{ type: 'plan.submitted', plan: interaction.plan }, admitted] : [admitted]
-      }
-      // Claude waits on every permission request; one the bridge cannot publish is refused.
-      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-      return [{ type: 'warning', code: 'unsupported_interaction', message: 'Claude emitted a permission request cli-bridge cannot publish' }]
-    }
-    if (type === 'error') {
-      failure ??= sanitizeUpstreamErrorDetail(stringValue(recordValue(event.error)?.message) ?? stringValue(event.message) ?? undefined)
-      return null
-    }
-    if (type === 'result') {
-      const total = typeof event.total_cost_usd === 'number' && Number.isFinite(event.total_cost_usd) ? event.total_cost_usd : undefined
-      const previous = claudeCostTotals.get(native) ?? 0
-      if (total !== undefined) claudeCostTotals.set(native, Math.max(total, previous))
-      const usage = claudeUsageEvent(event, total === undefined || total < previous ? undefined : total - previous)
-      if (event.is_error === true || event.subtype !== 'success')
-        failure ??= sanitizeUpstreamErrorDetail(stringValue(event.result) ?? `result ${String(event.subtype ?? 'error')}`)
-      if (usage) out.push(raw(usage))
-      if (native.outputSchemaDigest !== undefined && failure === null) {
-        const receipt = agentStructuredOutputReceiptSchema.safeParse({
-          schemaDigest: native.outputSchemaDigest,
-          value: event.structured_output,
-        })
-        if (!receipt.success) failure = 'Claude completed without the required native structured output'
-        else out.push(raw({ type: 'structured_output', data: receipt.data }))
-      }
-      return [...out, raw(event)]
-    }
-    if (type === CLAUDE_TURN_SETTLED) return [settledStatus(failure)]
-    return null
-  }
-}
-
 /**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
@@ -311,16 +178,20 @@ function liveStep(
   return (frame) => {
     const type = String(frame.type ?? '')
     if (type === LIVE_TURN_SETTLED) {
-      const failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
+      let failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
         : frame.stopReason === 'refusal' ? 'the agent refused the prompt' : null
       const usage = recordValue(frame.usage)
       const read = (key: string) => numberValue(usage?.[key]) ?? undefined
       const counted = usage && [read('input'), read('output')].some((count) => count !== undefined && count > 0)
-      return [
-        ...(counted ? [raw(usageEnvironmentEvent({ input: read('input'), output: read('output'), reasoning: read('reasoning'),
-          cacheRead: read('cacheRead'), cacheWrite: read('cacheWrite') }, undefined))] : []),
-        settledStatus(failure),
-      ]
+      const out: StreamEvent[] = counted ? [raw(usageEnvironmentEvent({ input: read('input'), output: read('output'), reasoning: read('reasoning'),
+        cacheRead: read('cacheRead'), cacheWrite: read('cacheWrite') }, undefined))] : []
+      // A session launched with an output schema owes a structured value at every successful turn's end.
+      if (native.outputSchemaDigest !== undefined && failure === null) {
+        const receipt = agentStructuredOutputReceiptSchema.safeParse({ schemaDigest: native.outputSchemaDigest, value: frame.structured })
+        if (!receipt.success) failure = `${input.backendName} completed without the required native structured output`
+        else out.push(raw({ type: 'structured_output', data: receipt.data }))
+      }
+      return [...out, settledStatus(failure)]
     }
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}
@@ -357,7 +228,8 @@ function liveStep(
           return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
         }
       }
-      const call = recordValue(payload.toolCall) ?? {}
+      // An ACP request names its tool call; a stream wire's (Claude's) names the tool and its input.
+      const call = recordValue(payload.toolCall) ?? { title: payload.toolName, rawInput: payload.input }
       if (!form && event.ask !== 'question') {
         const title = (stringValue(call.title) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
         const body = call.rawInput === undefined ? null : JSON.stringify(call.rawInput).slice(0, 4_000)
@@ -560,70 +432,7 @@ function opencodeStep(
   }
 }
 
-function interactionFromClaude(
-  run: Run,
-  request: Record<string, unknown>,
-  nativeId: string,
-  sessionId: string,
-  providerName: string,
-  environmentId: string,
-): { request: InteractionRequest; nativeId: string; plan?: DurablePlan } | null {
-  const tool = (stringValue(request.display_name) ?? stringValue(request.tool_name) ?? 'tool')
-    .replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 120) || 'tool'
-  const input = recordValue(request.input)
-  const bind = (form: InteractionForm) => boundInteraction(run, nativeId, form, sessionId, providerName, environmentId)
-  if (request.tool_name === CLAUDE_QUESTION_TOOL) {
-    const questions = claudeQuestions(input ?? undefined)
-    return questions && bind({
-      kind: 'question',
-      title: (questions[0]?.header ?? 'Question').slice(0, 120),
-      body: questions.map((item) => item.question).join('\n').slice(0, 4_000),
-      answerSpec: claudeQuestionAnswerSpec(questions),
-    })
-  }
-  if (request.tool_name === CLAUDE_PLAN_TOOL) {
-    const text = (stringValue(input?.plan) ?? '').trim().slice(0, 16_000)
-    const bound = bind({ kind: 'plan', title: 'Plan', body: text || 'Claude finished planning and asks to proceed.', answerSpec: CLAUDE_PLAN_ANSWER_SPEC })
-    const plan = text ? durablePlanFromNative({
-      id: boundedRuntimeId(`${run.id}:plan:${stringValue(request.tool_use_id) ?? nativeId}`), revision: 1, body: text, submittedAt: new Date().toISOString(),
-    }) : null
-    return bound && plan ? { ...bound, plan } : bound
-  }
-  const body = [stringValue(request.description), input ? JSON.stringify(input) : null]
-    .filter((part): part is string => part !== null)
-    .join('\n')
-    .slice(0, 4_000)
-  return permissionInteraction(run, nativeId, `Permission: ${tool}`, body || null, sessionId, providerName, environmentId)
-}
-
-/** Claude's per-result usage receipt; `cost` is this result's share of Claude Code's own estimate. */
-function claudeUsageEvent(result: Record<string, unknown>, cost: number | undefined): AgentEnvironmentEvent | null {
-  const usage = normalizeClaudeUsage((recordValue(result.usage) ?? undefined) as ClaudeNativeUsage | undefined)
-  if (!usage) return null
-  const rawUsage = {
-    ...(usage.input_tokens === undefined ? {} : { prompt_tokens: usage.input_tokens }),
-    ...(usage.output_tokens === undefined ? {} : { completion_tokens: usage.output_tokens }),
-    ...(usage.fresh_input_tokens === undefined ? {} : { fresh_input_tokens: usage.fresh_input_tokens }),
-    ...(usage.cache_read_input_tokens === undefined ? {} : { cache_read_input_tokens: usage.cache_read_input_tokens }),
-    ...(usage.cache_write_input_tokens === undefined ? {} : { cache_write_input_tokens: usage.cache_write_input_tokens }),
-    estimated: false,
-    cost_known: false,
-  }
-  return {
-    type: 'usage',
-    data: { usage: rawUsage, ...(cost === undefined ? {} : { estimatedCostUsd: cost }) },
-    ...(usage.input_tokens === undefined || usage.output_tokens === undefined ? {} : { usage: {
-      inputTokens: usage.input_tokens,
-      outputTokens: usage.output_tokens,
-      ...(usage.cache_read_input_tokens === undefined ? {} : { cacheReadInputTokens: usage.cache_read_input_tokens }),
-      ...(usage.cache_write_input_tokens === undefined ? {} : { cacheCreationInputTokens: usage.cache_write_input_tokens }),
-    } }),
-    usageMode: 'delta',
-    providerEvent: { usage: rawUsage },
-  }
-}
-
-/** The inverse of {@link interactionFromPi} — a canonical answer as Pi expects it. */
+/** A canonical answer as the native session takes it (`respondToNativeInteraction`). */
 export function nativeResponseFor(request: InteractionRequest, response: InteractionResponse): Record<string, unknown> {
   // A question or a plan carries its whole answer; a refusal may still carry the reason for the runner.
   const structured = request.kind === 'question' || request.kind === 'plan'

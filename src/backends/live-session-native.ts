@@ -1,8 +1,10 @@
 /**
  * The one adapter between the shared wire drivers (agent-container's sdk-cli-runner, `wire/<kind>`) and the
  * Bridge's `NativeSession`. The Bridge launches the process (its spawner, jail, environment and credentials) and
- * hands the driver the process's stdio as a `Transport`; the driver speaks the wire. Every ACP agent the Bridge
- * runs (acp-agents.ts, gemini.ts) opens its session here, on the same client the Sandbox uses.
+ * hands the driver the process's stdio (or an HTTP wire's address) as a `Transport`; the driver speaks the wire.
+ * Every native session the Bridge runs on a shared driver opens here, on the same clients the Sandbox uses: the
+ * ACP agents (acp-agents.ts, gemini.ts, prime.ts, OpenClaw), Claude (`claude-stream`), Codex
+ * (`codex-app-server`), Pi (`pi-rpc`), Droid (`droid-jsonrpc`) and Exo (`exo-serve`).
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
  * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
@@ -49,7 +51,7 @@ const DRIVERS = {
 
 /** A frame carrying one of the driver's `WireEvent`s. */
 export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
-/** The Bridge-made frame that ends a turn: `{ stopReason, usage?, error? }`. */
+/** The Bridge-made frame that ends a turn: `{ stopReason, usage?, structured?, error? }`. */
 export const LIVE_TURN_SETTLED = 'cli-bridge.live.turn_settled'
 
 /** An interaction reply's answers, as agent-interface types them. */
@@ -207,6 +209,8 @@ export interface OpenNativeSessionOptions {
   turnControls?: Array<{ method: string; params: unknown }>
   /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort). */
   controls?: Array<{ control: NativeSessionControl; value: string }>
+  /** The digest of the output schema the session was launched with; a turn's end must carry a value for it. */
+  outputSchemaDigest?: string
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
@@ -246,6 +250,7 @@ interface TurnState {
 
 export class LiveNativeSession implements NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
+  readonly outputSchemaDigest?: string
   private readonly life: NativeChild
   private readonly transport: Transport
   private connection: AcpConnection | null = null
@@ -262,6 +267,7 @@ export class LiveNativeSession implements NativeSession {
 
   constructor(private readonly launch: NativeLaunch, spawned: SpawnResult, private readonly options: OpenNativeSessionOptions) {
     this.capabilities = options.capabilities
+    if (options.outputSchemaDigest !== undefined) this.outputSchemaDigest = options.outputSchemaDigest
     if (launch.kind === 'acp' && launch.usage === 'session-store' && !options.usageSource) {
       throw new Error(`${options.name} reports its usage in its session store, and the Bridge has no reader for it`)
     }
@@ -369,6 +375,8 @@ export class LiveNativeSession implements NativeSession {
         type: LIVE_TURN_SETTLED,
         stopReason: stop?.reason ?? 'end',
         ...(counted(usage) ? { usage } : {}),
+        // The structured value a schema-bound turn ends with (Claude's `result.structured_output`).
+        ...(this.outputSchemaDigest !== undefined && stop?.native ? { structured: stop.native.structured_output } : {}),
         ...(stop?.reason === 'error' ? { error: stop.error ?? 'the agent failed the turn' } : {}),
       }
     } finally {
