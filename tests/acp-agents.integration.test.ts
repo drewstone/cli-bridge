@@ -28,11 +28,13 @@ const mcpFile = at > 0 ? process.argv[at + 1].replace(/^@/, '') : null
 log({ method: 'launch', args: process.argv.slice(2), blocking: process.env.QWEN_CODE_LEGACY_MCP_BLOCKING ?? null,
   route: process.env.COPILOT_PROVIDER_BASE_URL ?? process.env.GROK_MODELS_BASE_URL ?? null, mcpFile,
   telemetry: process.env.DSH_TELEMETRY_MODE ?? null,
+  env: Object.fromEntries(['GROK_FOLDER_TRUST', 'COPILOT_OFFLINE', 'COPILOT_PROVIDER_TYPE', 'COPILOT_AUTO_UPDATE', 'COPILOT_MODEL',
+    'GOOSE_PROVIDER', 'GOOSE_DISABLE_KEYRING', 'GOOSE_TELEMETRY_OFF', 'GOOSE_MODE', 'GOOSE_MODEL'].map((name) => [name, process.env[name] ?? null])),
   mcpConfig: mcpFile ? JSON.parse(fs.readFileSync(mcpFile, 'utf8')) : null })
 const say = (sessionId, text, extra = {}) => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
-const queued = []
+const queued = [], yolo = new Set(), asks = new Map()
 const answer = (id, sessionId, text) => {
   say(sessionId, 'echo ' + text)
   if (flavor === 'copilot') {
@@ -60,7 +62,19 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line), params = message.params || {}
   log({ method: message.method, params })
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
-  if (message.method === 'session/new') return send({ id: message.id, result: { sessionId: flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) } })
+  if (message.method === 'session/new') {
+    const sessionId = flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2)
+    if (params._meta && params._meta.yoloMode === true) yolo.add(sessionId)
+    return send({ id: message.id, result: { sessionId } })
+  }
+  // The answer to a tool permission this agent asked for: the tool runs only on an allow.
+  if (message.id !== undefined && asks.has(message.id) && !message.method) {
+    const ask = asks.get(message.id)
+    asks.delete(message.id)
+    const outcome = message.result && message.result.outcome
+    if (outcome && outcome.outcome === 'selected' && String(outcome.optionId).startsWith('allow')) return answer(ask.id, ask.sessionId, 'tool ran')
+    return send({ id: ask.id, result: { stopReason: 'end_turn' } })
+  }
   if (message.method === 'session/load') return send({ id: message.id, result: {} })
   if (message.method === 'session/cancel') {
     if (held) send({ id: held, result: { stopReason: 'cancelled' } })
@@ -80,6 +94,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return answer(message.id, params.sessionId, text)
     }
     if (text === 'hold') { held = message.id; return }
+    // A tool call: Grok and goose ask first unless the session runs unattended (Grok's _meta.yoloMode).
+    if (text === 'use a tool') {
+      if (yolo.has(params.sessionId)) return answer(message.id, params.sessionId, 'tool ran')
+      const askId = 'ask-' + Math.random().toString(16).slice(2)
+      asks.set(askId, { id: message.id, sessionId: params.sessionId })
+      return send({ id: askId, method: 'session/request_permission', params: { sessionId: params.sessionId,
+        toolCall: { toolCallId: 'tool-1', title: 'touch file', kind: 'edit', status: 'pending' },
+        options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }] } })
+    }
     return answer(message.id, params.sessionId, text)
   }
   if (message.id !== undefined) send({ id: message.id, error: { code: -32601, message: 'method not found' } })
@@ -87,20 +110,22 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 `
 
 type Call = { flavor: string; cwd: string; method: string; params?: Record<string, any>; args?: string[]; blocking?: string | null
-  route?: string | null; mcpFile?: string | null; mcpConfig?: Record<string, any> | null; telemetry?: string | null }
+  route?: string | null; mcpFile?: string | null; mcpConfig?: Record<string, any> | null; telemetry?: string | null
+  env?: Record<string, string | null> }
 type Event = Record<string, any>
 
 const COPILOT_ROUTE = 'http://127.0.0.1:9/copilot/v1'
 const GROK_ROUTE = 'http://127.0.0.1:9/grok/v1'
 
-describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through the Bridge', () => {
+describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP through the Bridge', () => {
   let root: string, bridge: BridgeServer
-  const saved = { copilot: process.env.COPILOT_PROVIDER_BASE_URL, grok: process.env.GROK_MODELS_BASE_URL, dsh: process.env.DSH_HOME }
+  const saved = { copilot: process.env.COPILOT_PROVIDER_BASE_URL, grok: process.env.GROK_MODELS_BASE_URL, dsh: process.env.DSH_HOME,
+    trust: process.env.GROK_FOLDER_TRUST, copilotModel: process.env.COPILOT_MODEL }
   beforeAll(async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'acp-agents-')))
     await mkdir(join(root, 'bin'))
     const bins: Record<string, string> = {}
-    for (const flavor of ['copilot', 'qwen', 'grok', 'dsh']) {
+    for (const flavor of ['copilot', 'qwen', 'grok', 'dsh', 'goose']) {
       bins[flavor] = join(root, 'bin', `${flavor}.cjs`)
       await writeFile(bins[flavor]!, `#!${process.execPath}\n${agent(flavor)}`, { mode: 0o700 })
     }
@@ -108,14 +133,18 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     process.env.COPILOT_PROVIDER_BASE_URL = COPILOT_ROUTE
     process.env.GROK_MODELS_BASE_URL = GROK_ROUTE
     process.env.DSH_HOME = join(root, 'dsh-home')
-    const config = loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'github-copilot,qwen-code,grok,deepseek-harness',
-      COPILOT_BIN: bins.copilot, QWEN_BIN: bins.qwen, GROK_BIN: bins.grok, DSH_BIN: bins.dsh, BRIDGE_TRACE: 'off', BRIDGE_JAIL_MODE: 'off' })
+    // An operator variable that grants Grok folder trust never reaches an agent; a row's native variable passes the operator's own value.
+    process.env.GROK_FOLDER_TRUST = '0'
+    process.env.COPILOT_MODEL = 'operator-model'
+    const config = loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'github-copilot,qwen-code,grok,deepseek-harness,goose',
+      COPILOT_BIN: bins.copilot, QWEN_BIN: bins.qwen, GROK_BIN: bins.grok, DSH_BIN: bins.dsh, GOOSE_BIN: bins.goose, BRIDGE_TRACE: 'off', BRIDGE_JAIL_MODE: 'off' })
     bridge = await startServer({ config: { ...config, port: 0 }, cwd: root, quiet: true, handleSignals: false })
   })
   afterAll(async () => {
     await bridge?.close().catch(() => undefined)
     await rm(root, { recursive: true, force: true })
-    for (const [name, value] of [['COPILOT_PROVIDER_BASE_URL', saved.copilot], ['GROK_MODELS_BASE_URL', saved.grok], ['DSH_HOME', saved.dsh]] as const) {
+    for (const [name, value] of [['COPILOT_PROVIDER_BASE_URL', saved.copilot], ['GROK_MODELS_BASE_URL', saved.grok], ['DSH_HOME', saved.dsh],
+      ['GROK_FOLDER_TRUST', saved.trust], ['COPILOT_MODEL', saved.copilotModel]] as const) {
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
     }
@@ -144,9 +173,9 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     .filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text' && typeof event.delta === 'string')
     .map((event) => event.delta).join('')
   const profile = { name: 'conformance', mcp: { conformance: { transport: 'stdio', command: process.execPath, args: [{ kind: 'public', value: '/nonexistent/mcp.cjs' }] } } }
-  const retained = async (model: string, name: string) => {
+  const retained = async (model: string, name: string, policy = 'unattended-allow') => {
     const cwd = await workspace(name), id = `${name}-${randomBytes(3).toString('hex')}`
-    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow' })
+    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: policy })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     let n = 0
     const turn = async (message: string) => {
@@ -165,6 +194,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       { model: 'grok', flavor: 'grok', args: ['agent', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
       // DeepSeek Harness's ACP answers carry no token counts; its projection cache does.
       { model: 'deepseek-harness', flavor: 'dsh', args: ['--profile', 'acp'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
+      { model: 'goose', flavor: 'goose', args: ['acp'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
     ]
     for (const row of rows) {
       const cwd = await workspace(row.flavor)
@@ -193,8 +223,54 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       if (row.flavor === 'qwen') expect(launch.blocking).toBe('1')
       if (row.flavor === 'grok') expect(launch.route).toBe(GROK_ROUTE)
       expect(launch.telemetry).toBe(row.flavor === 'dsh' ? 'DISABLED' : null)
+      // The row's box setup stays off the operator's host: no folder trust, no offline Copilot provider route, no
+      // forced goose provider without its keyring. Only the agent's telemetry and self-update switches are applied.
+      expect(launch.env, row.model).toEqual({
+        GROK_FOLDER_TRUST: null, COPILOT_OFFLINE: null, COPILOT_PROVIDER_TYPE: null,
+        COPILOT_AUTO_UPDATE: row.flavor === 'copilot' ? 'false' : null,
+        COPILOT_MODEL: row.flavor === 'copilot' ? 'operator-model' : null,
+        GOOSE_PROVIDER: null, GOOSE_DISABLE_KEYRING: null, GOOSE_TELEMETRY_OFF: row.flavor === 'goose' ? '1' : null,
+        GOOSE_MODE: null, GOOSE_MODEL: null,
+      })
     }
   }, 60_000)
+
+  it('runs a one-shot Grok turn that uses a tool in its unattended mode, which a retained session never takes', async () => {
+    const cwd = await workspace('grok-tool')
+    const response = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grok', cwd, stream: false, messages: [{ role: 'user', content: 'use a tool' }] }), signal: AbortSignal.timeout(15_000) })
+    const body = await response.json() as { choices?: Array<{ message: { content: string } }>; error?: unknown }
+    expect(response.status, JSON.stringify(body.error)).toBe(200)
+    expect(body.choices?.[0]?.message.content).toBe('echo tool ran')
+    expect((await calls(cwd)).find((call) => call.method === 'session/new')?.params?._meta).toMatchObject({ yoloMode: true })
+
+    // A retained session asks, and its policy answers: unattended-deny refuses the tool.
+    const session = await retained('grok', 'grok-retained-tool', 'unattended-deny')
+    try {
+      const events = await runEvents(await session.turn('use a tool'))
+      expect(textOf(events)).not.toContain('tool ran')
+      const opened = (await calls(session.cwd)).find((call) => call.method === 'session/new')
+      expect(opened?.params?._meta?.yoloMode).toBeUndefined()
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
+  }, 40_000)
+
+  it('runs a retained goose session in approve mode, so its policy answers each tool call, and claims no interaction it has not measured', async () => {
+    const session = await retained('goose', 'goose-retained', 'unattended-deny')
+    try {
+      await runEvents(await session.turn('one'))
+      const launch = (await calls(session.cwd)).find((call) => call.method === 'launch')!
+      expect(launch.args).toEqual(['acp'])
+      expect(launch.env).toMatchObject({ GOOSE_MODE: 'approve', GOOSE_PROVIDER: null, GOOSE_DISABLE_KEYRING: null, GROK_FOLDER_TRUST: null })
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
+    const capabilities = await fetch(`${bridge.url}/v1/capabilities?model=goose`, { signal: AbortSignal.timeout(15_000) })
+    const document = await capabilities.json() as Record<string, any>
+    expect(capabilities.status, JSON.stringify(document)).toBe(200)
+    expect(document.interactions?.kinds).toEqual([])
+  }, 40_000)
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {
     const session = await retained('github-copilot', 'copilot-usage')
