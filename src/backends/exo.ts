@@ -110,7 +110,9 @@ export class ExoBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    return acpNativeCapabilities(this.name, {}, EXO_ROW)
+    // Exo runs its tools without asking (its row's permission cell is unproven, and its wire is not ACP's), so it
+    // offers no interactions, as before it moved onto the shared driver.
+    return acpNativeCapabilities(this.name, {}, EXO_ROW, [])
   }
 
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
