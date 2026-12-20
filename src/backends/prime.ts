@@ -103,6 +103,7 @@ import {
 } from './profile-prompt.js'
 import { contentToText, extractImageAttachments } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
+import { OPERATOR_TRANSPORT_ENV_KEYS } from '../executors/host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { openNativeSession, type AcpUsage, type LiveNativeSession } from './live-session-native.js'
 import { liveChat, rowLaunch } from './wire-backend.js'
@@ -173,6 +174,8 @@ const PRIME_INHERITED_ENV_KEYS: readonly string[] = [
   'NVM_DIR',
   'PNPM_HOME',
   ...PRIME_KERNEL_ENV_PASSTHROUGH,
+  // The host's route to the network: kept for an unconfined child, dropped by the host spawner for a jailed one.
+  ...OPERATOR_TRANSPORT_ENV_KEYS,
 ]
 
 export function primeProcessEnvironment(
