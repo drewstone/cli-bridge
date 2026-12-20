@@ -268,7 +268,8 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   // Rows of the turns this Bridge runs, for harnesses that have no hook of their own. Off when config omits it.
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
-  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
+  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy,
+    subscriptionsOnly: config.subscriptionsOnly, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
     rawCaptureDir: config.rawCaptureDir,
     observeJournal: onRunRedaction && ((binding, values) => {
       const redactor = privateCopyRedactor(values)

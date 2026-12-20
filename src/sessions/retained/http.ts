@@ -227,7 +227,10 @@ export function mountRetainedSessions(
   app.post('/v1/sessions/:id/controls', async (c) => {
     try {
       const body = controlsSchema.safeParse(await readBoundedJson(c.req.raw))
-      if (!body.success) throw new RetainedSessionError('controls takes { model?, effort?, mode? }, each a non-empty string', 400, 'invalid_request_error')
+      if (!body.success) {
+        throw new RetainedSessionError(`controls takes { model?, effort?, mode? }: model and effort non-empty strings, mode one of ${RUNNER_MODES.join(', ')}`,
+          400, 'invalid_request_error')
+      }
       return c.json({ session: await service.setControls(c.req.param('id'), body.data) })
     } catch (error) {
       return retainedError(c, error)
@@ -260,7 +263,13 @@ export function mountRetainedSessions(
 
 const forkSchema = z.object({ id: wireIdentifierSchema }).strict()
 const controlValue = z.string().trim().min(1).max(200)
-const controlsSchema = z.object({ model: controlValue.optional(), effort: controlValue.optional(), mode: controlValue.optional() }).strict()
+/**
+ * The permission modes a caller may switch a runner to mid-session: its default, where each tool call asks and the
+ * session's interaction policy answers, and plan. A mode that skips the asks (acceptEdits, bypassPermissions, an
+ * agent's yolo) would take the operator's policy out of the turn, so it is refused.
+ */
+const RUNNER_MODES = ['default', 'plan'] as const
+const controlsSchema = z.object({ model: controlValue.optional(), effort: controlValue.optional(), mode: z.enum(RUNNER_MODES).optional() }).strict()
 
 function parseLimit(raw: string | undefined): number {
   const value = Number.parseInt(raw ?? '50', 10)

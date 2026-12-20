@@ -23,6 +23,23 @@ export function redactedStderrTail(stderr: string, maxChars = STDERR_TAIL_CHARS)
   return sanitized.length <= maxChars ? sanitized : `...${sanitized.slice(-maxChars)}`
 }
 
+/**
+ * The first `maxChars` printable characters of `text` with common credential shapes removed: a driver's own failure
+ * message, which can carry up to 4,000 characters of the child's raw stderr, as it may reach an API caller.
+ */
+export function publicErrorText(text: string, maxChars = 300): string {
+  const sanitized = redactCredentials(
+    text
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x1f\x7f-\x9f]+/gu, ' '),
+  )
+    .replace(/\s+/gu, ' ')
+    .trim()
+  return sanitized.length <= maxChars ? sanitized : `${sanitized.slice(0, maxChars)}...`
+}
+
 export interface NativeChildOptions {
   /** Names in errors: `process` for the pipe (`pi RPC`), `session` for the owner (`pi native session`). */
   names: { process: string; session: string }

@@ -31,7 +31,8 @@ import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSe
 import { readFile } from 'node:fs/promises'
 import type { NativeRunnerCommand, NativeSession, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
-import { NativeChild } from './native-child.js'
+import { NativeChild, publicErrorText, redactedStderrTail } from './native-child.js'
+import type { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import type { SpawnResult } from '../executors/types.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 
@@ -220,6 +221,10 @@ export interface OpenNativeSessionOptions {
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
+  /** The part of the child's stderr an error may relay (Codex's, without its telemetry lines); default all of it. */
+  publicStderr?: (buffer: BoundedDiagnosticBuffer) => string
+  /** The part of a driver's failure message an error may relay, before redaction (Codex's, without its telemetry lines). */
+  publicText?: (text: string) => string
 }
 
 /** A CLI request the Bridge raises as a permission (see {@link OpenNativeSessionOptions.serverRequests}). */
@@ -296,6 +301,7 @@ export class LiveNativeSession implements NativeSession {
       onStdout: () => {},
       onEnd: () => { this.connection?.close() },
       cleanup: options.cleanup,
+      ...(options.publicStderr ? { publicStderr: options.publicStderr } : {}),
     })
     const stop = (): void => { void this.life.terminate().catch(() => {}) }
     const stdio = stdioTransport(spawned, stop, !options.http)
@@ -347,16 +353,25 @@ export class LiveNativeSession implements NativeSession {
         ...(this.options.controls?.map(({ control, value }) => `${control} ${JSON.stringify(value)}`) ?? [])].join(', ') || 'session setup'
       if (error instanceof UnsupportedOnWire || error instanceof ControlRefusedOnWire
         || ((setup?.config.length || this.options.afterOpen || this.options.controls?.length) && /config|option|model|mode|effort/iu.test(detail))) {
-        throw new BackendError(`${name} refused the session's ${asked}: ${detail.slice(0, 300)}`,
+        throw new BackendError(`${name} refused the session's ${asked}: ${this.publicDetail(detail)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
-      throw new BackendError(`${name} ${launch.kind} could not open its session: ${detail.slice(0, 300)}${this.stderrTail()}`, 'upstream')
+      throw new BackendError(`${name} ${launch.kind} could not open its session: ${this.publicDetail(detail)}${this.stderrTail()}`, 'upstream')
     }
   }
 
+  /**
+   * The end of the child's stderr as an error may carry it to the caller: the part the backend makes public, its
+   * credential shapes removed (`redactedStderrTail`). Raw stderr never reaches an error.
+   */
   private stderrTail(): string {
-    const tail = this.life.stderr.render(300)
+    const tail = redactedStderrTail(this.options.publicStderr?.(this.life.stderr) ?? this.life.stderr.render(), 300)
     return tail ? ` (${tail})` : ''
+  }
+
+  /** A driver's failure message as an error may carry it: the shared drivers put raw stderr into their own messages. */
+  private publicDetail(text: string, maxChars = 300): string {
+    return publicErrorText(this.options.publicText?.(text) ?? text, maxChars)
   }
 
   async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
@@ -397,7 +412,7 @@ export class LiveNativeSession implements NativeSession {
         ...(counted(usage) ? { usage } : {}),
         // The structured value a schema-bound turn ends with (Claude's `result.structured_output`).
         ...(this.outputSchemaDigest !== undefined && stop?.native ? { structured: stop.native.structured_output } : {}),
-        ...(stop?.reason === 'error' ? { error: stop.error ?? 'the agent failed the turn' } : {}),
+        ...(stop?.reason === 'error' ? { error: this.publicDetail(stop.error ?? 'the agent failed the turn', 1_000) } : {}),
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
@@ -457,7 +472,7 @@ export class LiveNativeSession implements NativeSession {
       if (!state.settled) state.steered.push({ type: 'steer', ...(operationId ? { operationId } : {}), state: applied === 'queued' ? 'queued' : 'applied' })
     } catch (error) {
       if (command) state.receipts = Math.max(0, state.receipts - 1)
-      throw new BackendError(`${this.options.name} ${this.launch.kind} did not take the steer: ${error instanceof Error ? error.message : String(error)}`, 'upstream')
+      throw new BackendError(`${this.options.name} ${this.launch.kind} did not take the steer: ${this.publicDetail(error instanceof Error ? error.message : String(error))}`, 'upstream')
     }
   }
 
@@ -568,13 +583,13 @@ export class LiveNativeSession implements NativeSession {
       return await call(live)
     } catch (error) {
       if (error instanceof UnsupportedOnWire) {
-        throw new BackendError(`${this.options.name} cannot ${name} on its ${this.launch.kind} wire (${error.reason}): ${error.message}`,
+        throw new BackendError(`${this.options.name} cannot ${name} on its ${this.launch.kind} wire (${error.reason}): ${this.publicDetail(error.message)}`,
           'capability_denied', undefined, { providerDispatch: 'not_started' })
       }
       if (error instanceof ControlRefusedOnWire) {
-        throw new BackendError(`${this.options.name} refused ${name}: ${error.message.slice(0, 300)}`, 'not_configured', undefined, { providerDispatch: 'not_started' })
+        throw new BackendError(`${this.options.name} refused ${name}: ${this.publicDetail(error.message)}`, 'not_configured', undefined, { providerDispatch: 'not_started' })
       }
-      throw new BackendError(`${this.options.name} ${name} failed: ${acpErrorDetail(error).slice(0, 300)}${this.stderrTail()}`, 'upstream')
+      throw new BackendError(`${this.options.name} ${name} failed: ${this.publicDetail(acpErrorDetail(error))}${this.stderrTail()}`, 'upstream')
     }
   }
 
