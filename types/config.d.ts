@@ -11,9 +11,9 @@ export declare const maxCodexSubscriptionTurnMs: number;
 export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
 /**
  * Agents driven over ACP (WireBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
- * id, default binary. How each one starts and steers is in backends/acp-agents.ts.
+ * id, default binary (the registry row's). How each one starts and steers is its row's ACP launch.
  */
-export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', 'hermes'], readonly ['copilot', 'github-copilot', 'copilot'], readonly ['qwen', 'qwen-code', 'qwen'], readonly ['grok', 'grok', 'grok'], readonly ['dsh', 'deepseek-harness', 'dsh']];
+export declare const acpHarnesses: readonly [readonly ['hermes', 'hermes', string], readonly ['copilot', 'github-copilot', string], readonly ['qwen', 'qwen-code', string], readonly ['grok', 'grok', string], readonly ['dsh', 'deepseek-harness', string]];
 export type AcpHarnessName = typeof acpHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's

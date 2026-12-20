@@ -1,6 +1,6 @@
 /**
  * Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness through a real Bridge listener and the host
- * spawner, against a synthetic agent per CLI that keeps each one's measured rules (acp-agents.ts):
+ * spawner, against a synthetic agent per CLI that keeps each one's measured rules (their registry rows' ACP launches):
  * Copilot loads MCP servers only from `--additional-mcp-config @<file>` and reports usage totals for its
  * process; Qwen reports each model call's usage on a message chunk; Grok reports usage in the result's
  * `_meta` and queues a second prompt behind a running one until `session/cancel`; DeepSeek Harness
@@ -162,7 +162,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     const rows = [
       { model: 'github-copilot', flavor: 'copilot', args: ['--acp', '--allow-all', '--additional-mcp-config'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
       { model: 'qwen-code', flavor: 'qwen', args: ['--acp', '--approval-mode', 'yolo'], usage: { prompt_tokens: 7, completion_tokens: 3 } },
-      { model: 'grok', flavor: 'grok', args: ['agent', '--always-approve', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
+      { model: 'grok', flavor: 'grok', args: ['agent', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
       // DeepSeek Harness's ACP answers carry no token counts; its projection cache does.
       { model: 'deepseek-harness', flavor: 'dsh', args: ['--profile', 'acp'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
     ]

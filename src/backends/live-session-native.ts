@@ -3,7 +3,7 @@
  * Bridge's `NativeSession`. The Bridge launches the process (its spawner, jail, environment and credentials) and
  * hands the driver the process's stdio (or an HTTP wire's address) as a `Transport`; the driver speaks the wire.
  * Every native session the Bridge runs on a shared driver opens here, on the same clients the Sandbox uses: the
- * ACP agents (acp-agents.ts, gemini.ts, prime.ts, OpenClaw), Claude (`claude-stream`), Codex
+ * ACP agents (`acpAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts, OpenClaw), Claude (`claude-stream`), Codex
  * (`codex-app-server`), Pi (`pi-rpc`), Droid (`droid-jsonrpc`) and Exo (`exo-serve`).
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
@@ -19,6 +19,7 @@ import {
   type InteractionResponse,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, type UsageState } from '@tangle-network/harness-sessions'
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
@@ -73,7 +74,7 @@ export interface LiveUsage {
   cacheWrite?: number
 }
 
-/** ACP's token counts by the protocol's names, as an agent's own store records them (dsh-usage.ts). */
+/** ACP's token counts by the protocol's names, as an agent's own store records them (`storeUsageSource`). */
 export type AcpUsage = Partial<Record<'inputTokens' | 'outputTokens' | 'thoughtTokens' | 'cachedReadTokens' | 'cachedWriteTokens', number>>
 const ACP_USAGE_KEYS = ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens'] as const
 
@@ -112,7 +113,8 @@ function usageRowFor(launch: AcpLaunch): UsageRow | null {
 /** A driver usage record put back in the frame its usage row reads. */
 function usageCarrier(launch: AcpLaunch, record: unknown): unknown {
   if (launch.usage === 'chunk-meta') return { update: { sessionUpdate: 'agent_message_chunk', _meta: { usage: record } } }
-  if (launch.usage === 'prompt-result-meta') return { stopReason: 'end_turn', _meta: { usage: record } }
+  // The driver hands over the whole prompt result for a launch whose usage rides its `_meta`.
+  if (launch.usage === 'prompt-result-meta') return record
   return { stopReason: 'end_turn', usage: record }
 }
 
@@ -607,4 +609,18 @@ export function acpNativeCapabilities(backend: string, controls: AcpSessionContr
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
+}
+
+/**
+ * An ACP agent's launch: its registry row's, with the caller route variables the row names (`product.envVars`:
+ * API key, model, base URL) kept through the host sanitizer, as the Sandbox sets them on the process.
+ */
+export function rowAcpLaunch(harness: string): AcpLaunch {
+  const row = (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[harness]
+  const launch = row?.wires.find((wire): wire is AcpLaunch => wire.kind === 'acp')
+  if (!row || !launch) throw new Error(`the registry row of ${harness} has no ACP launch`)
+  const route = Object.values((row.product as unknown as { envVars?: Record<string, unknown> } | undefined)?.envVars ?? {})
+    .filter((name): name is string => typeof name === 'string')
+  const passthrough = [...new Set([...(launch.envPassthrough ?? []), ...route])]
+  return passthrough.length > 0 ? { ...launch, envPassthrough: passthrough } : launch
 }

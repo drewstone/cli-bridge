@@ -1,7 +1,7 @@
 /**
  * One harness as a Bridge backend, from its registry launch: a one-shot turn and a retained session both run on
  * the harness's shared wire driver (sdk-cli-runner `wire/<kind>`) through {@link openNativeSession}. The ACP
- * agents (acp-agents.ts), Factory Droid (`droid-jsonrpc`) and OpenClaw (`acp`) are each one of these, built
+ * agents (`acpAgentLaunch` below), Factory Droid (`droid-jsonrpc`) and OpenClaw (`acp`) are each one of these, built
  * from their launch; what only the Bridge prepares for a launch (a credential file, a model-id alias, a usage
  * reader outside the wire) is the agent's {@link WireAgentHooks}.
  *
@@ -12,13 +12,17 @@
  */
 
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
-import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
+import { USAGE_ROWS, decodeUsage, usageState, type UsageRow } from '@tangle-network/harness-sessions'
 import type { WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import {
-  LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, acpNativeCapabilities, openNativeSession,
+  LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, acpNativeCapabilities, openNativeSession, rowAcpLaunch, type AcpLaunch,
   type AcpSessionControls, type AcpSessionSetup, type AcpUsageSource, type LiveNativeSession, type LiveUsage, type NativeLaunch,
 } from './live-session-native.js'
 import type { Spawner } from '../executors/types.js'
@@ -31,6 +35,8 @@ import { buildAcpMcpServers, resolveMcpServers, writeMcpConfigFile, type Materia
 import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveAgentProfile, resolveRequestedReasoningEffort } from './profile-support.js'
 import { versionHealth } from './health.js'
+import { acpHarnesses, type AcpHarnessName } from '../config.js'
+import { cursorEnvironment } from '../lib/cursor-auth.js'
 
 /** What the Bridge itself prepares for an agent's launch, keyed by harness id; none of it is part of a launch. */
 export interface WireAgentHooks {
@@ -54,8 +60,8 @@ export interface WireBackendOptions {
   /** Binary to spawn, e.g. 'hermes'. */
   bin: string
   /**
-   * How the agent starts and speaks: the registry's launch of its session wire. Its `unattendedArgs`, in place
-   * of its `args`, start a one-shot turn, which has no interaction policy to answer a permission request: the
+   * How the agent starts and speaks: the registry's launch of its session wire. Its `unattendedArgs`, after its
+   * `args`, start a one-shot turn, which has no interaction policy to answer a permission request: the
    * agent's own mode that runs every tool without asking.
    */
   launch: NativeLaunch
@@ -238,7 +244,7 @@ export class WireBackend implements NativeSessionBackend {
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
     // The turn's signal cancels through the agent, then stops the process; it is not the spawn's.
-    const native = await this.open(req, session, [...(this.launch.unattendedArgs ?? this.launch.args)])
+    const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])])
     yield* liveChat(native, prompt, signal, this.name, this.launch.kind)
   }
 
@@ -350,4 +356,67 @@ export class WireBackend implements NativeSessionBackend {
     }
     return named && named !== 'default' ? named : null
   }
+}
+
+/**
+ * The running totals a harness-sessions store usage row names (`source: 'store'`), read by the agent's session
+ * id and decoded by `decodeUsage`: DeepSeek Harness's projection cache, `<DSH_HOME or ~/.dsh>/storages/...`.
+ */
+function storeUsageSource(row: UsageRow): AcpUsageSource {
+  const store = row.store
+  if (row.source !== 'store' || !store) throw new Error(`usage row ${row.wire} is not read from a session store`)
+  const [home, ...rest] = store.root.split('/')
+  return async (agentSessionId) => {
+    if (!/^[\w.-]{1,128}$/u.test(agentSessionId)) return undefined
+    const root = (store.homeEnv && process.env[store.homeEnv]?.trim()) || join(homedir(), home ?? '')
+    for (const file of store.files) {
+      const text = await readFile(join(root, ...rest, file.replaceAll('{id}', agentSessionId)), 'utf8').catch(() => '')
+      if (!text) continue
+      try {
+        const { usage } = decodeUsage(row, JSON.parse(text), usageState())
+        if (!usage) return undefined
+        return {
+          ...(usage.input !== null ? { inputTokens: usage.input } : {}),
+          ...(usage.output !== null ? { outputTokens: usage.output } : {}),
+          ...(usage.reasoning !== null ? { thoughtTokens: usage.reasoning } : {}),
+          ...(usage.cacheRead !== null ? { cachedReadTokens: usage.cacheRead } : {}),
+          ...(usage.cacheWrite !== null ? { cachedWriteTokens: usage.cacheWrite } : {}),
+        }
+      } catch { return undefined }
+    }
+    return undefined
+  }
+}
+
+/**
+ * hermes's launch as the Bridge measured it on 0.23.2 (`hermes acp`): it steers with its own `/steer` command,
+ * whose reply is a message chunk without a `messageId` (read as the steer's receipt), and reports a prompt's
+ * usage on its result. Its registry row sets `HERMES_INFERENCE_PROVIDER=openrouter` and counts usage as
+ * running totals; a Bridge user's hermes answers from the provider its own `~/.hermes/config.yaml` names, which
+ * that variable would override, so the Bridge keeps this launch until the row's is the agent's alone (H-hermes).
+ */
+const HERMES_ACP_LAUNCH: AcpLaunch = { kind: 'acp', args: ['acp'], steer: { command: '/steer' }, mcp: 'session', usage: 'prompt-result', load: 'load' }
+
+/** Each ACP agent the Bridge serves (config.ts `acpHarnesses`), launched from its registry row. */
+export const acpAgentLaunch = Object.fromEntries(acpHarnesses.map(([name, harness]) =>
+  [name, harness === 'hermes' ? HERMES_ACP_LAUNCH : rowAcpLaunch(harness)])) as Record<AcpHarnessName, AcpLaunch>
+
+/**
+ * What only the Bridge does for an agent, keyed by backend name: Grok's Cursor key from its owner-only token
+ * file, Cursor's model-id prefix and Grok's session controls; and, for a launch whose usage is in the agent's
+ * session store, the reader its row's usage row names (DeepSeek Harness, `events.usage`).
+ */
+export const acpAgentHooks: Partial<Record<AcpHarnessName, WireAgentHooks>> = {
+  ...Object.fromEntries(acpHarnesses.flatMap(([name, harness]) => {
+    const key = (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[harness]?.events.usage
+    const row = key ? (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[key] : undefined
+    return acpAgentLaunch[name].usage === 'session-store' && row ? [[name, { usageSource: storeUsageSource(row) }]] : []
+  })),
+  grok: {
+    credentials: cursorEnvironment,
+    // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
+    aliases: ['cursor'],
+    // Grok's row does not yet say how its ACP session takes a model, an effort or a prompt.
+    session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
+  },
 }

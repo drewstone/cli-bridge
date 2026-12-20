@@ -23,7 +23,7 @@
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
-import { acpNativeCapabilities, openNativeSession, type AcpLaunch } from './live-session-native.js'
+import { acpNativeCapabilities, openNativeSession, rowAcpLaunch, type AcpLaunch } from './live-session-native.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { assertModeSupported } from '../modes.js'
@@ -65,12 +65,8 @@ export const GEMINI_ENV_PASSTHROUGH_KEYS: readonly string[] = ['GEMINI_API_KEY',
 /** Bound on every retained-session request except a prompt. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 60_000
 
-/**
- * Gemini's ACP session wire until its registry row is published (unit C1): the arguments are built per session
- * in `startNativeSession`. Measured on Gemini CLI 0.68: a second `session/prompt` ends the running one, and a
- * prompt's usage is on its result.
- */
-const GEMINI_ACP_LAUNCH: AcpLaunch = { kind: 'acp', args: ['--acp'], steer: 'prompt', mcp: 'session', usage: 'prompt-result', load: 'load' }
+/** Gemini's ACP session wire: its registry row's launch (args, steer, MCP, usage, load). */
+const GEMINI_ACP_LAUNCH: AcpLaunch = rowAcpLaunch('gemini')
 
 /**
  * How the Bridge states folder trust to the CLI. Measured on Gemini CLI 0.68: in a folder it does not
@@ -116,8 +112,7 @@ export class GeminiBackend implements NativeSessionBackend {
    * profile workspace, environment and subscription admission. The turn's MCP servers go inline in
    * `session/new`, so none is written to the workspace, and the project settings are trusted only
    * for a profile. No approval mode is passed: the CLI asks permission for each tool call and the
-   * turn's interaction policy answers it. A steer is a second prompt, which ends the running one
-   * and aborts its tool call.
+   * turn's interaction policy answers it. A steer is as the row's launch says.
    */
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
     assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
@@ -126,7 +121,7 @@ export class GeminiBackend implements NativeSessionBackend {
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
     const { cwd, model, provisioned, profiled, env } = this.prepare(req, session)
     const sandbox = geminiSandboxFlag()
-    const args = ['--acp', SKIP_TRUST_FLAG, ...(sandbox ? [sandbox] : []), ...(model ? ['--model', model] : []), ...provisioned.flags]
+    const args = [...GEMINI_ACP_LAUNCH.args, SKIP_TRUST_FLAG, ...(sandbox ? [sandbox] : []), ...(model ? ['--model', model] : []), ...provisioned.flags]
     const mcpServers = buildAcpMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
     const { spawned, invocation } = await this.spawn(req, args, cwd, { ...env, ...projectSettingsTrust(profiled) }, provisioned.flags, signal)
     const spawnError = spawned.spawnError?.()
