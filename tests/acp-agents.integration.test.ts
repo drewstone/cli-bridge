@@ -56,6 +56,8 @@ const answer = (id, sessionId, text) => {
       uncachedInputTokens: dsh.u, outputTokens: dsh.o, cacheReadTokens: dsh.r, cacheWriteTokens: 0 } } } } } })), 150)
     return send({ id, result: { stopReason: 'end_turn' } })
   }
+  // goose reports its last model call's usage on the prompt result.
+  if (flavor === 'goose') return send({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 1, totalTokens: 6 } } })
   return send({ id, result: { stopReason: 'end_turn', _meta: { usage: { inputTokens: 5, outputTokens: 1 } } } })
 }
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
