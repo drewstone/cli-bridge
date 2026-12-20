@@ -9,6 +9,7 @@
 
 import { JAIL_RO_PATHS_ENV, JAIL_RW_PATHS_ENV, jailFloor, parseJailNetwork, parseJailPathList, parseRelayAllow } from './jail/resolve-spec.js'
 import { defaultChangeLedgerDir } from './change-ledger/recorder.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
@@ -25,16 +26,22 @@ export const localHarnesses = [
   ['pi', 'pi', 'pi', ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null],
 ] as const
 
+/** An ACP agent's routing entry: the Bridge's key for it, its harness id, and its registry row's binary. */
+function acpHarness<const Name extends string, const Harness extends keyof typeof HARNESS_ROWS>(name: Name, harness: Harness) {
+  return [name, harness, HARNESS_ROWS[harness].names.binary] as const
+}
+
 /**
  * Agents driven over ACP (AcpBackend): backend name (the model id and the `<NAME>_BIN` variable), harness
- * id, default binary. How each one starts and steers is in backends/acp-agents.ts.
+ * id, default binary (the registry row's). How each one starts and steers is its row's ACP launch
+ * (`acpAgentLaunch` in backends/live-session-native.ts).
  */
 export const acpHarnesses = [
-  ['hermes', 'hermes', 'hermes'],
-  ['copilot', 'github-copilot', 'copilot'],
-  ['qwen', 'qwen-code', 'qwen'],
-  ['grok', 'grok', 'grok'],
-  ['dsh', 'deepseek-harness', 'dsh'],
+  acpHarness('hermes', 'hermes'),
+  acpHarness('copilot', 'github-copilot'),
+  acpHarness('qwen', 'qwen-code'),
+  acpHarness('grok', 'grok'),
+  acpHarness('dsh', 'deepseek-harness'),
 ] as const
 export type AcpHarnessName = typeof acpHarnesses[number][0]
 

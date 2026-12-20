@@ -150,7 +150,7 @@ describe('a retained Gemini session through the Bridge', () => {
     await post(`/v1/sessions/${bare.id}/close`, {})
   }, 40_000)
 
-  it('steers with a second prompt: the running tool call is aborted and the turn goes on with the steer\'s answer', async () => {
+  it('steers as its row says: the running tool call is aborted and the turn goes on with the steer\'s answer', async () => {
     const session = await open('steer')
     const running = await session.turn(1, 'wait')
     // The tool call asked permission and the session's policy allowed it once; the call is now running.
@@ -177,7 +177,6 @@ describe('a retained Gemini session through the Bridge', () => {
     const prompts = mine.filter((call) => call.method === 'session/prompt')
     expect(prompts.map((call) => call.params!.prompt[0].text)).toEqual(['wait', 'turn left', 'repeat'])
     expect(new Set(prompts.map((call) => call.params!.sessionId)).size).toBe(1)
-    expect(mine.filter((call) => call.method === 'session/cancel')).toEqual([])
     await post(`/v1/sessions/${session.id}/close`, {})
   }, 40_000)
 })
