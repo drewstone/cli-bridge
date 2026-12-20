@@ -73,7 +73,11 @@ const NATIVE_REQUEST_TIMEOUT_CAP_MS = 60_000
  * difference from the turn before, which is near zero. The row's `steer: 'interrupt'` stands: 0.71.1 aborts the
  * running prompt when another arrives (`this.pendingPrompt?.abort()`), so an explicit cancel first changes nothing.
  */
-const GEMINI_ACP_LAUNCH: AcpLaunch = { ...rowAcpLaunch('gemini'), cumulativeUsage: false }
+const GEMINI_ACP_LAUNCH: AcpLaunch = perPromptUsage(rowAcpLaunch('gemini'))
+
+function perPromptUsage({ cumulativeUsage: _runningTotal, ...launch }: AcpLaunch): AcpLaunch {
+  return launch
+}
 
 /**
  * How the Bridge states folder trust to the CLI. Measured on Gemini CLI 0.68: in a folder it does not
