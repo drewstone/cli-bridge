@@ -43,35 +43,21 @@
  *   while one is in flight ("a prompt is already in flight for this session"), so a steer cancels the
  *   running prompt and waits for its `cancelled` answer before it prompts. The Bridge turns off its
  *   session telemetry export (`DSH_TELEMETRY_MODE=DISABLED`).
- * - hermes 0.23.2 (`hermes acp`) steers with its own `/steer` command (acp-native-session.ts) and reports a
- *   prompt's usage on its result.
+ * - hermes 0.23.2 (`hermes acp`) steers with its own `/steer` command, whose reply is a message chunk without a
+ *   `messageId` (live-session-native.ts reads it as the steer's receipt), and reports a prompt's usage on its result.
  *
  * What only the Bridge does for an agent (a credential it reads from an owner-only file, a second model-id
  * prefix, a usage record outside ACP, the session controls its `session/new` takes) is launch preparation,
- * keyed by backend name in `acpAgentHooks`; none of it is part of a launch.
+ * keyed by backend name in `acpAgentHooks`; none of it is part of a launch. Every agent here runs on the shared
+ * ACP client (sdk-cli-runner `wire/acp`) through live-session-native.ts.
  */
 
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
-import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
+import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import type { AcpHarnessName } from '../config.js'
-import type { AcpSessionControls, AcpUsageSource } from './acp-native-session.js'
+import type { AcpAgentHooks, AcpLaunch } from './live-session-native.js'
 import { dshSessionUsage } from './dsh-usage.js'
 import { cursorEnvironment } from '../lib/cursor-auth.js'
-
-/** One agent's ACP launch, in the registry's shape. */
-export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
-
-/** What the Bridge itself prepares for an agent's launch. */
-export interface AcpAgentHooks {
-  /** Adds the agent's credential to its environment from an owner-only file, never argv (Grok's Cursor key). */
-  credentials?: (env: NodeJS.ProcessEnv) => Promise<NodeJS.ProcessEnv>
-  /** Further model-id prefixes that reach this agent, such as `cursor` for Grok. */
-  aliases?: string[]
-  /** How a session takes the profile's model, reasoning effort and prompt; without it they are refused. */
-  session?: AcpSessionControls
-  /** The agent's own record of its token counts, for a launch whose `usage` is `session-store`. */
-  usageSource?: AcpUsageSource
-}
 
 /** The ACP launch of a registry row. */
 function rowAcpLaunch(row: HarnessRow): AcpLaunch {
