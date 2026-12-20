@@ -3,7 +3,7 @@
  * Bridge's `NativeSession`. The Bridge launches the process (its spawner, jail, environment and credentials) and
  * hands the driver the process's stdio (or an HTTP wire's address) as a `Transport`; the driver speaks the wire.
  * Every native session the Bridge runs on a shared driver opens here, on the same clients the Sandbox uses: the
- * ACP agents (`acpAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts), Claude (`claude-stream`), Codex
+ * ACP agents (`wireAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts), Claude (`claude-stream`), Codex
  * (`codex-app-server`), Pi (`pi-rpc`), Exo (`exo-serve`) and OpenCode (`opencode-http`, opencode-serve.ts).
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
