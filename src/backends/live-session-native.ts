@@ -211,9 +211,24 @@ export interface OpenNativeSessionOptions {
   controls?: Array<{ control: NativeSessionControl; value: string }>
   /** The digest of the output schema the session was launched with; a turn's end must carry a value for it. */
   outputSchemaDigest?: string
+  /**
+   * Requests the CLI makes that its driver does not raise (Codex's MCP tool-call approval, an elicitation). Each
+   * one `when` matches is raised in the running turn as a permission and answered with `answer(allowed)`; any
+   * other is declined at once.
+   */
+  serverRequests?: ServerRequest[]
   /** Bound on every request except a prompt. */
   requestTimeoutMs: number
   cleanup: () => void | Promise<void>
+}
+
+/** A CLI request the Bridge raises as a permission (see {@link OpenNativeSessionOptions.serverRequests}). */
+export interface ServerRequest {
+  method: string
+  when: (params: Record<string, unknown>) => boolean
+  /** What the permission shows: the tool and its input. */
+  payload: (params: Record<string, unknown>) => { toolName: string; input: unknown }
+  answer: (allowed: boolean) => unknown
 }
 
 /** Open `launch` with its shared driver. */
@@ -264,6 +279,10 @@ export class LiveNativeSession implements NativeSession {
   /** The usage source's totals after the last turn, for a launch whose `usage` is `session-store`. */
   private storeTotals: AcpUsage | null = null
   private abortInFlight: Promise<void> | null = null
+  /** Where the running turn takes a raised server request; null between turns. */
+  private sideSink: ((event: WireEvent) => void) | null = null
+  /** Raised server requests waiting on their answer, by interaction id. */
+  private readonly sideAsks = new Map<string, (allowed: boolean) => void>()
 
   constructor(private readonly launch: NativeLaunch, spawned: SpawnResult, private readonly options: OpenNativeSessionOptions) {
     this.capabilities = options.capabilities
@@ -317,6 +336,7 @@ export class LiveNativeSession implements NativeSession {
     try {
       const live = await Promise.race([opening, aborted])
       this.live = live
+      this.routeServerRequests(live)
       if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
       for (const { control, value } of this.options.controls ?? []) await Promise.race([live.set(control, value), aborted])
     } catch (error) {
@@ -353,7 +373,7 @@ export class LiveNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       try {
-        for await (const event of live.prompt({ blocks: await this.blocks(prompt, options), turnControls: [...(this.options.turnControls ?? [])] }, signal)) {
+        for await (const event of this.withServerRequests(live.prompt({ blocks: await this.blocks(prompt, options), turnControls: [...(this.options.turnControls ?? [])] }, signal))) {
           yield* state.steered.splice(0)
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
@@ -441,6 +461,57 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
+  /** Serve the options' server requests on a driver that routes extra CLI requests (Codex's `route`). */
+  private routeServerRequests(live: LiveSession): void {
+    const requests = this.options.serverRequests ?? []
+    const routable = live as LiveSession & { route?: (method: string, handler: (params: unknown) => Promise<unknown>) => unknown }
+    if (requests.length === 0 || typeof routable.route !== 'function') return
+    let asked = 0
+    for (const request of requests) {
+      routable.route(request.method, (raw) => new Promise<unknown>((resolve) => {
+        const params = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+        const sink = this.sideSink
+        if (!sink || !request.when(params)) { resolve(request.answer(false)); return }
+        const id = `${request.method}:${++asked}`
+        this.sideAsks.set(id, (allowed) => resolve(request.answer(allowed)))
+        sink({ kind: 'interaction', id, ask: 'permission', payload: request.payload(params) })
+      }))
+    }
+  }
+
+  /**
+   * The turn's driver events, with the server requests raised while it runs. The CLI sends nothing else while it
+   * waits on one, so they are read beside the driver's stream; an unanswered one is declined when the turn ends.
+   */
+  private async *withServerRequests(events: AsyncIterable<WireEvent>): AsyncIterable<WireEvent> {
+    if (!this.options.serverRequests?.length) { yield* events; return }
+    const queue: WireEvent[] = []
+    let wake: (() => void) | null = null
+    let done = false
+    let failure: { error: unknown } | null = null
+    const notify = (): void => { wake?.(); wake = null }
+    this.sideSink = (event) => { queue.push(event); notify() }
+    void (async () => {
+      try { for await (const event of events) { queue.push(event); notify() } }
+      catch (error) { failure = { error } }
+      finally { done = true; notify() }
+    })()
+    try {
+      for (;;) {
+        const next = queue.shift()
+        if (next) { yield next; continue }
+        if (done) {
+          if (failure) throw (failure as { error: unknown }).error
+          return
+        }
+        await new Promise<void>((resolve) => { wake = resolve })
+      }
+    } finally {
+      this.sideSink = null
+      for (const [id, answer] of this.sideAsks) { this.sideAsks.delete(id); answer(false) }
+    }
+  }
+
   /**
    * Answer one pending interaction from its native response (native-turn.ts `nativeResponseFor`): a cancel, a
    * question's or plan's answers, a permission's chosen grant, or a confirmation.
@@ -449,6 +520,13 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} has no pending interaction with this id`, 'capability_denied')
     const grant = typeof response.value === 'string' ? response.value : undefined
+    const side = this.sideAsks.get(id)
+    if (side) {
+      // A raised server request takes allow-once or a confirmation; anything else declines it.
+      this.sideAsks.delete(id)
+      side(grant === 'allow_once' || response.confirmed === true)
+      return
+    }
     const feedback = typeof response.feedback === 'string' ? response.feedback : undefined
     // A refusal that carries the caller's reason declines with it (a plan sent back); a bare one cancels.
     const reply: InteractionResponse = response.cancelled === true

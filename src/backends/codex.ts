@@ -51,7 +51,7 @@ import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continua
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
 import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
-import { acpNativeCapabilities, openNativeSession } from './live-session-native.js'
+import { acpNativeCapabilities, openNativeSession, type ServerRequest } from './live-session-native.js'
 import { rowLaunch } from './wire-backend.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { hostRequestJail } from '../jail/host-request.js'
@@ -103,6 +103,22 @@ const CODEX_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, Usag
  * asks for reaches the Bridge, which answers it by the turn's interaction policy; the profile's sandbox, kept
  * inside the Bridge jail; and, on the user's own Codex home, the request's MCP servers as config overrides.
  */
+/**
+ * Codex asks approval for an MCP tool call as an `mcpServer/elicitation/request` whose `_meta` names the kind
+ * `mcp_tool_call`; the shared driver does not raise it, so the Bridge does, as a permission. An MCP server's own
+ * form is declined.
+ */
+const CODEX_MCP_TOOL_APPROVAL: ServerRequest = {
+  method: 'mcpServer/elicitation/request',
+  when: (params) => (params._meta as Record<string, unknown> | undefined)?.codex_approval_kind === 'mcp_tool_call',
+  payload: (params) => {
+    const meta = (params._meta ?? {}) as Record<string, unknown>
+    const tool = [params.serverName, meta.tool_name].filter((part) => typeof part === 'string' && part).join('.')
+    return { toolName: tool || 'MCP tool', input: meta.tool_params ?? (typeof params.message === 'string' ? { message: params.message } : {}) }
+  },
+  answer: (allowed) => allowed ? { action: 'accept', content: {}, _meta: null } : { action: 'decline', content: null, _meta: null },
+}
+
 function codexThread(readOnly: boolean, config?: Record<string, unknown>): Record<string, unknown> {
   return { approvalPolicy: 'untrusted', sandbox: readOnly ? 'read-only' : 'danger-full-access', ...(config ? { config } : {}) }
 }
@@ -260,6 +276,7 @@ export class CodexBackend implements NativeSessionBackend {
       setup: { meta: codexThread(readOnly, threadConfig), config: [] },
       ...(turnControls.length > 0 ? { turnControls } : {}),
       ...(CODEX_USAGE ? { usageRow: CODEX_USAGE } : {}),
+      serverRequests: [CODEX_MCP_TOOL_APPROVAL],
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
       cleanup,
     }, signal)
