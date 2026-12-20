@@ -560,8 +560,11 @@ export class CodexBackend implements NativeSessionBackend {
       'codex',
       resolveRequestedReasoningEffort(req, session),
     )
+    // Through the Router the model is the whole route (`plainRouterArgs`); the row's model control (`-m`, or the
+    // turn's `model`) outranks a `-c model` setting, so it carries the route itself.
+    const model = routerArgs.length > 0 ? this.extractModel(req.model) : modelArg
     const controls = resolveControls(CODEX_ROW, command.head[0] === 'exec' ? 'exec' : 'codex-app-server', {
-      ...(modelArg ? { model: modelArg } : {}),
+      ...(model ? { model } : {}),
       ...(reasoningEffort ? { effort: reasoningEffort } : {}),
     })
     const refused = controls.refused[0]

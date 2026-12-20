@@ -3,8 +3,8 @@
  * Bridge's `NativeSession`. The Bridge launches the process (its spawner, jail, environment and credentials) and
  * hands the driver the process's stdio (or an HTTP wire's address) as a `Transport`; the driver speaks the wire.
  * Every native session the Bridge runs on a shared driver opens here, on the same clients the Sandbox uses: the
- * ACP agents (`acpAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts, OpenClaw), Claude (`claude-stream`), Codex
- * (`codex-app-server`), Pi (`pi-rpc`), Droid (`droid-jsonrpc`) and Exo (`exo-serve`).
+ * ACP agents (`acpAgentLaunch` in wire-backend.ts, gemini.ts, prime.ts), Claude (`claude-stream`), Codex
+ * (`codex-app-server`), Pi (`pi-rpc`) and Exo (`exo-serve`).
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
  * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
@@ -25,7 +25,6 @@ import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, t
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
 import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { codexAppServerDriver } from '@tangle-network/sdk-cli-runner/wire/codex-app-server'
-import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-jsonrpc'
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
 import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSession, type SessionStart, type Transport, type WireDriver, type WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
@@ -45,7 +44,6 @@ export type NativeLaunch = Exclude<WireLaunch, { kind: 'exec' | 'opencode-http' 
 const DRIVERS = {
   'claude-stream': claudeStreamDriver,
   'codex-app-server': codexAppServerDriver,
-  'droid-jsonrpc': droidJsonRpcDriver,
   'exo-serve': exoServeDriver,
   'pi-rpc': piRpcDriver,
 } as const
@@ -360,7 +358,7 @@ export class LiveNativeSession implements NativeSession {
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'usage') { usage = this.decode(event.record, usage); continue }
           if (event.kind === 'stop') { stop = event; continue }
-          yield { type: LIVE_WIRE_EVENT, event: this.offered(event) }
+          yield { type: LIVE_WIRE_EVENT, event }
         }
       } catch (error) {
         if (signal.aborted || this.life.closed) throw error
@@ -400,7 +398,11 @@ export class LiveNativeSession implements NativeSession {
   private decode(record: unknown, total: LiveUsage | undefined): LiveUsage | undefined {
     if (!this.usageRow) return total
     try {
-      const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record) : record
+      // An ACP usage row reads a prompt result (`stopReason` beside `usage`); a non-ACP driver whose row names one
+      // (Exo's) hands over the usage alone, so it rides the frame the row reads.
+      const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record)
+        : this.usageRow.wire === 'acp-usage' && record !== null && typeof record === 'object' && !('stopReason' in record)
+          ? { stopReason: 'end_turn', ...record } : record
       const { usage, state } = decodeUsage(this.usageRow, carried, this.usage)
       this.usage = state
       if (!usage) return total
@@ -440,20 +442,6 @@ export class LiveNativeSession implements NativeSession {
   }
 
   /**
-   * An interaction as the Bridge offers it. Droid's wire sends "allow for this session" as an always grant
-   * (agent-container #28852), so a Droid permission does not offer it.
-   */
-  private offered(event: WireEvent): WireEvent {
-    if (this.launch.kind !== 'droid-jsonrpc' || event.kind !== 'interaction' || event.ask !== 'permission') return event
-    const payload = event.payload as { answerSpec?: { fields?: Array<{ options?: Array<{ value?: unknown }> }> } } | undefined
-    const fields = payload?.answerSpec?.fields
-    if (!fields) return event
-    const answerSpec = { ...payload.answerSpec, fields: fields.map((field) => field.options
-      ? { ...field, options: field.options.filter((option) => !SESSION_GRANTS.has(String(option.value))) } : field) }
-    return { ...event, payload: { ...payload, answerSpec } }
-  }
-
-  /**
    * Answer one pending interaction from its native response (native-turn.ts `nativeResponseFor`): a cancel, a
    * question's or plan's answers, a permission's chosen grant, or a confirmation.
    */
@@ -461,10 +449,6 @@ export class LiveNativeSession implements NativeSession {
     const live = this.live
     if (this.life.closed || !live) throw new BackendError(`${this.options.name} has no pending interaction with this id`, 'capability_denied')
     const grant = typeof response.value === 'string' ? response.value : undefined
-    if (grant && SESSION_GRANTS.has(grant) && this.launch.kind === 'droid-jsonrpc') {
-      throw new BackendError(`${this.options.name} cannot allow a tool for the session: its wire grants that permanently (agent-container #28852)`,
-        'capability_denied')
-    }
     const feedback = typeof response.feedback === 'string' ? response.feedback : undefined
     // A refusal that carries the caller's reason declines with it (a plan sent back); a bare one cancels.
     const reply: InteractionResponse = response.cancelled === true

@@ -128,11 +128,11 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
   interactionPolicy?: OperatorInteractionPolicy
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
-  /** Factory Droid, driven on its streamed JSON-RPC mode (its row's `droid-jsonrpc` wire, WireBackend). */
+  /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
   droidBin: string
   /** Exo, driven on its HTTP service (ExoBackend). */
   exoBin: string
-  /** openclaw, driven on `openclaw acp` (its row's ACP wire, WireBackend). */
+  /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
   openclawBin: string
   primeBin: string
   primeTimeoutMs: number

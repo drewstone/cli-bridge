@@ -1,13 +1,12 @@
 /**
  * One harness as a Bridge backend, from its registry launch: a one-shot turn and a retained session both run on
  * the harness's shared wire driver (sdk-cli-runner `wire/<kind>`) through {@link openNativeSession}. The ACP
- * agents (`acpAgentLaunch` below), Factory Droid (`droid-jsonrpc`) and OpenClaw (`acp`) are each one of these, built
- * from their launch; what only the Bridge prepares for a launch (a credential file, a model-id alias, a usage
+ * agents (`acpAgentLaunch` below) are each one of these, built from their launch; what only the Bridge prepares for a launch (a credential file, a model-id alias, a usage
  * reader outside the wire) is the agent's {@link WireAgentHooks}.
  *
  * The agent answers with the model its own configuration names: the model id is the bare backend name (the
  * harness id) or its alias, and `<name>/<model>` is refused, unless the agent selects its model per session
- * (Grok, Droid): then `<name>/<model>` sets that model and the profile's reasoning effort (ACP config options,
+ * (Grok): then `<name>/<model>` sets that model and the profile's reasoning effort (ACP config options,
  * or the wire's own setting on any other wire), and `<name>` or `<name>/default` keeps its configured one.
  */
 
@@ -48,14 +47,14 @@ export interface WireAgentHooks {
   session?: AcpSessionControls
   /** The agent's own record of its token counts, for an ACP launch whose `usage` is `session-store`. */
   usageSource?: AcpUsageSource
-  /** Operator variables the agent reads beyond its launch's (Droid's `FACTORY_HOME_OVERRIDE`). */
+  /** Operator variables the agent reads beyond its launch's. */
   envPassthrough?: string[]
 }
 
 export interface WireBackendOptions {
-  /** Registry/backend name + model-id prefix: the harness id, e.g. 'hermes', 'factory-droids'. */
+  /** Registry/backend name + model-id prefix: the harness id, e.g. 'hermes', 'github-copilot'. */
   name: string
-  /** The Bridge's shorter key for the agent (`copilot`, `droid`), also accepted as its model id. */
+  /** The Bridge's shorter key for the agent (`copilot`, `dsh`), also accepted as its model id. */
   alias?: string
   /** Binary to spawn, e.g. 'hermes'. */
   bin: string

@@ -16,7 +16,6 @@ import type { NativeSessionBackend, RetainedJournalBinding } from './backends/ty
 import { join, resolve } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
-import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import { serve } from '@hono/node-server'
 import { signedInBackends } from './default-backends.js'
 import { JAIL_BACKEND_ENV, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV, anyBackendSpawnsOnHost, assertListenerConfig, loadConfig, localBackends, type Config } from './config.js'
@@ -27,10 +26,12 @@ import { BackendRegistry } from './backends/registry.js'
 import { createLocalBackend } from './backends/local.js'
 import { ClaudishBackend } from './backends/claudish.js'
 import { CodexBackend } from './backends/codex.js'
-import { WireBackend, acpAgentHooks, acpAgentLaunch, rowLaunch } from './backends/wire-backend.js'
+import { WireBackend, acpAgentHooks, acpAgentLaunch } from './backends/wire-backend.js'
 import { OneShotBackend } from './backends/one-shot.js'
+import { DroidBackend } from './backends/droid.js'
 import { ExoBackend } from './backends/exo.js'
 import { oneShotAgents } from './backends/one-shot-agents.js'
+import { OpenclawBackend } from './backends/openclaw.js'
 import { PrimeBackend } from './backends/prime.js'
 import { SandboxBackend } from './backends/sandbox.js'
 import { createProfileCatalog, type ProfileCatalog } from './profiles/loader.js'
@@ -216,16 +217,11 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
       registry.register(new OneShotBackend({ name: harness, alias: name, bin: config[`${name}Bin`], agent: oneShotAgents[name],
         timeoutMs: config.cliTimeoutMsDefault }))
     } else if (kind === 'droid') {
-      // Droid selects its model per session (`factory-droids/custom:<id>`) and reads its home from FACTORY_HOME_OVERRIDE.
-      const row = HARNESS_ROWS['factory-droids']
-      registry.register(new WireBackend({ name: harness, alias: name, bin: config.droidBin, launch: rowLaunch(row, 'droid-jsonrpc'), row,
-        hooks: { session: { models: true }, envPassthrough: ['FACTORY_HOME_OVERRIDE'] }, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
+      registry.register(new DroidBackend({ bin: config.droidBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'exo') {
       registry.register(new ExoBackend({ bin: config.exoBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'openclaw') {
-      const row = HARNESS_ROWS.openclaw
-      registry.register(new WireBackend({ name: harness, bin: config.openclawBin, launch: rowLaunch(row, 'acp'), row,
-        timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
+      registry.register(new OpenclawBackend({ bin: config.openclawBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'prime') {
       registry.register(new PrimeBackend({
         bin: config.primeBin,
