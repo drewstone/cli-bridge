@@ -30,7 +30,6 @@ import { WireBackend, wireAgentHooks, wireAgentLaunch } from './backends/wire-ba
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
 import { OneShotBackend } from './backends/one-shot.js'
-import { DroidBackend } from './backends/droid.js'
 import { ExoBackend } from './backends/exo.js'
 import { oneShotAgents } from './backends/one-shot-agents.js'
 import { OpenclawBackend } from './backends/openclaw.js'
@@ -221,8 +220,6 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     } else if (kind === 'one-shot') {
       registry.register(new OneShotBackend({ name: harness, alias: name, bin: config[`${name}Bin`], agent: oneShotAgents[name],
         timeoutMs: config.cliTimeoutMsDefault }))
-    } else if (kind === 'droid') {
-      registry.register(new DroidBackend({ bin: config.droidBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'exo') {
       registry.register(new ExoBackend({ bin: config.exoBin, timeoutMs: config.cliTimeoutMsDefault, jailEnv }))
     } else if (kind === 'openclaw') {
@@ -268,7 +265,8 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   // Rows of the turns this Bridge runs, for harnesses that have no hook of their own. Off when config omits it.
   const changes = config.changeLedger ? new ChangeRecorder(config.changeLedger.dir) : undefined
   if (changes) extras.shutdownHooks.unshift(async () => await changes.settled())
-  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
+  const retained = new RetainedSessionService({ store: sessions, registry, runs, changes, hostConfiguration: config.hostConfiguration, interactionPolicy: config.interactionPolicy,
+    subscriptionsOnly: config.subscriptionsOnly, resolveNativeJail: (request, backend) => hostRequestJail(request, backend, jailEnv),
     rawCaptureDir: config.rawCaptureDir,
     observeJournal: onRunRedaction && ((binding, values) => {
       const redactor = privateCopyRedactor(values)

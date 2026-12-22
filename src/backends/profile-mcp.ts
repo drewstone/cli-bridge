@@ -787,6 +787,21 @@ export function materializeMcpServersForGemini(
 }
 
 /**
+ * The turn's MCP servers in the shared wire client's `SessionMcpServer` shape, for a wire that takes them when its
+ * session opens (Droid): a stdio server's variables and an HTTP server's headers as records.
+ */
+export function buildSessionMcpServers(specs: Record<string, McpServerSpec> | null): Array<Record<string, unknown>> {
+  if (!specs) return []
+  const out: Array<Record<string, unknown>> = []
+  for (const [name, spec] of Object.entries(specs)) {
+    if (spec.enabled === false) continue
+    if (isStdioMcpSpec(spec) && spec.command) out.push({ name, command: spec.command, args: spec.args ?? [], env: { ...spec.env } })
+    else if ((spec.type === 'http' || spec.type === 'sse') && spec.url) out.push({ name, url: spec.url, headers: { ...spec.headers } })
+  }
+  return out
+}
+
+/**
  * Build the ACP `session/new` `mcpServers` param array from a normalized
  * spec map. ACP takes MCP servers INLINE as a JSON-RPC param (no temp
  * file). The schema (verified live against `hermes acp`, protocol v1)

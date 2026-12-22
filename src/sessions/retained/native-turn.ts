@@ -11,6 +11,8 @@ import {
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
+  CONTRACT_MAX_JSON_BYTES,
+  CONTRACT_MAX_STRING_LENGTH,
   interactionRequestDigest,
   permissionAnswerSpec,
   type AgentEnvironmentEvent,
@@ -32,11 +34,8 @@ import {
 import type { Run } from '../../runs/registry.js'
 import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
-import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
 import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
-import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
-import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
 import { numberValue, recordValue, stringValue } from './json-values.js'
@@ -72,8 +71,8 @@ type DeferAnswer = (answer: Promise<void>) => void
 
 /**
  * The one turn driver: it owns the loop, the raw fallback, deferred answers
- * and the failing catch. opencode's step is `opencodeStep`, Droid's `droidStep`, OpenClaw's `openclawStep`, and
- * every shared wire client's (live-session-native.ts) is `liveStep`.
+ * and the failing catch. opencode's step is `opencodeStep`, OpenClaw's `openclawStep`, and every other shared wire
+ * client's (live-session-native.ts) is `liveStep`.
  */
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
   const { native, run, prompt, backendName } = input
@@ -85,10 +84,9 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     void answer.catch(() => {})
     answers.push(answer)
   }
-  const step = native instanceof OpencodeNativeSession ? opencodeStep(input, native, deferAnswer)
-    : native instanceof DroidNativeSession ? droidStep(input)
-    : native instanceof OpenclawNativeSession ? openclawStep(input)
-    : native instanceof LiveNativeSession ? liveStep(input, native, deferAnswer) : null
+  const step = native instanceof OpenclawNativeSession ? openclawStep(input)
+    : native instanceof LiveNativeSession ? native.wire === 'opencode-http' ? opencodeStep(input, native, deferAnswer)
+      : liveStep(input, native, deferAnswer) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
       const event = recordValue(raw)
@@ -161,73 +159,6 @@ function admitInteraction(
 
 function settledStatus(failure: string | null): StreamEvent {
   return { type: 'status', status: failure ? 'failed' : 'completed', ...(failure ? { detail: failure } : {}) }
-}
-
-/**
- * Factory Droid's step: one session notification to canonical events, or null to keep it as `raw`. Each
- * assistant text block (by message and block) is one content part fed by its deltas; a tool call is one tool
- * part, pending when Droid streams it, running when it executes and ended by its result. The settle frame
- * carries the turn's usage. A steer's receipt stays raw.
- */
-function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
-  const parts = new Map<string, { index: number; text: string }>()
-  const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
-  let nextContentIndex = 0
-  const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const content = (key: string, kind: 'text' | 'reasoning', delta: string): StreamEvent[] => {
-    let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
-    entry.text += delta
-    return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, delta)]
-  }
-  const tool = (id: string, status: 'pending' | 'running' | 'completed' | 'error', fields: { name?: string; args?: Record<string, unknown> },
-    outcome?: Record<string, unknown>): StreamEvent[] => {
-    const known = tools.get(id) ?? { name: 'tool', args: {}, status: null }
-    const args = fields.args && Object.keys(fields.args).length > 0 ? fields.args : known.args
-    const next = { name: fields.name ?? known.name, args, status }
-    tools.set(id, next)
-    if (status === known.status && args === known.args) return []
-    return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, next.name, args, status, outcome) }]
-  }
-  return (event) => {
-    const type = String(event.type ?? '')
-    if (type === DROID_TURN_SETTLED) {
-      const usage = recordValue(event.usage)
-      const read = (key: string) => numberValue(usage?.[key]) ?? undefined
-      const counted = [read('inputTokens'), read('outputTokens')].some((count) => count !== undefined && count > 0)
-      return [
-        ...(counted ? [raw(usageEnvironmentEvent({ input: read('inputTokens'), output: read('outputTokens'), reasoning: read('thinkingTokens'),
-          cacheRead: read('cacheReadTokens'), cacheWrite: read('cacheCreationTokens') }, undefined))] : []),
-        settledStatus(typeof event.error === 'string' ? sanitizeUpstreamErrorDetail(event.error) : null),
-      ]
-    }
-    if ((type === 'assistant_text_delta' || type === 'thinking_text_delta') && typeof event.textDelta === 'string') {
-      const key = `${type}:${String(event.messageId)}:${String(event.blockIndex)}`
-      return event.textDelta ? content(key, type === 'thinking_text_delta' ? 'reasoning' : 'text', event.textDelta) : []
-    }
-    if (type === 'tool_call') {
-      const use = recordValue(event.toolUse)
-      const id = stringValue(use?.id)
-      if (!id) return null
-      return tool(id, tools.get(id)?.status ?? 'pending', { name: stringValue(use?.name) ?? undefined, args: recordValue(use?.input) ?? undefined })
-    }
-    if (type === 'tool_execution_phase_changed') {
-      const id = stringValue(event.toolUseId)
-      return id && event.phase === 'executing' ? tool(id, 'running', { name: stringValue(event.toolName) ?? undefined }) : []
-    }
-    if (type === 'tool_result') {
-      const id = stringValue(event.toolUseId)
-      if (!id) return null
-      const output = typeof event.content === 'string' ? event.content : event.content === undefined ? null : JSON.stringify(event.content)
-      return event.isError === true ? tool(id, 'error', {}, { error: output || 'tool failed' }) : tool(id, 'completed', {}, { output })
-    }
-    // Messages, text and turn boundaries, working state, the queue, settings, MCP status, the title and token gauges
-    // are not a turn's output: text arrives as deltas and usage with the settle frame.
-    if (['create_message', 'assistant_text_complete', 'thinking_text_complete', 'agent_turn_completed', 'droid_working_state_changed',
-      'queued_messages_changed', 'settings_updated', 'mcp_status_changed', 'session_title_updated', 'session_token_usage_changed'].includes(type)) return []
-    return null
-  }
 }
 
 /**
@@ -361,25 +292,22 @@ function interactionForm(payload: Record<string, unknown>, ask: unknown): Intera
 }
 
 /**
- * opencode's step: one `/event` record to canonical events, or null to keep it as `raw`. Text and
- * reasoning arrive as part snapshots plus `message.part.delta` appends, one content index per part;
- * a user message's parts (the prompt and steers) are not output. Each `step-finish` part is one
- * model call's usage. The first failure sticks, as in one-shot; an abort is the run's own.
+ * opencode's step: one frame of its live session (live-session-native.ts, on the shared `opencode-http` driver) to
+ * canonical events, or null to keep it as `raw`. Text, reasoning and interactions read as every live session's do
+ * (`liveStep`); a tool call is running from its start and ends with its shell outcome; each step receipt is one
+ * model call's usage, with the model that answered it. The first failure sticks, as in one-shot; an abort is the
+ * run's own. A provider retry wait past the Bridge's limit fails the turn as `opencode run` does, instead of leaving
+ * it asleep until a caller's timeout.
  */
 function opencodeStep(
   input: NativeTurnInput,
-  native: OpencodeNativeSession,
+  native: LiveNativeSession & { readonly outputTokenCap?: number },
   deferAnswer: DeferAnswer,
-): (event: Record<string, unknown>) => StreamEvent[] | null {
+): (frame: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
-  const userMessages = new Set<string>()
-  let latestUserId: string | undefined
-  let structuredValue: unknown
-  const parts = new Map<string, { index: number; kind: 'text' | 'reasoning'; text: string }>()
-  const tools = new Map<string, string>()
-  const steps = new Set<string>()
-  const models = new OpencodeModelObservations()
-  let nextContentIndex = 0
+  const live = liveStep(input, native, deferAnswer)
+  const tools = new Map<string, { name: string; args: Record<string, unknown>; status: string }>()
+  const reportedModels = new Set<string>()
   let processing = false
   let failure: string | null = null
   /** The current model call wrote answer text or called a tool. */
@@ -387,8 +315,6 @@ function opencodeStep(
   /** The turn's last step receipt so far: why it ended, what it spent, and whether that call wrote anything. */
   let lastStep: { reason: unknown; tokens: unknown; wrote: boolean } | undefined
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
-  const modelEvents = (match: ReturnType<OpencodeModelObservations['observeRetained']>): StreamEvent[] =>
-    match?.first ? [raw({ type: 'raw', data: { model: match.model, provider_models: [match.model] } })] : []
   const fail = (error: Record<string, unknown> | null): void => {
     if (!error || error.name === 'MessageAbortedError') return
     const message = stringValue(recordValue(error.data)?.message) ?? stringValue(error.name) ?? undefined
@@ -396,134 +322,80 @@ function opencodeStep(
     const capped = message === undefined ? undefined : opencodeOutputCapError(message, error)
     failure ??= capped === undefined ? sanitizeUpstreamErrorDetail(message) : `${OUTPUT_CAP_FAILURE}: ${sanitizeUpstreamErrorDetail(capped)}`
   }
-  // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
-  const content = (partId: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
-    let entry = parts.get(partId)
-    if (!entry) parts.set(partId, entry = { index: nextContentIndex++, kind, text: '' })
-    const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
-    if (!appended) return []
-    entry.text += appended
-    if (entry.kind === 'text') wrote = true
-    return [(entry.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, appended)]
-  }
-  return (event) => {
-    const type = String(event.type ?? '')
-    const props = recordValue(event.properties) ?? {}
-    if (type === OPENCODE_TURN_SETTLED) {
+  return (frame) => {
+    const type = String(frame.type ?? '')
+    if (type === LIVE_TURN_SETTLED) {
+      if (typeof frame.error === 'string')
+        fail(recordValue(recordValue(frame.native)?.error) ?? { name: 'Error', data: { message: frame.error } })
       // A turn whose last model call stopped at the output cap before it wrote anything has no answer to complete,
       // whatever its earlier calls did.
       if (!failure && lastStep?.reason === 'length' && !lastStep.wrote)
         failure = `${OUTPUT_CAP_FAILURE}: ${opencodeOutputCapMessage(native.outputTokenCap, lastStep.tokens)}`
       if (!native.outputSchemaDigest || failure) return [settledStatus(failure)]
-      const receipt = agentStructuredOutputReceiptSchema.safeParse({
-        schemaDigest: native.outputSchemaDigest,
-        value: structuredValue,
-      })
+      const receipt = agentStructuredOutputReceiptSchema.safeParse({ schemaDigest: native.outputSchemaDigest, value: frame.structured })
       if (!receipt.success) return [settledStatus('OpenCode completed without the required native structured output')]
       return [raw({ type: 'structured_output', data: receipt.data }), settledStatus(null)]
     }
-    if (type === 'message.updated') {
-      const info = recordValue(props.info)
-      const id = stringValue(info?.id)
-      if (info?.role === 'user') {
-        if (id && !userMessages.has(id)) {
-          userMessages.add(id)
-          latestUserId = id
-          structuredValue = undefined
-        }
-        return []
-      }
-      fail(recordValue(info?.error))
-      if (native.outputSchemaDigest && latestUserId && info?.role === 'assistant' && info.parentID === latestUserId &&
-        recordValue(info.time)?.completed !== undefined) {
-        structuredValue = info.structured
-      }
-      return modelEvents(models.observeRetained(event, native.providerSessionId()))
+    if (type !== LIVE_WIRE_EVENT) return null
+    const event = recordValue(frame.event) ?? {}
+    const kind = String(event.kind ?? '')
+    const out: StreamEvent[] = []
+    if (!processing && (kind === 'text' || kind === 'reasoning' || kind === 'tool' || kind === 'usage')) {
+      processing = true
+      out.push({ type: 'status', status: 'processing' })
     }
-    if (type === 'message.part.delta') {
-      const partId = stringValue(props.partID)
-      const messageId = stringValue(props.messageID)
-      const delta = props.delta
-      if (!partId || !messageId || props.field !== 'text' || typeof delta !== 'string') return null
-      if (userMessages.has(messageId)) return []
-      return content(partId, parts.get(partId)?.kind ?? 'text', delta)
+    if (kind === 'text') {
+      if (stringValue(event.delta)) wrote = true
+      return [...out, ...(live(frame) ?? [])]
     }
-    if (type === 'message.part.updated') {
-      const part = recordValue(props.part)
-      const partId = stringValue(part?.id)
-      const messageId = stringValue(part?.messageID)
-      if (!part || !partId || !messageId) return null
-      if (userMessages.has(messageId) || part.synthetic === true) return []
-      const kind = part.type
-      if (kind === 'text' || kind === 'reasoning') return content(partId, kind, null, typeof part.text === 'string' ? part.text : '')
-      if (kind === 'tool') {
-        const id = stringValue(part.callID) ?? partId
-        const name = stringValue(part.tool) ?? 'tool'
-        const state = recordValue(part.state) ?? {}
-        const shell = opencodeShellOutcome(name, state)
-        const status = shell?.error ? 'error' : state.status
-        if ((status !== 'pending' && status !== 'running' && status !== 'completed' && status !== 'error') || tools.get(id) === status) return []
-        // A call's first part arrives during the model call that made it; later ones may arrive after it ended.
-        if (!tools.has(id)) wrote = true
-        tools.set(id, status)
-        const outcome = status === 'completed' ? { output: state.output }
-          : shell?.error ? { error: state.error ?? shell.error, result: state.output }
-          : status === 'error' ? { error: state.error } : undefined
-        return [{ type: 'message.part.updated',
-          part: toolPart(sessionId, run.id, id, name, recordValue(state.input) ?? {}, status, outcome, shell?.exitCode) }]
+    if (kind === 'tool') {
+      const id = stringValue(event.id)
+      if (!id) return null
+      const known = tools.get(id)
+      // A call's start arrives during the model call that made it; its result may arrive after that call ended.
+      if (!known) wrote = true
+      const name = known?.name ?? stringValue(event.name) ?? 'tool'
+      const args = recordValue(event.input) ?? known?.args ?? {}
+      const exitCode = event.exitCode === null ? null : numberValue(event.exitCode) ?? undefined
+      const ended = event.phase === 'result'
+      const shell = ended ? opencodeShellOutcome(name, { status: event.isError === true ? 'error' : 'completed',
+        ...(exitCode === undefined ? {} : { metadata: { exit: exitCode } }) }) : undefined
+      const status = !ended ? 'running' : shell?.error || event.isError === true ? 'error' : 'completed'
+      if (known?.status === status) return out
+      tools.set(id, { name, args, status })
+      const output = typeof event.output === 'string' ? event.output : event.output === undefined ? undefined : JSON.stringify(event.output)
+      const outcome = status === 'completed' ? { output: output ?? null }
+        : shell?.error ? { error: event.isError === true ? output || shell.error : shell.error, result: output }
+        : status === 'error' ? { error: output || 'tool failed' } : undefined
+      return [...out, { type: 'message.part.updated', part: toolPart(sessionId, run.id, id, name, args, status, outcome, shell?.exitCode) }]
+    }
+    if (kind === 'usage') {
+      const part = recordValue(recordValue(event.record)?.part)
+      if (!part) return out
+      lastStep = { reason: part.reason, tokens: part.tokens, wrote }
+      wrote = false
+      const model = stringValue(event.model) ?? undefined
+      if (model && !reportedModels.has(model)) {
+        reportedModels.add(model)
+        out.push(raw({ type: 'raw', data: { model, provider_models: [model] } }))
       }
-      if (kind === 'step-start') {
-        if (processing) return []
-        processing = true
-        return [{ type: 'status', status: 'processing' }]
-      }
-      if (kind === 'step-finish') {
-        if (steps.has(partId)) return []
-        steps.add(partId)
-        lastStep = { reason: part.reason, tokens: part.tokens, wrote }
-        wrote = false
-        const match = models.observeRetained(event, native.providerSessionId())
-        const events = modelEvents(match)
-        const usage = opencodeStepUsage(part)
-        if (usage) events.push(raw(usageEnvironmentEvent({
-          input: usage.input_tokens, freshInput: usage.fresh_input_tokens, cacheRead: usage.cache_read_input_tokens,
-          cacheWrite: usage.cache_write_input_tokens, output: usage.output_tokens, reasoning: usage.reasoning_output_tokens,
-          estimatedCost: usage.estimated_cost,
-        }, match ? { model: match.model } : undefined)))
-        return events
-      }
-      return null
+      const usage = opencodeStepUsage(part)
+      if (usage) out.push(raw(usageEnvironmentEvent({
+        input: usage.input_tokens, freshInput: usage.fresh_input_tokens, cacheRead: usage.cache_read_input_tokens,
+        cacheWrite: usage.cache_write_input_tokens, output: usage.output_tokens, reasoning: usage.reasoning_output_tokens,
+        estimatedCost: usage.estimated_cost,
+      }, model ? { model } : undefined)))
+      return out
     }
-    if (type === 'session.error') {
-      fail(recordValue(props.error))
-      return []
-    }
-    if (type === 'permission.asked') {
-      const nativeId = stringValue(props.id)
-      if (!nativeId) return null
-      const permission = (stringValue(props.permission) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
-      const body = JSON.stringify({ patterns: props.patterns, metadata: props.metadata }).slice(0, 4_000)
-      const interaction = permissionInteraction(run, nativeId, `Permission: ${permission}`, body, sessionId,
-        input.providerName, input.environmentId)
-      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
-      // opencode waits on every permission request; one the bridge cannot publish is refused.
-      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
-      return [{ type: 'warning', code: 'unsupported_interaction', message: 'opencode emitted a permission request cli-bridge cannot publish' }]
-    }
-    // A retry status stays raw: it names the provider's wait. One past the Bridge's limit fails the turn as
-    // `opencode run` does, instead of leaving it asleep until a caller's timeout.
-    if (type === 'session.status') {
-      const status = recordValue(props.status)
-      if (status?.type !== 'retry') return []
-      const refusal = failure === null ? longRetryWait({ ...status, timestamp: Date.now() }) : null
+    if (kind === 'retry') {
+      const refusal = failure === null ? longRetryWait({ next: event.next, message: event.message, timestamp: Date.now() }) : null
       if (refusal) {
         failure = `${refusal.type}: ${sanitizeUpstreamErrorDetail(refusal.message)}`
         void native.interruptTurn().catch(() => {})
       }
-      return null
+      return [...out, raw(event)]
     }
-    if (type === 'session.updated' || type === 'session.diff' || type === 'permission.replied') return []
-    return null
+    return [...out, ...(live(frame) ?? [])]
   }
 }
 
@@ -571,6 +443,24 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
   }
 }
 
+/**
+ * A failed tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
+ * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
+ * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
+ * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
+ * characters (six bytes each once escaped) still fits. Both keep the tail, where a failure is reported, and say what was cut.
+ */
+const TOOL_OUTPUT_CHARS = Math.floor(CONTRACT_MAX_JSON_BYTES / 8)
+
+function tail(text: string, max: number, where: string): string {
+  if (text.length <= max) return text
+  const head = `[${text.length} chars, cut to the tail${where}] …`
+  let start = text.length - (max - head.length)
+  const unit = text.charCodeAt(start)
+  if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
+  return head + text.slice(start)
+}
+
 function toolPart(
   sessionId: string,
   runId: string,
@@ -596,11 +486,15 @@ function toolPart(
       time: { start: now, end: now },
     }
   } else {
+    const error = String(event?.error ?? event?.result ?? 'tool failed')
+    const cut = error.length > CONTRACT_MAX_STRING_LENGTH
+    // More of the text stays in output when only the error carried it.
+    const output = event?.result ?? (cut ? error : undefined)
     state = {
       status: 'error',
       input,
-      error: String(event?.error ?? event?.result ?? 'tool failed'),
-      output: event?.result,
+      error: tail(error, CONTRACT_MAX_STRING_LENGTH, cut && event?.result === undefined ? '; output holds more' : ''),
+      output: typeof output === 'string' ? tail(output, TOOL_OUTPUT_CHARS, '') : output,
       time: { start: now, end: now },
     }
   }

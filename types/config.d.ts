@@ -13,7 +13,7 @@ export declare const localHarnesses: readonly [readonly ['claude', 'claude-code'
  * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
  * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind.
  */
-export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['amp', 'amp', string, 'claude-stream']];
+export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['droid', 'factory-droids', string, 'droid-jsonrpc'], readonly ['amp', 'amp', string, 'claude-stream']];
 export type WireHarnessName = typeof wireHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
@@ -36,18 +36,14 @@ export declare const localBackends: readonly [...({
     harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
-    name: "amp" | "copilot" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
-    harness: "amp" | "deepseek-harness" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
+    name: "amp" | "copilot" | "droid" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
+    harness: "amp" | "deepseek-harness" | "factory-droids" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
     kind: 'wire';
 } | {
     name: "nanocode";
     harness: "nanocode";
     kind: 'one-shot';
 })[], {
-    readonly name: 'droid';
-    readonly harness: 'factory-droids';
-    readonly kind: 'droid';
-}, {
     readonly name: 'exo';
     readonly harness: 'exo';
     readonly kind: 'exo';
@@ -91,8 +87,6 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
     backends: Set<string>;
     /** Dedicated subscription consumers refuse API and unverified native routes. */
     subscriptionsOnly: boolean;
-    /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
-    droidBin: string;
     /** Exo, driven on its HTTP service (ExoBackend). */
     exoBin: string;
     /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */

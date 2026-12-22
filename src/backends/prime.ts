@@ -58,6 +58,7 @@
  * caller's whole `execution.timeoutMs` against a permanently broken tool.
  */
 
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
@@ -103,6 +104,7 @@ import {
 } from './profile-prompt.js'
 import { contentToText, extractImageAttachments } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
+import { OPERATOR_TRANSPORT_ENV_KEYS } from '../executors/host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { openNativeSession, type AcpUsage, type LiveNativeSession } from './live-session-native.js'
 import { liveChat, rowLaunch } from './wire-backend.js'
@@ -173,6 +175,8 @@ const PRIME_INHERITED_ENV_KEYS: readonly string[] = [
   'NVM_DIR',
   'PNPM_HOME',
   ...PRIME_KERNEL_ENV_PASSTHROUGH,
+  // The host's route to the network: kept for an unconfined child, dropped by the host spawner for a jailed one.
+  ...OPERATOR_TRANSPORT_ENV_KEYS,
 ]
 
 export function primeProcessEnvironment(
@@ -560,7 +564,10 @@ export class PrimeBackend implements NativeSessionBackend {
       requestTimeoutMs: this.defaultExecutionTimeoutMs > 0
         ? Math.min(this.defaultExecutionTimeoutMs, PRIME_REQUEST_TIMEOUT_CAP_MS)
         : PRIME_REQUEST_TIMEOUT_CAP_MS,
-      cleanup: () => home.cleanup(),
+      cleanup: async () => {
+        await shutdownPrimeDaemon(this.opts.bin, home.daemonSocketPath, prepared.env)
+        home.cleanup()
+      },
     }, signal)
     return { session: live, promptDir: home.promptDir }
   }
@@ -853,6 +860,20 @@ export class PrimeBackend implements NativeSessionBackend {
       },
     }
   }
+}
+
+/**
+ * prime-agent 0.10.5 serves each run from a daemon it starts at the run's socket, in a session of its own, so the
+ * daemon outlives the ACP process the Bridge stops, keeps running, and keeps the session's runtime lease: the
+ * session's next run is refused ("This session is currently open in another Rust build of Prime Agent"). A run
+ * ends by shutting its daemon down at that socket; `--force` also stops a worker that does not answer.
+ */
+async function shutdownPrimeDaemon(bin: string, socketPath: string, env: NodeJS.ProcessEnv): Promise<void> {
+  if (!existsSync(socketPath)) return
+  await new Promise<void>((resolve) => {
+    // `shutdown` takes its daemon from the environment only (0.10.5 refuses `--daemon-socket` there).
+    execFile(bin, ['shutdown', '--force', '--json'], { env: { ...env, PRIME_AGENT_DAEMON_SOCKET: socketPath }, timeout: 15_000 }, () => resolve())
+  })
 }
 
 /** Preserve a single user task exactly; serialize only genuine multi-message input. */

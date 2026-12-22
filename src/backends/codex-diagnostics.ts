@@ -11,7 +11,11 @@ export function completeCodexLog(buffer: BoundedDiagnosticBuffer): string | unde
  * its continuation lines to a failed request. Only the model id can leave that stream. */
 export function publicCodexStderr(buffer: BoundedDiagnosticBuffer): string {
   if (buffer.totalBytes !== buffer.retainedBytes) return ''
-  const log = buffer.render()
+  return publicCodexText(buffer.render())
+}
+
+/** Codex's output up to its first subscriber (telemetry) line: what the driver's own failure messages may relay. */
+export function publicCodexText(log: string): string {
   const trace = /^(?:\d{4}-\d\d-\d\dT[\d:.]+Z +(?:INFO|WARN) |\{.*"level":"(?:INFO|WARN)"|.*(?:turn\{.*thread\.id=|"name":"turn"))/mu.exec(log)
   return trace ? log.slice(0, trace.index) : log
 }

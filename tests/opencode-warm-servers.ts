@@ -7,14 +7,23 @@ export function observeWarmServers() {
   const ready = new Set<string>()
   const prompts: string[] = []
   const replies = channel('http.client.response.finish')
+  const sends = channel('http.client.request.start')
+  const serverOf = (request: ClientRequest & { socketPath?: string }) =>
+    request.socketPath?.includes('/.cli-bridge-ocs-') ? request.socketPath : undefined
   const observe = (message: unknown) => {
     const { request, response } = message as { request: ClientRequest & { socketPath?: string }; response: IncomingMessage }
-    const socket = request.socketPath
-    if (!socket?.includes('/.cli-bridge-ocs-')) return
-    if (request.path === '/config' && response.statusCode === 200) ready.add(socket)
-    if (request.path.endsWith('/prompt_async') && response.statusCode === 204) prompts.push(socket)
+    const socket = serverOf(request)
+    if (socket && request.path === '/config' && response.statusCode === 200) ready.add(socket)
+  }
+  // The shared opencode-http driver sends a prompt as `POST /session/:id/message` (sdk-cli-runner wire/opencode), which
+  // answers when the turn ends; a turn the Bridge ends first (a long retry wait, a cancel) never gets that answer.
+  const observeSend = (message: unknown) => {
+    const { request } = message as { request: ClientRequest & { socketPath?: string } }
+    const socket = serverOf(request)
+    if (socket && request.method === 'POST' && /^\/session\/[^/?]+\/message(?:\?|$)/u.test(request.path)) prompts.push(socket)
   }
   replies.subscribe(observe)
+  sends.subscribe(observeSend)
   return {
     beforeSend() {
       const available = new Set(ready)
@@ -26,6 +35,6 @@ export function observeWarmServers() {
         return first!
       }
     },
-    close: () => replies.unsubscribe(observe),
+    close: () => { replies.unsubscribe(observe); sends.unsubscribe(observeSend) },
   }
 }

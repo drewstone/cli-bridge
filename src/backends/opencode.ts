@@ -61,8 +61,8 @@ import { withResolvedResources } from '../profile-resources.js'
 import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-budget.js'
 export { outputCapPluginSource } from './opencode-output-budget.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
-import { opencodeNativeCapabilities, startOpencodeNativeSession, type OpencodeStandbySession } from './opencode-native-start.js'
-import { OPENCODE_TURN_SETTLED } from './opencode-native-session.js'
+import { opencodeNativeCapabilities, standbyRunEvents, startOpencodeNativeSession, type OpencodeStandbySession } from './opencode-serve.js'
+import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT } from './live-session-native.js'
 import { OpencodeStandbyPool, opencodeSessionLaunchKey, opencodeSessionLaunchRequest, opencodeStandbyEnabled, opencodeStandbyKey,
   opencodeStandbyRequest } from './opencode-standby.js'
 import { hostRequestJail } from '../jail/host-request.js'
@@ -238,7 +238,8 @@ export class OpencodeBackend implements NativeSessionBackend {
   }
 
   /**
-   * One retained `opencode serve` (opencode-native-session.ts); a steer is opencode's own mid-turn input. A new
+   * One retained `opencode serve` (opencode-serve.ts) on the shared `opencode-http` driver; a steer is opencode's own
+   * mid-turn input. A new
    * session whose launch matches a server started before it (`prestartSession`) takes that server, so its first
    * prompt does not wait for OpenCode to start and load.
    */
@@ -342,7 +343,7 @@ export class OpencodeBackend implements NativeSessionBackend {
       return undefined
     }
     // The profile this server was started with, which is this request's own: the launch digests agree.
-    if (server.receipt) req.profile_materialization_receipt = server.receipt
+    if (server.profileReceipt) req.profile_materialization_receipt = server.profileReceipt
     return server
   }
 
@@ -388,7 +389,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     // turn's server. Only the real host runner: a test's spawner answers as `opencode run`, not as a server.
     const launch = this.spawner === scopedHostSpawner && opencodeStandbyEnabled()
       ? opencodeStandbyKey(req, cwd, session !== null, outputTokenFlag) : undefined
-    // A waiting server holds no executor slot (opencode-native-start.ts parks it). Once every slot is taken the
+    // A waiting server holds no executor slot (opencode-serve.ts parks it). Once every slot is taken the
     // waiting servers stop all the same, so a busy host does not also keep idle OpenCode processes: this turn may
     // still use the server that waited for it.
     const free = freeRunnerSlots()
@@ -758,7 +759,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     const sessionID = standby.providerSessionId()
     try {
       // The receipt of the profile this server was started with, which is this request's own.
-      if (standby.receipt) req.profile_materialization_receipt = standby.receipt
+      if (standby.profileReceipt) req.profile_materialization_receipt = standby.profileReceipt
       if (standby.runner.pid !== undefined) {
         watch.pid = standby.runner.pid
         yield runnerDelta(this.name, standby.runner.pid, standby.runner, req.mode ?? 'byob', cwd, req)
@@ -769,7 +770,7 @@ export class OpencodeBackend implements NativeSessionBackend {
         yield { internal_session_id: sessionID }
       }
       const progressIntervalMs = Math.max(10, Number(process.env.OPENCODE_PROGRESS_MS ?? 30_000))
-      const shapes = standbyRunEvents()
+      const shapes = standbyRunEvents(sessionID)
       try {
         for await (const next of quietProgress(standby.turn(prompt, signal, req.toolChoice) as AsyncIterable<Record<string, unknown>>, progressIntervalMs)) {
           if ('elapsedMs' in next) {
@@ -777,14 +778,14 @@ export class OpencodeBackend implements NativeSessionBackend {
             continue
           }
           const event = next.event
-          if (event.type === OPENCODE_TURN_SETTLED) break
           // `opencode run` answers a permission request with a refusal; so does this turn.
-          const asked = (event.properties as { id?: unknown } | undefined)?.id
-          if (event.type === 'permission.asked' && typeof asked === 'string') {
-            await standby.respondToNativeInteraction(asked, { value: 'reject' }).catch(() => {})
+          const asked = event.type === LIVE_WIRE_EVENT ? event.event as { kind?: unknown; id?: unknown } : undefined
+          if (asked?.kind === 'interaction' && typeof asked.id === 'string') {
+            await standby.respondToNativeInteraction(asked.id, { value: 'reject' }).catch(() => {})
             continue
           }
           for (const ev of shapes(event)) if (yield* reader.read(ev)) return
+          if (event.type === LIVE_TURN_SETTLED) break
         }
       } catch (error) {
         if (!signal.aborted) {
@@ -831,57 +832,6 @@ function freeRunnerSlots(): number {
     host.max === 0 ? Number.POSITIVE_INFINITY : host.max - host.in_flight)
 }
 
-/**
- * A standby server's event as the lines `opencode run --format json --thinking` prints for it (opencode 1.19.6,
- * cli/cmd/run.ts): a finished text or reasoning part, a finished tool part, each step's start and receipt, and a
- * session error. The signals plugin prints to the server's stdout, which carries no order against this stream, so
- * its three lines are made here from the same bus events the plugin reads. A user message's parts are not output.
- */
-function standbyRunEvents(): (event: Record<string, unknown>) => Record<string, unknown>[] {
-  const userMessages = new Set<string>()
-  const printed = new Set<string>()
-  const once = (key: string): boolean => !printed.has(key) && printed.add(key).has(key)
-  const record = (value: unknown): Record<string, unknown> | undefined =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-  return (event) => {
-    const props = record(event.properties) ?? {}
-    if (event.type === 'message.updated') {
-      const info = record(props.info)
-      if (info?.role === 'user' && typeof info.id === 'string') userMessages.add(info.id)
-      if (info?.role !== 'assistant' || info.error) return []
-      return [{ type: OPENCODE_MODEL_SIGNAL, sessionID: info.sessionID, messageID: info.id, providerID: info.providerID, modelID: info.modelID }]
-    }
-    if (event.type === 'session.status') {
-      const status = record(props.status)
-      if (status?.type !== 'retry') return []
-      return [{ type: RETRY_SIGNAL_TYPE, sessionID: props.sessionID, attempt: status.attempt, message: status.message, next: status.next, timestamp: Date.now() }]
-    }
-    if (event.type === 'session.error') {
-      return props.error ? [{ type: 'error', timestamp: Date.now(), sessionID: props.sessionID, error: props.error }] : []
-    }
-    const part = record(props.part)
-    if (event.type !== 'message.part.updated' || !part || typeof part.id !== 'string') return []
-    if (typeof part.messageID === 'string' && userMessages.has(part.messageID)) return []
-    const line = (type: string): Record<string, unknown> => ({ type, timestamp: Date.now(), sessionID: part.sessionID, part })
-    if (part.type === 'tool') {
-      const state = record(part.state)
-      const lines: Record<string, unknown>[] = []
-      if (state?.status === 'running' && once(`start ${part.id}`)) {
-        lines.push({ type: TOOL_START_SIGNAL_TYPE, partSession: part.sessionID, timestamp: Date.now(),
-          part: { type: 'tool', id: part.id, callID: part.callID, tool: part.tool, state: { status: 'running', input: state.input } } })
-      }
-      if ((state?.status === 'completed' || state?.status === 'error') && once(`tool ${part.id}`)) lines.push(line('tool_use'))
-      return lines
-    }
-    if (part.type === 'step-start') return once(`step ${part.id}`) ? [line('step_start')] : []
-    if (part.type === 'step-finish') return once(`step ${part.id}`) ? [line('step_finish')] : []
-    if ((part.type === 'text' || part.type === 'reasoning') && record(part.time)?.end !== undefined) {
-      return once(`text ${part.id}`) ? [line(part.type)] : []
-    }
-    return []
-  }
-}
-
 /** A source's items, with a mark each time it has been quiet for `intervalMs`, as `readProcessLines` marks stdout. */
 async function* quietProgress<T>(source: AsyncIterable<T>, intervalMs: number): AsyncGenerator<{ event: T } | { elapsedMs: number }> {
   const iterator = source[Symbol.asyncIterator]()
@@ -911,7 +861,7 @@ async function* quietProgress<T>(source: AsyncIterable<T>, intervalMs: number): 
 
 /**
  * One turn's reading of the runner's events. `opencode run --format json` prints them on stdout; a standby server
- * (opencode-standby.ts) sends the same parts on its event stream, and `standbyRunEvents` gives them these shapes.
+ * (opencode-standby.ts) runs on the shared driver, and `standbyRunEvents` gives its frames these shapes.
  */
 class OpencodeTurnReader {
   internalSessionId: string | undefined
@@ -1506,8 +1456,8 @@ function providerStatus(value: unknown): number | undefined {
  * call on this backend. The part is on opencode's bus as `message.part.updated` with status
  * `running` from the moment the tool starts.
  */
-const RETRY_SIGNAL_TYPE = 'cli-bridge.opencode-retry'
-const TOOL_START_SIGNAL_TYPE = 'cli-bridge.opencode-tool-start'
+export const RETRY_SIGNAL_TYPE = 'cli-bridge.opencode-retry'
+export const TOOL_START_SIGNAL_TYPE = 'cli-bridge.opencode-tool-start'
 const SIGNAL_PLUGIN = `// Written by cli-bridge for this turn. Prints retry status, tool starts, and native assistant model metadata.
 export const CliBridgeSignals = async () => {
   const started = new Set()

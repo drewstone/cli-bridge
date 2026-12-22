@@ -44,10 +44,10 @@
     "@tangle-network/agent-interface": "5.10.56",
     "@tangle-network/agent-profile-materialize": "1.1.480",
     "@tangle-network/agent-trace-contract": "^2.1.0",
-    "@tangle-network/cli-agent-registry": "0.15.647",
+    "@tangle-network/cli-agent-registry": "0.15.652",
     "@tangle-network/harness-sessions": "1.0.35",
     "@tangle-network/hub-sdk": "^1.0.5",
-    "@tangle-network/sdk-cli-runner": "0.3.92",
+    "@tangle-network/sdk-cli-runner": "0.3.102",
     "hono": "^4.13.14",
     "zod": "^4.6.7"
   },

@@ -52,6 +52,7 @@ export const wireHarnesses = [
   wireHarness('grok', 'grok', 'acp'),
   wireHarness('dsh', 'deepseek-harness', 'acp'),
   wireHarness('goose', 'goose', 'acp'),
+  wireHarness('droid', 'factory-droids', 'droid-jsonrpc'),
   wireHarness('amp', 'amp', 'claude-stream'),
 ] as const
 export type WireHarnessName = typeof wireHarnesses[number][0]
@@ -84,7 +85,6 @@ export const localBackends = [
   ...localHarnesses.map(([name, harness]) => ({ name, harness, kind: 'native' as const })),
   ...wireHarnesses.map(([name, harness]) => ({ name, harness, kind: 'wire' as const })),
   ...oneShotHarnesses.map(([name, harness]) => ({ name, harness, kind: 'one-shot' as const })),
-  { name: 'droid', harness: 'factory-droids', kind: 'droid' },
   { name: 'exo', harness: 'exo', kind: 'exo' },
   { name: 'openclaw', harness: 'openclaw', kind: 'openclaw' },
   { name: 'prime', harness: 'prime', kind: 'prime' },
@@ -139,8 +139,6 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
   interactionPolicy?: OperatorInteractionPolicy
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
-  /** Factory Droid, driven on its streamed JSON-RPC mode (DroidBackend). */
-  droidBin: string
   /** Exo, driven on its HTTP service (ExoBackend). */
   exoBin: string
   /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
@@ -390,7 +388,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],
     ])) as NativeHarnessConfig,
     ...Object.fromEntries([...wireHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as WireHarnessConfig,
-    droidBin: env.DROID_BIN ?? 'droid',
     exoBin: env.EXO_BIN ?? 'exo',
     openclawBin: env.OPENCLAW_BIN ?? 'openclaw',
     primeBin: env.PRIME_BIN ?? 'prime-agent',

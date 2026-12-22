@@ -336,6 +336,8 @@ export class PiBackend implements NativeSessionBackend {
   readonly name = 'pi'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
+  /** A session's Pi files are in sessionRoot/cli-bridge/sha256(session id) (pi-inference-transport.ts `sessionDir`). */
+  readonly nativeStatePerSession = 'always'
   private readonly spawner: Spawner
   private readonly transportResolver: PiInferenceTransportResolver
 

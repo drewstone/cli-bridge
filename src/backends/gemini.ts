@@ -65,8 +65,19 @@ export const GEMINI_ENV_PASSTHROUGH_KEYS: readonly string[] = ['GEMINI_API_KEY',
 /** Bound on every retained-session request except a prompt. */
 const NATIVE_REQUEST_TIMEOUT_CAP_MS = 60_000
 
-/** Gemini's ACP session wire: its registry row's launch (args, steer, MCP, usage, load). */
-const GEMINI_ACP_LAUNCH: AcpLaunch = rowAcpLaunch('gemini')
+/**
+ * Gemini's ACP session wire: its registry row's launch (args, steer, MCP, load), but with each prompt's usage read as
+ * that prompt's own. The row says the prompt result carries a running total; Gemini CLI does not: 0.71.1's ACP
+ * `prompt()` starts its token totals at zero for every prompt (bundle gemini-LBFFF5NZ.js, `buildPromptResponse`),
+ * as the Bridge measured on 0.68. Read as a running total, a session's second and later turns would report the
+ * difference from the turn before, which is near zero. The row's `steer: 'interrupt'` stands: 0.71.1 aborts the
+ * running prompt when another arrives (`this.pendingPrompt?.abort()`), so an explicit cancel first changes nothing.
+ */
+const GEMINI_ACP_LAUNCH: AcpLaunch = perPromptUsage(rowAcpLaunch('gemini'))
+
+function perPromptUsage({ cumulativeUsage: _runningTotal, ...launch }: AcpLaunch): AcpLaunch {
+  return launch
+}
 
 /**
  * How the Bridge states folder trust to the CLI. Measured on Gemini CLI 0.68: in a folder it does not
@@ -266,6 +277,10 @@ export class GeminiBackend implements NativeSessionBackend {
       let incremental = false
       const tools = new Map<string, string>()
       let nativeSessionId: string | undefined
+      // Gemini CLI 0.71.1 saves a session only once its model answers: a turn whose first model call is refused
+      // leaves none, and `--resume` of its id exits 42 ("No previous sessions found"). So the id is kept from the
+      // first answer on, and a turn refused before one leaves the Bridge session free to start a new one.
+      let sessionKept = false
       let nativeUsage: ChatDelta['usage']
       let nativeProtocol = false
       let terminalResult = false
@@ -289,9 +304,14 @@ export class GeminiBackend implements NativeSessionBackend {
                 throw new BackendError('gemini resumed a different native session', 'upstream')
               }
               nativeSessionId = parsed.session_id
-              yield { internal_session_id: nativeSessionId }
             }
             continue
+          }
+          const answered = (type === 'message' && parsed.role === 'assistant') || type === 'tool_use' || type === 'tool_result'
+            || (type === 'result' && !parsed.error && (parsed.status === undefined || parsed.status === 'success'))
+          if (answered && nativeSessionId && !sessionKept) {
+            sessionKept = true
+            yield { internal_session_id: nativeSessionId }
           }
           if (type === 'message' && parsed.role !== 'assistant') continue
           if (type === 'result') {
@@ -350,7 +370,9 @@ export class GeminiBackend implements NativeSessionBackend {
         yield { finish_reason: 'error' }
         return
       }
-      await assertSuccessfulHarnessExit(spawned, 'gemini', () => stderr.render())
+      // A failed turn's cause is the error its result event states (an API refusal exits with the HTTP status
+      // mod 256: 403 is exit 147); its stderr opens with startup notices longer than a relayed failure.
+      await assertSuccessfulHarnessExit(spawned, 'gemini', () => sawError ?? stderr.render())
       if (sawError) throw new BackendError(`gemini: ${sawError}`, 'upstream')
       if (nativeProtocol && !terminalResult) {
         throw new BackendError('gemini stream ended without a terminal result', 'upstream')
