@@ -7,6 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { availableParallelism } from 'node:os'
+import { nativeIdentifier, nativeJson as decode, nativeObject as object } from './lib/native-state.js'
 import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
 
 export type OpenCodeProbe = (args: readonly string[]) => Promise<NativeStatus>
@@ -86,4 +87,35 @@ export function startListingReads(signal?: AbortSignal): void {
   if (!backends?.includes('opencode') || availableParallelism() < LISTING_READS_AHEAD_CORES) return
   const opencode = openCodeReader(process.env.OPENCODE_BIN ?? 'opencode', { cwd: process.cwd(), env: process.env, timeoutMs: 15_000, signal })
   for (const args of OPENCODE_LISTING_READS) void opencode(args)
+}
+
+/** The providers OpenCode's own resolved configuration declares, and its configured default model. */
+export interface OpenCodeConfig {
+  model?: string
+  /** `key`: the provider's resolved options carry a non-empty `apiKey`. The key itself never leaves `readOpenCodeConfig`. */
+  providers: Map<string, { key: boolean }>
+}
+
+export const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
+
+/**
+ * OpenCode's own answer for its effective configuration (`opencode debug config`): every config layer and `{env:...}`
+ * reference resolved the way a turn resolves them. A Tangle Sandbox writes its provider there (an OpenAI-compatible
+ * Router endpoint whose key is an environment reference), so no credential store entry exists for it.
+ */
+export async function readOpenCodeConfig(probe: OpenCodeProbe): Promise<OpenCodeConfig> {
+  const providers = new Map<string, { key: boolean }>()
+  const read = await probe(OPENCODE_CONFIG_READ)
+  if (read.code !== 0) return { providers }
+  let config: Record<string, unknown>
+  try {
+    const text = stripAnsi(read.stdout)
+    config = decode(text.slice(text.indexOf('{')))
+  } catch { return { providers } }
+  for (const [id, entry] of Object.entries(object(config.provider))) {
+    if (nativeIdentifier(id) !== id || id.includes('/')) continue
+    const key = object(object(entry).options).apiKey
+    providers.set(id, { key: typeof key === 'string' && !!key.trim() })
+  }
+  return { model: nativeIdentifier(config.model), providers }
 }

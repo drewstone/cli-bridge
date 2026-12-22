@@ -5,7 +5,7 @@ import { findGitDir } from './jail/types.js'
 import { loadConfig, localHarnesses, type Config } from './config.js'
 import { backendHome } from './jail/auth-preserve.js'
 import { probeNativeStatus, type NativeStatus } from './lib/native-status.js'
-import { OPENCODE_CATALOG_READ, OPENCODE_CONFIG_READ, openCodeReader, type OpenCodeProbe } from './opencode-reads.js'
+import { OPENCODE_CATALOG_READ, OPENCODE_CONFIG_READ, openCodeReader, readOpenCodeConfig, stripAnsi, type OpenCodeConfig, type OpenCodeProbe } from './opencode-reads.js'
 import { kapReady } from './backends/kimi-text-only.js'
 import { killTree, killTreeSync } from './executors/process-tree.js'
 import { nativeObject as object, nativeJson as decode, nativeIdentifier, readNativeState as state } from './lib/native-state.js'
@@ -232,37 +232,6 @@ async function openCodeFreeStartModel(probe: OpenCodeProbe, config: Promise<Open
 }
 
 type SeatRow = Omit<LocalSeat, 'harness'>
-
-/** The providers OpenCode's own resolved configuration declares, and its configured default model. */
-export interface OpenCodeConfig {
-  model?: string
-  /** `key`: the provider's resolved options carry a non-empty `apiKey`. The key itself never leaves `readOpenCodeConfig`. */
-  providers: Map<string, { key: boolean }>
-}
-
-const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, '')
-
-/**
- * OpenCode's own answer for its effective configuration (`opencode debug config`): every config layer and `{env:...}`
- * reference resolved the way a turn resolves them. A Tangle Sandbox writes its provider there (an OpenAI-compatible
- * Router endpoint whose key is an environment reference), so no credential store entry exists for it.
- */
-export async function readOpenCodeConfig(probe: OpenCodeProbe): Promise<OpenCodeConfig> {
-  const providers = new Map<string, { key: boolean }>()
-  const read = await probe(OPENCODE_CONFIG_READ)
-  if (read.code !== 0) return { providers }
-  let config: Record<string, unknown>
-  try {
-    const text = stripAnsi(read.stdout)
-    config = decode(text.slice(text.indexOf('{')))
-  } catch { return { providers } }
-  for (const [id, entry] of Object.entries(object(config.provider))) {
-    if (nativeIdentifier(id) !== id || id.includes('/')) continue
-    const key = object(object(entry).options).apiKey
-    providers.set(id, { key: typeof key === 'string' && !!key.trim() })
-  }
-  return { model: nativeIdentifier(config.model), providers }
-}
 
 function declaredSeat(provider: string, entry: { key: boolean }, model: string | undefined): SeatRow {
   return { provider, status: 'configured', authMode: entry.key ? 'api_key' : 'unknown', source: 'native_store',

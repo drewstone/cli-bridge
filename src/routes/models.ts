@@ -17,8 +17,8 @@ import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
-import { readOpenCodeConfig, type LocalSeat } from '../local-seats.js'
-import { LISTING_READS_AHEAD_CORES, OPENCODE_LISTING_READS, openCodeReader } from '../opencode-reads.js'
+import type { LocalSeat } from '../local-seats.js'
+import { LISTING_READS_AHEAD_CORES, OPENCODE_LISTING_READS, openCodeReader, readOpenCodeConfig } from '../opencode-reads.js'
 
 import type { ModelEntry } from '../model-entry.js'
 type CatalogRow = Omit<ModelEntry, 'authentication'>
