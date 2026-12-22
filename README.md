@@ -13,6 +13,7 @@ Supported backends:
 | `codex/` | ✓ | [OpenAI Codex CLI](https://github.com/openai/codex) — your ChatGPT Plus/Pro subscription |
 | `opencode/` | ✓ | [opencode](https://github.com/sst/opencode) — multi-provider; the vehicle for Kimi Code via the `opencode-kimi-full` plugin |
 | `cursor/` | ✓ | Cursor Agent CLI — local native chats and `--resume` |
+| `amp/` | ✓ | Amp — one retained `amp -x --stream-json-input` session, launched from its registry row |
 | `gemini/` | ✓ | [Gemini CLI](https://github.com/google-gemini/gemini-cli) — Google's official Gemini coding CLI |
 
 Personal productivity tool. Single-user by default. Loopback-only by default. No ambition to be a shared proxy.

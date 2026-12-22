@@ -358,7 +358,7 @@ Measured on Copilot CLI 1.0.113, Qwen Code 0.28.0, Grok CLI 1.0.88 and DeepSeek 
 
 ## Factory Droid: its streamed JSON-RPC mode
 
-Droid's native session is `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc` (`src/backends/droid-native-session.ts`); its ACP mode refuses `session/new` without a Factory login, and this mode needs none. A retained session holds one such process; a chat turn runs one for its one message. The model id is `factory-droids` (or `droid`), optionally followed by `/<model>`, where the model is one Droid's settings name (`custom:<id>` for a custom model).
+Droid's native session is `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc` (the `droid-jsonrpc` wire of its registry row, run by `src/backends/wire-backend.ts`); its ACP mode refuses `session/new` without a Factory login, and this mode needs none. A retained session holds one such process; a chat turn runs one for its one message. The model id is `factory-droids` (or `droid`), optionally followed by `/<model>`, where the model is one Droid's settings name (`custom:<id>` for a custom model).
 
 - The session request carries the turn's MCP servers: `droid.initialize_session` for a new session and `droid.load_session` for one a later turn or process continues. Droid's own `~/.factory/mcp.json` is never rewritten.
 - Droid replaces a model it does not have with another one and a notice, so the Bridge compares the session's model with the one asked for and refuses the turn (`not_configured`) on a difference.

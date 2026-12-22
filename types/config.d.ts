@@ -11,9 +11,11 @@ export declare const maxCodexSubscriptionTurnMs: number;
 export declare const localHarnesses: readonly [readonly ['claude', 'claude-code', 'claude auth login', readonly ['auth', 'status', '--json'], 'anthropic'], readonly ['codex', 'codex', 'codex login', readonly ['login', 'status'], 'openai'], readonly ['opencode', 'opencode', 'opencode auth login', readonly ['auth', 'list', '--pure'], null], readonly ['kimi', 'kimi-code', 'kimi login', readonly ['--version'], 'moonshot'], readonly ['gemini', 'gemini', 'gemini', readonly ['--version'], 'google'], readonly ['pi', 'pi', 'pi', readonly ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null]];
 /**
  * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
- * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind.
+ * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind. A harness
+ * whose row names a session wire the shared clients speak becomes a backend by one entry here
+ * (`wireAgentLaunch` in backends/wire-backend.ts builds its launch).
  */
-export declare const wireHarnesses: readonly [readonly ['hermes', 'hermes', string, 'acp'], readonly ['copilot', 'github-copilot', string, 'acp'], readonly ['qwen', 'qwen-code', string, 'acp'], readonly ['grok', 'grok', string, 'acp'], readonly ['dsh', 'deepseek-harness', string, 'acp'], readonly ['goose', 'goose', string, 'acp'], readonly ['droid', 'factory-droids', string, 'droid-jsonrpc']];
+export declare const wireHarnesses: readonly [readonly ["hermes", "hermes", string, "acp"], readonly ["copilot", "github-copilot", string, "acp"], readonly ["qwen", "qwen-code", string, "acp"], readonly ["grok", "grok", string, "acp"], readonly ["dsh", "deepseek-harness", string, "acp"], readonly ["goose", "goose", string, "acp"], readonly ["droid", "factory-droids", string, "droid-jsonrpc"], readonly ["amp", "amp", string, "claude-stream"]];
 export type WireHarnessName = typeof wireHarnesses[number][0];
 /**
  * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
@@ -23,8 +25,12 @@ export declare const backendAliases: Readonly<Record<string, WireHarnessName>>;
 /**
  * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
  * default binary. How each one starts and is read is in backends/one-shot-agents.ts.
+ *
+ * nanocode's binary is `nanocode`, its registry row's name and the only name agent-container installs. Its
+ * documented `nc` alias is not used: on a host without nanocode, `nc` is netcat, which the Bridge would
+ * report as an installed nanocode terminal and then start.
  */
-export declare const oneShotHarnesses: readonly [readonly ['nanocode', 'nanocode', 'nc']];
+export declare const oneShotHarnesses: readonly [readonly ['nanocode', 'nanocode', 'nanocode']];
 export type OneShotHarnessName = typeof oneShotHarnesses[number][0];
 /**
  * Local drivers registered by the server. This is routing metadata, not proof
@@ -36,8 +42,8 @@ export declare const localBackends: readonly [...({
     harness: "claude-code" | "codex" | "gemini" | "kimi-code" | "opencode" | "pi";
     kind: 'native';
 } | {
-    name: "copilot" | "droid" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
-    harness: "deepseek-harness" | "factory-droids" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
+    name: "amp" | "copilot" | "droid" | "dsh" | "goose" | "grok" | "hermes" | "qwen";
+    harness: "amp" | "deepseek-harness" | "factory-droids" | "github-copilot" | "goose" | "grok" | "hermes" | "qwen-code";
     kind: 'wire';
 } | {
     name: "nanocode";
@@ -85,6 +91,16 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
     /** Opt-in worker isolation for durable streamed writes; FULL WAL semantics stay unchanged. */
     asyncDurableWrites: boolean;
     backends: Set<string>;
+    /**
+     * `BRIDGE_HOST_CONFIGURATION`. Absent or `isolated`, a retained session loads nothing of the host user's own
+     * runner setup. `user` is the single-user Bridge: see {@link HostConfiguration}. Loopback binds only.
+     */
+    hostConfiguration?: HostConfiguration;
+    /**
+     * `BRIDGE_INTERACTION_POLICY`. Set, the Bridge answers every retained session's prompts itself, whatever a session
+     * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
+     */
+    interactionPolicy?: OperatorInteractionPolicy;
     /** Dedicated subscription consumers refuse API and unverified native routes. */
     subscriptionsOnly: boolean;
     /** Exo, driven on its HTTP service (ExoBackend). */
@@ -198,6 +214,33 @@ export interface TraceConfig {
 }
 /** Shared listener safety for environment and embedded callers; only embedding permits port 0. */
 export declare function assertListenerConfig({ host, port, bearer }: Pick<Config, 'host' | 'port' | 'bearer'>, ephemeral?: boolean): void;
+/**
+ * Whose runner setup a retained session loads.
+ *
+ * - `isolated` (the default): the caller provides every context source. The host user's settings, skills,
+ *   subagents, hooks, MCP servers and memory files never reach the runner, so a shared or remote Bridge runs
+ *   a profile the same way on every host.
+ * - `user`: the runner starts as it does in the user's own terminal, with their settings, skills, subagents,
+ *   hooks, MCP servers, global memory file and auto-memory. It exists for one person's local Bridge, so it is
+ *   refused on any bind that is not loopback: a remote caller would otherwise run with this user's hooks, MCP
+ *   credentials and memory.
+ */
+export type HostConfiguration = 'isolated' | 'user';
+/** `user` hands a session the host user's own runner setup, so only a loopback listener may offer it. */
+export declare function assertHostConfiguration({ host, hostConfiguration, jailMode }: Pick<Config, 'host' | 'hostConfiguration'> & Partial<Pick<Config, 'jailMode'>>): void;
+/**
+ * Who answers a retained session's prompts when the operator decides it for the whole Bridge.
+ *
+ * A caller names `interaction_policy` per session and per turn, and a caller that names none gets `interactive`:
+ * each prompt waits for someone to answer it. A Bridge nobody watches (a fleet lane's, a batch host's) has no
+ * such person, and its callers change with every client release. The operator's policy is the server's own
+ * decision, as `BRIDGE_HOST_CONFIGURATION` is: it overrides the session's and the turn's, and it is not part of a
+ * session's create digest, which covers what the caller sent.
+ *
+ * - `unattended-allow`: a permission and a plan are granted; a question is declined.
+ * - `unattended-deny`: every prompt is declined.
+ */
+export type OperatorInteractionPolicy = 'unattended-allow' | 'unattended-deny';
 export declare function anyBackendSpawnsOnHost(backends: Iterable<string>): boolean;
 export declare function loadConfig(env?: NodeJS.ProcessEnv): Config;
 /**

@@ -53,6 +53,7 @@ export const wireHarnesses = [
   wireHarness('dsh', 'deepseek-harness', 'acp'),
   wireHarness('goose', 'goose', 'acp'),
   wireHarness('droid', 'factory-droids', 'droid-jsonrpc'),
+  wireHarness('amp', 'amp', 'claude-stream'),
 ] as const
 export type WireHarnessName = typeof wireHarnesses[number][0]
 
