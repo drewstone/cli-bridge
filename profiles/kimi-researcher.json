@@ -4,7 +4,7 @@
   "tags": ["research", "browse", "synthesis", "kimi"],
   "model": {
     "default": "moonshot/kimi-k3.1-pro",
-    "small": "moonshot/kimi-k2.6",
+    "small": "moonshot/kimi-k3.1-pro",
     "provider": "moonshot"
   },
   "prompt": {

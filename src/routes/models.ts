@@ -42,7 +42,7 @@ const PI_MODELS: ReadonlyArray<ModelSpec> = [
   { id: 'deepseek/deepseek-v4.1-flash', note: 'DeepSeek V4.1 Flash via pi → tangle-router' },
   { id: 'moonshot/kimi-k3.1-pro', note: 'Moonshot Kimi K3.1 Pro via pi' },
   { id: 'moonshot/kimi-k3', note: 'Moonshot Kimi K3 via pi' },
-  { id: 'kimi-for-coding-oauth/kimi-k2.6', note: 'Kimi K2.6 via pi kimi-for-coding-oauth extension' },
+  { id: 'kimi-for-coding-oauth/kimi-for-coding', note: 'Kimi For Coding via pi kimi-for-coding-oauth extension' },
   // The newest ids Pi 1.0.2, the version install-harness.sh pins, lists for a ChatGPT login.
   { id: 'openai-codex/gpt-6-luna', note: 'GPT-6 Luna via pi openai-codex extension' },
   { id: 'openai-codex/gpt-5.6-terra', note: 'GPT-5.6 Terra via pi openai-codex extension' },
