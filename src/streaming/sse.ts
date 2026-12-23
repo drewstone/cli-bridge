@@ -17,6 +17,45 @@ export interface ChunkMeta {
 }
 
 /**
+ * Most UTF-16 code units of a tool result's `output` or `error` the wire carries. Consumers
+ * validate each tool part against the agent-interface event-content bound (1 MiB serialized, see
+ * CONTRACT_MAX_JSON_BYTES) and end the whole run when one part exceeds it: on 23 Dec four
+ * Braid lanes died on "part.state.output: event content exceeds its serialized byte bound"
+ * (ops-board #12254). A code unit serializes to at most 6 bytes (a \u escape), so 64 Ki
+ * units stay under 384 KiB of JSON whatever the text holds.
+ */
+export const TOOL_RESULT_TEXT_MAX_UNITS = 64 * 1024
+const TOOL_RESULT_TAIL_UNITS = 16 * 1024
+
+/** Keep the head and tail of an oversized text with a marker naming what was cut; the run goes on. */
+export function boundToolResultText(text: string): string {
+  if (text.length <= TOOL_RESULT_TEXT_MAX_UNITS) return text
+  let head = TOOL_RESULT_TEXT_MAX_UNITS - TOOL_RESULT_TAIL_UNITS
+  let tail = text.length - TOOL_RESULT_TAIL_UNITS
+  // Never split a surrogate pair.
+  if (isHighSurrogate(text.charCodeAt(head - 1))) head -= 1
+  if (isLowSurrogate(text.charCodeAt(tail))) tail += 1
+  const omitted = tail - head
+  return `${text.slice(0, head)}\n[cli-bridge: ${omitted} of ${text.length} characters omitted from this tool result]\n${text.slice(tail)}`
+}
+
+function boundToolResult(result: NonNullable<ChatDelta['tool_results']>[number]): NonNullable<ChatDelta['tool_results']>[number] {
+  return {
+    ...result,
+    ...(result.output === undefined ? {} : { output: boundToolResultText(result.output) }),
+    ...(result.error === undefined ? {} : { error: boundToolResultText(result.error) }),
+  }
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+/**
  * Convert a `ChatDelta` into an OpenAI-shaped chat.completion.chunk
  * `data: …` line. Returns `null` for a keepalive or bridge-metadata
  * delta; the caller renders those with `deltaToBridgeOnlyFrame`.
@@ -53,7 +92,7 @@ export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | 
     }))
   }
   // Bridge extension beside `tool_calls`: the finished call's outcome, keyed by the same id.
-  if (hasToolResults) choiceDelta.tool_results = delta.tool_results
+  if (hasToolResults) choiceDelta.tool_results = delta.tool_results!.map(boundToolResult)
 
   // Usage/profile metadata without content/reasoning/tool_calls/finish carries
   // `choices: []`, not an empty choice, so strict OpenAI clients do not parse
