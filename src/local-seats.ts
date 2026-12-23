@@ -13,6 +13,7 @@ import { readOpenCodeNativeAuth } from './lib/opencode-native-auth.js'
 import {
   isNativeOpenCodeFreeModel, isNativeOpenCodeZaiPlanModel, openCodeCatalogModelIsFree, OPENCODE_ZAI_PLAN_PROVIDER, readOpenCodeCatalogModel,
 } from './opencode-native-catalog.mjs'
+import { OPENCODE_PROVIDERS } from './opencode-models.js'
 
 /**
  * The harnesses seat inventory reads: the native ones, and Grok, which Cursor's CLI now runs. `grok whoami
@@ -174,14 +175,29 @@ export async function detectLocalSeats(options: LocalSeatOptions = {}): Promise<
   return results.flatMap((result) => { if (result.status === 'rejected') throw result.reason; return result.value })
 }
 
+/** A stored OpenCode credential's mode, read from the credential's own shape and never from a key. */
+function credentialMode(auth: Record<string, unknown>): LocalSeat['authMode'] {
+  return auth.type === 'oauth' && typeof auth.refresh === 'string' && !!auth.refresh.trim() ? 'subscription'
+    : auth.type === 'api' && typeof auth.key === 'string' && !!auth.key.trim() ? 'api_key' : 'unknown'
+}
+
+/**
+ * A stored credential for an OpenCode provider the Bridge routes no model for: `/v1/models` lists no
+ * `<provider>/<model>` row, so a `configured` seat here would offer a runner this Bridge cannot run. The provider
+ * stays named and the status is not usable, but the login itself still works in OpenCode, so the row carries no
+ * `fix`; the explicit `undefined` keeps `detectLocalSeats` from merging in the harness-level `opencode auth login`.
+ */
+function unroutedSeat(provider: string, auth: Record<string, unknown>): SeatRow {
+  return { provider, status: 'unknown', authMode: credentialMode(auth), source: 'native_store', fix: undefined }
+}
+
 /**
  * One OpenCode provider's stored credential. A plan key is a subscription; it is authenticated once OpenCode's own
  * catalog lists the requested model (any model when none is named) for that provider. No model turn is sent.
  */
 async function opencodeProviderSeat(provider: string, auth: Record<string, unknown>, model: string | undefined,
   probe: (args: readonly string[]) => Promise<NativeStatus>, config?: Promise<OpenCodeConfig>): Promise<Omit<LocalSeat, 'harness'>> {
-  const mode = auth.type === 'oauth' && typeof auth.refresh === 'string' && !!auth.refresh.trim() ? 'subscription'
-    : auth.type === 'api' && typeof auth.key === 'string' && !!auth.key.trim() ? 'api_key' : 'unknown'
+  const mode = credentialMode(auth)
   const seat: Omit<LocalSeat, 'harness'> = { provider: mode === 'unknown' ? null : provider, status: mode === 'unknown' ? 'unknown' : 'configured',
     authMode: mode, source: 'native_store', fix: 'opencode auth list --pure' }
   if (mode === 'api_key' && PLAN_KEYED_PROVIDERS.has(provider)) {
@@ -266,10 +282,15 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
         ? { provider: 'opencode', status: 'authenticated', authMode: 'free', source: 'native_catalog', fix: 'opencode models opencode --verbose --pure' }
         : undefined),
   ])
+  // A stored credential is a usable seat only for a provider the Bridge routes: the curated seed, OpenCode's own
+  // keyless tier, or a provider OpenCode's resolved configuration declares (which `/v1/models` routes too).
+  const declaredRows = declared.filter((row): row is [string, SeatRow] => row !== undefined)
+  const routed = new Set<string>([...OPENCODE_PROVIDERS, 'opencode', ...declaredRows.map(([id]) => id)])
   const rows: Array<[string, SeatRow]> = [
     ...await Promise.all(stored.map(async (id): Promise<[string, SeatRow]> =>
-      [id, await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)])),
-    ...declared.filter((row): row is [string, SeatRow] => row !== undefined),
+      [id, routed.has(id) ? await opencodeProviderSeat(id, object(store[id]), undefined, probe, config)
+        : unroutedSeat(id, object(store[id]))])),
+    ...declaredRows,
     ...(free ? [['opencode', { ...free, ...await start.then((model) => model ? { defaultModel: model } : {}) }] as [string, SeatRow]] : []),
   ]
   const { model } = await config

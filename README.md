@@ -44,7 +44,10 @@ login facts for Claude Code, Codex, OpenCode, Kimi Code, Gemini, Cursor, and Pi.
 turn is sent; no credential or account identity appears in the result. Each fact
 has `harness`, `provider` (or null), `status`, `authMode`, `source`, an optional `credential`, and an optional `fix` command.
 OpenCode reports one fact per usable provider, the same fact `/v1/models` gives that provider's routes: each credential in
-its own store; each provider its resolved configuration declares (`opencode debug config`, so a Tangle Sandbox's Router
+its own store whose provider the Bridge routes (the curated seed in [src/opencode-models.ts](src/opencode-models.ts) plus the
+providers OpenCode's configuration declares; a stored credential for any other provider reads `unknown`, keeping its
+`provider` and `authMode` and no `fix`: the login still works in OpenCode, the Bridge simply lists no model for it, and a
+client is not offered a runner the Bridge gives no route); each provider its resolved configuration declares (`opencode debug config`, so a Tangle Sandbox's Router
 endpoint reads `configured`, `authMode: api_key`, with OpenCode's configured model as `defaultModel`, and that route is
 `default: true` in `/v1/models`); and, with no `opencode` credential, provider `opencode` reads `authenticated`,
 `authMode: free` when OpenCode's own catalog lists a zero-priced model on its public endpoint, so a keyless OpenCode is a

@@ -206,8 +206,9 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
   const seats = await inventory()
   assert.deepEqual(seats.filter((seat) => seat.harness === 'opencode').map(facts), [
     { provider: 'deepseek', status: 'configured', authMode: 'api_key', credential: undefined, source: 'native_store' },
-    // A plan-like name outside the plan-keyed table stays a per-token API key: nothing is inferred from a name.
-    { provider: 'minimax-coding-plan', status: 'configured', authMode: 'api_key', credential: undefined, source: 'native_store' },
+    // A plan-like name outside the plan-keyed table stays a per-token API key, and a provider outside the routed
+    // seed (src/opencode-models.ts) has no `/v1/models` route, so it is not a usable seat.
+    { provider: 'minimax-coding-plan', status: 'unknown', authMode: 'api_key', credential: undefined, source: 'native_store' },
     // No `opencode` credential is stored, so OpenCode's keyless free tier is a usable seat beside the keys.
     { provider: 'opencode', status: 'authenticated', authMode: 'free', credential: undefined, source: 'native_catalog' },
     { provider: 'zai-coding-plan', status: 'authenticated', authMode: 'subscription', credential: 'plan_key', source: 'native_catalog' },
@@ -263,6 +264,37 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
   // The same key on a Moonshot platform endpoint is per-token spend, not the membership.
   await kimiConfig(['base_url = "https://api.moonshot.ai/v1"', 'api_key = "fixture-kimi-plan-key"'])
   assert.deepEqual(await kimiSeat(), signedOut)
+})
+
+// A stored OpenCode credential for a provider the Bridge routes no model for: `/v1/models` lists no
+// `<provider>/<model>` row, so `--seats` must not read it as a usable seat beside the routed providers.
+test('a stored OpenCode credential outside the routed providers is not a usable seat', { timeout: 30_000 }, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-unrouted-seat-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const home = join(root, 'home'), workspace = join(root, 'workspace')
+  await Promise.all([mkdir(join(home, '.local/share/opencode'), { recursive: true }), mkdir(workspace)])
+  // Fixture keys only: an inventory read sends no turn, and no key leaves this directory.
+  await writeFile(join(home, '.local/share/opencode/auth.json'), JSON.stringify({
+    deepseek: { type: 'api', key: 'fixture-routed-key' },
+    openrouter: { type: 'api', key: 'fixture-unrouted-key' },
+  }), { mode: 0o600 })
+  // A stand-in OpenCode: the inventory needs only its read-only answers, and its credential list has to succeed.
+  const opencode = join(root, 'opencode')
+  await writeFile(opencode, `#!${process.execPath}
+if (process.argv.includes('debug')) process.stdout.write('{}')
+else if (process.argv.includes('models')) process.stdout.write('')
+else process.stdout.write('0 credentials\\n')
+`, { mode: 0o700 })
+  const missing = Object.fromEntries(['CLAUDE', 'CODEX', 'KIMI', 'GEMINI', 'GROK', 'PI'].map((name) => [`${name}_BIN`, join(root, `missing-${name.toLowerCase()}`)]))
+  const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'),
+    BRIDGE_DATA_DIR: join(root, 'bridge'), OPENCODE_BIN: opencode, ...missing }
+  const { stdout } = await execute(process.execPath, [resolve('bin/cli-bridge.mjs'), '--seats', '--json'], { cwd: workspace, env, timeout: 30_000 })
+  assert.ok(!stdout.includes('fixture-'), 'seat inventory carries no credential')
+  assert.deepEqual(JSON.parse(stdout).filter((seat) => seat.harness === 'opencode')
+    .map(({ provider, status, authMode, source, fix }) => ({ provider, status, authMode, source, fix })), [
+    { provider: 'deepseek', status: 'configured', authMode: 'api_key', source: 'native_store', fix: undefined },
+    { provider: 'openrouter', status: 'unknown', authMode: 'api_key', source: 'native_store', fix: undefined },
+  ])
 })
 
 // The two first-run machines a stranger brings: OpenCode with no login at all (its free tier needs none), and a Tangle
