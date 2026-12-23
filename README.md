@@ -103,17 +103,17 @@ Every AI lab now ships a CLI, each with its own subscription + better session ec
 
 claude/sonnet                        # Claude Code + Anthropic Sonnet
 claude/opus                          # Claude Code + Anthropic Opus
-claude/claude-sonnet-5-5             # Claude Code + specific version
+claude/claude-sonnet-5-6             # Claude Code + specific version
 
-claudish/openrouter@deepseek/deepseek-r1   # Claude Code workflow, DeepSeek brain
-claudish/google@gemini-2.0-flash           # Claude Code workflow, Gemini brain
-claudish/zai@glm-4.6                       # Claude Code workflow, Z.AI brain
+claudish/openrouter@deepseek/deepseek-v4.1-flash  # Claude Code workflow, DeepSeek brain
+claudish/google@gemini-3.8-flash           # Claude Code workflow, Gemini brain
+claudish/zai@glm-5.3                       # Claude Code workflow, Z.AI brain
 
-codex/gpt-5-codex                    # Codex CLI, Codex model
+codex/gpt-6.2-sol                    # Codex CLI, GPT-6.2 Sol
 opencode/kimi-for-coding             # opencode + kimi-full plugin (Kimi Code sub)
-opencode/anthropic/claude-sonnet-5-5 # opencode's configured anthropic provider
-gemini/gemini-2.5-pro                # Gemini CLI with explicit model
-gemini/gemini-2.5-flash              # Gemini CLI Flash model
+opencode/anthropic/claude-sonnet-5-6 # opencode's configured anthropic provider
+gemini/gemini-4-hydrogen             # Gemini CLI with explicit model
+gemini/gemini-3.8-flash              # Gemini CLI Flash model
 grok/grok-4.7                        # Grok agent-host (cursor/<model> is the same backend)
 
 ```
@@ -126,9 +126,9 @@ When reaching cli-bridge via tangle-router's `/api/chat`, prefix the whole thing
 
 ```
 bridge/claude/sonnet
-bridge/claudish/openrouter@deepseek/deepseek-r1
+bridge/claudish/openrouter@deepseek/deepseek-v4.1-flash
 bridge/opencode/kimi-for-coding
-bridge/gemini/gemini-2.5-pro
+bridge/gemini/gemini-4-hydrogen
 ```
 
 The router's short-circuit strips the leading `bridge/` and forwards the `<harness>/<model>` as-is.
@@ -424,7 +424,7 @@ curl http://127.0.0.1:3344/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer '"$BRIDGE_BEARER" \
   -d '{
-    "model": "codex/gpt-5.4-mini",
+    "model": "codex/gpt-6-luna",
     "session_id": "agent-builder-local",
     "cwd": "/path/to/your/project",
     "agent_profile": {
@@ -1303,7 +1303,7 @@ Each open session is still one runner process until it is closed.
 A request can buy itself a longer queue with `execution.acquireTimeoutMs`, capped by `BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS`:
 
 ```json
-{ "model": "pi/anthropic/claude-sonnet-5-5", "execution": { "kind": "host", "acquireTimeoutMs": 900000 } }
+{ "model": "pi/anthropic/claude-sonnet-5-6", "execution": { "kind": "host", "acquireTimeoutMs": 900000 } }
 ```
 
 A supervisor that already grants a worker a 15-minute settle grace can spend that grace queueing instead of losing the spawn to the fixed 60-second default.
@@ -1466,7 +1466,7 @@ round and the harness invocation it caused are one tree:
 curl http://127.0.0.1:3344/v1/chat/completions \
   -H 'content-type: application/json' \
   -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' \
-  -d '{"model":"opencode/deepseek/deepseek-chat","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"opencode/deepseek/deepseek-flash","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 W3C `traceparent` is preferred; `X-Trace-Id` + `X-Parent-Span-Id` are the fallback

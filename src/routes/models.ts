@@ -26,8 +26,8 @@ type CatalogRow = Omit<ModelEntry, 'authentication'>
 
 const ALIASES: Record<string, readonly ModelSpec[]> = {
   'claude-code': ['sonnet', 'opus', 'haiku'].map((id) => ({ id })),
-  'kimi-code': ['kimi-for-coding', 'kimi-k2.6'].map((id) => ({ id })),
-  claudish: ['openrouter@deepseek/deepseek-r1', 'google@gemini-2.0-flash', 'zai@glm-4.6'].map((id) => ({ id })),
+  'kimi-code': ['kimi-for-coding', 'k3.1-pro'].map((id) => ({ id })),
+  claudish: ['openrouter@deepseek/deepseek-v4.1-flash', 'google@gemini-3.8-flash', 'zai@glm-5.3'].map((id) => ({ id })),
   grok: [{ id: 'default', note: "the session's listed `default` model (Cursor's Auto under a Cursor key), else the configured one; grok/<model> (or cursor/<model>) selects one grok lists for the session" }],
   codex: [{ id: 'default', note: 'native no-override wire route; concrete native model required for a canonical seat' }],
 }
@@ -39,26 +39,21 @@ const ALIASES: Record<string, readonly ModelSpec[]> = {
 // seat inventory reads too, so a stored credential and a route agree on the providers.
 const PI_MODELS: ReadonlyArray<ModelSpec> = [
   { id: 'deepseek/deepseek-v4-pro', note: 'DeepSeek V4 Pro via pi' },
-  { id: 'deepseek/deepseek-v4-flash', note: 'DeepSeek V4 Flash via pi' },
   { id: 'deepseek/deepseek-v4.1-flash', note: 'DeepSeek V4.1 Flash via pi → tangle-router' },
-  { id: 'moonshot/kimi-k2.5', note: 'Moonshot Kimi K2.5 via pi' },
-  { id: 'moonshot/kimi-k2.6', note: 'Moonshot Kimi K2.6 via pi' },
-  { id: 'moonshot/kimi-k2-thinking', note: 'Moonshot Kimi K2 Thinking via pi' },
+  { id: 'moonshot/kimi-k3.1-pro', note: 'Moonshot Kimi K3.1 Pro via pi' },
+  { id: 'moonshot/kimi-k3', note: 'Moonshot Kimi K3 via pi' },
   { id: 'kimi-for-coding-oauth/kimi-k2.6', note: 'Kimi K2.6 via pi kimi-for-coding-oauth extension' },
-  { id: 'openai-codex/gpt-5.3-codex-spark', note: 'GPT-5.3 Codex Spark via pi openai-codex extension' },
-  { id: 'openai-codex/gpt-5.4', note: 'GPT-5.4 via pi openai-codex extension' },
-  { id: 'openai-codex/gpt-5.4-mini', note: 'GPT-5.4 Mini via pi openai-codex extension' },
-  { id: 'openai-codex/gpt-5.5', note: 'GPT-5.5 via pi openai-codex extension' },
-  { id: 'openai-codex/gpt-5.6-luna', note: 'GPT-5.6 Luna via pi openai-codex extension' },
-  { id: 'openai-codex/gpt-5.6-sol', note: 'GPT-5.6 Sol via pi openai-codex extension' },
+  // The newest ids Pi 1.0.2, the version install-harness.sh pins, lists for a ChatGPT login.
+  { id: 'openai-codex/gpt-6-luna', note: 'GPT-6 Luna via pi openai-codex extension' },
   { id: 'openai-codex/gpt-5.6-terra', note: 'GPT-5.6 Terra via pi openai-codex extension' },
-  { id: 'zai-coding-paas/glm-5.1', note: 'GLM 5.1 via pi zai-coding-paas extension' },
+  { id: 'openai-codex/gpt-6.1-sol', note: 'GPT-6.1 Sol via pi openai-codex extension' },
+  { id: 'openai-codex/gpt-6-astra', note: 'GPT-6 Astra via pi openai-codex extension' },
+  { id: 'zai-coding-paas/glm-5.3', note: 'GLM 5.3 via pi zai-coding-paas extension' },
   { id: 'zai-coding-paas/glm-5-turbo', note: 'GLM 5 Turbo via pi zai-coding-paas extension' },
-  { id: 'zai-coding-paas/glm-5', note: 'GLM 5 via pi zai-coding-paas extension' },
-  { id: 'zai-glm/glm-4.7', note: 'GLM 4.7 via pi zai-glm (Anthropic-compat)' },
-  { id: 'tangle-router/gemini-3-pro-preview', note: 'Gemini 3 Pro Preview via pi → tangle-router (TANGLE_API_KEY required)' },
-  { id: 'tangle-router/gemini-2.5-flash-lite', note: 'Gemini 2.5 Flash Lite via pi → tangle-router (TANGLE_API_KEY required)' },
-  { id: 'tangle-router/gpt-5-mini', note: 'GPT-5 Mini via pi → tangle-router (TANGLE_API_KEY required)' },
+  { id: 'zai-glm/glm-5.3', note: 'GLM 5.3 via pi zai-glm (Anthropic-compat)' },
+  { id: 'tangle-router/google/gemini-4-hydrogen', note: 'Gemini 4 Hydrogen via pi → tangle-router (TANGLE_API_KEY required)' },
+  { id: 'tangle-router/google/gemini-3.8-flash', note: 'Gemini 3.8 Flash via pi → tangle-router (TANGLE_API_KEY required)' },
+  { id: 'tangle-router/deepseek/deepseek-v4.1-flash', note: 'DeepSeek V4.1 Flash via pi → tangle-router (TANGLE_API_KEY required)' },
 ]
 
 /** Routable provider prefixes = the distinct providers named in each fallback seed. */
