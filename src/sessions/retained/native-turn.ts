@@ -1258,7 +1258,7 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
   }
 }
 
-function toolPart(
+export function toolPart(
   sessionId: string,
   runId: string,
   id: string,
