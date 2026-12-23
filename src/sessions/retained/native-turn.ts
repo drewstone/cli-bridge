@@ -7,6 +7,8 @@
  */
 
 import {
+  CONTRACT_MAX_JSON_BYTES,
+  CONTRACT_MAX_STRING_LENGTH,
   agentStructuredOutputReceiptSchema,
   DurablePlanSchema,
   InteractionRequestSchema,
@@ -1258,6 +1260,32 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
   }
 }
 
+/**
+ * A tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
+ * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
+ * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
+ * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
+ * characters (six bytes each once escaped) still fits. Both keep the tail, where a failure is reported, and say what was cut.
+ */
+const TOOL_OUTPUT_CHARS = Math.floor(CONTRACT_MAX_JSON_BYTES / 8)
+
+function tail(text: string, max: number, where: string): string {
+  if (text.length <= max) return text
+  const head = `[${text.length} chars, cut to the tail${where}] …`
+  let start = text.length - (max - head.length)
+  const unit = text.charCodeAt(start)
+  if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
+  return head + text.slice(start)
+}
+
+/** A tool's output within TOOL_OUTPUT_CHARS, success or failure (a structured result is cut as its JSON text). */
+function boundedToolOutput(output: unknown): unknown {
+  if (typeof output === 'string') return tail(output, TOOL_OUTPUT_CHARS, '')
+  if (output === null || output === undefined) return output
+  const text = JSON.stringify(output)
+  return text !== undefined && text.length > TOOL_OUTPUT_CHARS ? tail(text, TOOL_OUTPUT_CHARS, '') : output
+}
+
 export function toolPart(
   sessionId: string,
   runId: string,
@@ -1279,15 +1307,15 @@ export function toolPart(
     state = {
       status: 'completed',
       input,
-      output: event?.result ?? event?.output ?? null,
+      output: boundedToolOutput(event?.result ?? event?.output ?? null),
       time: { start: now, end: now },
     }
   } else {
     state = {
       status: 'error',
       input,
-      error: String(event?.error ?? event?.result ?? 'tool failed'),
-      output: event?.result,
+      error: tail(String(event?.error ?? event?.result ?? 'tool failed'), CONTRACT_MAX_STRING_LENGTH, event?.result === undefined ? '' : '; output holds more'),
+      output: boundedToolOutput(event?.result),
       time: { start: now, end: now },
     }
   }
