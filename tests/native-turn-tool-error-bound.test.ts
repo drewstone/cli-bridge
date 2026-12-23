@@ -10,6 +10,7 @@ import { toolPart } from '../src/sessions/retained/native-turn.js'
 const event = (part: ReturnType<typeof toolPart>) => ({ type: 'message.part.updated', part })
 const valid = (part: ReturnType<typeof toolPart>) => CanonicalStreamEventSchema.safeParse(event(part)).success
 const bytes = (part: ReturnType<typeof toolPart>) => Buffer.byteLength(JSON.stringify(event(part)))
+const stateOf = (part: ReturnType<typeof toolPart>): unknown => (part as unknown as { state: unknown }).state
 const big = `${'x'.repeat(3 * 1024 * 1024)}THE-END`
 
 describe('a successful tool with long output', () => {
@@ -17,7 +18,7 @@ describe('a successful tool with long output', () => {
     const part = toolPart('s', 'r', 'call-1', 'exec_command', { cmd: 'cat big.log' }, 'completed', { result: big })
     expect(valid(part)).toBe(true)
     expect(bytes(part)).toBeLessThanOrEqual(CONTRACT_MAX_JSON_BYTES)
-    const output = (part.state as { output: string }).output
+    const output = (stateOf(part) as { output: string }).output
     expect(output.endsWith('THE-END')).toBe(true)
     expect(output).toMatch(/chars, cut to the tail/)
   })
@@ -34,7 +35,7 @@ describe('a successful tool with long output', () => {
 
   it('leaves a short result as it was', () => {
     const part = toolPart('s', 'r', 'call-4', 'exec_command', {}, 'completed', { result: 'ok' })
-    expect((part.state as { output: unknown }).output).toBe('ok')
+    expect((stateOf(part) as { output: unknown }).output).toBe('ok')
   })
 })
 
@@ -43,11 +44,11 @@ describe('a failed tool with long output', () => {
     const part = toolPart('s', 'r', 'call-5', 'exec_command', {}, 'error', { error: big, result: big })
     expect(valid(part)).toBe(true)
     expect(bytes(part)).toBeLessThanOrEqual(CONTRACT_MAX_JSON_BYTES)
-    expect((part.state as { error: string }).error.endsWith('THE-END')).toBe(true)
+    expect((stateOf(part) as { error: string }).error.endsWith('THE-END')).toBe(true)
   })
 
   it('leaves a short failure as it was', () => {
     const part = toolPart('s', 'r', 'call-6', 'exec_command', {}, 'error', { error: 'exit 2' })
-    expect((part.state as { error: string }).error).toBe('exit 2')
+    expect((stateOf(part) as { error: string }).error).toBe('exit 2')
   })
 })
