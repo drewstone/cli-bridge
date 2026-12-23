@@ -18,6 +18,7 @@ import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
 import { discoverModels, parseOpencodeModels, parsePiModels, type ModelSpec } from '../lib/model-discovery.js'
 import type { LocalSeat } from '../local-seats.js'
+import { OPENCODE_MODELS, OPENCODE_PROVIDERS } from '../opencode-models.js'
 import { LISTING_READS_AHEAD_CORES, OPENCODE_LISTING_READS, openCodeReader, readOpenCodeConfig } from '../opencode-reads.js'
 
 import type { ModelEntry } from '../model-entry.js'
@@ -34,21 +35,8 @@ const ALIASES: Record<string, readonly ModelSpec[]> = {
 // The opencode/pi catalogs are discovered live from each CLI's own model list
 // (see lib/model-discovery.ts). These curated arrays are the never-empty
 // FALLBACK seed used when discovery fails, and they also define which provider
-// prefixes are routable. OpenCode adds its own `opencode` tier (OpenCode lists only
-// the free models without a key) and each provider its resolved configuration
-// declares, such as a Tangle Sandbox's Router endpoint; other providers OpenCode
-// detects from the environment stay out.
-const OPENCODE_MODELS: ReadonlyArray<ModelSpec> = [
-  { id: 'kimi-for-coding/k3', note: 'Kimi K3 via the Kimi Code subscription' },
-  { id: 'zai-coding-plan/glm-5.3', note: 'GLM 5.3 via the Z.ai coding plan' },
-  { id: 'zai-coding-plan/glm-5-turbo', note: 'GLM 5 Turbo via the Z.ai coding plan' },
-  { id: 'deepseek/deepseek-v4-pro' },
-  { id: 'deepseek/deepseek-flash', note: 'DeepSeek V4.1 Flash; deepseek-v4-flash is a retired alias' },
-  // The router seed makes tangle-router a routable opencode provider, so a host
-  // whose direct provider account is unfunded can still reach the same model.
-  { id: 'tangle-router/deepseek/deepseek-v4.1-flash', note: 'DeepSeek V4.1 Flash via opencode → tangle-router (TANGLE_API_KEY required)' },
-]
-
+// prefixes are routable. OpenCode's seed lives in ../opencode-models.ts, which the
+// seat inventory reads too, so a stored credential and a route agree on the providers.
 const PI_MODELS: ReadonlyArray<ModelSpec> = [
   { id: 'deepseek/deepseek-v4-pro', note: 'DeepSeek V4 Pro via pi' },
   { id: 'deepseek/deepseek-v4-flash', note: 'DeepSeek V4 Flash via pi' },
@@ -75,7 +63,6 @@ const PI_MODELS: ReadonlyArray<ModelSpec> = [
 
 /** Routable provider prefixes = the distinct providers named in each fallback seed. */
 const providersOf = (specs: readonly ModelSpec[]): string[] => [...new Set(specs.map((m) => m.id.split('/')[0]!))]
-const OPENCODE_PROVIDERS = providersOf(OPENCODE_MODELS)
 const PI_PROVIDERS = providersOf(PI_MODELS)
 
 interface ModelCatalogDependencies {
