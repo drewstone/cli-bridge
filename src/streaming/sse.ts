@@ -39,7 +39,7 @@ export function boundToolResultText(text: string): string {
   return `${text.slice(0, head)}\n[cli-bridge: ${omitted} of ${text.length} characters omitted from this tool result]\n${text.slice(tail)}`
 }
 
-export function boundToolResult(result: NonNullable<ChatDelta['tool_results']>[number]): NonNullable<ChatDelta['tool_results']>[number] {
+function boundToolResult(result: NonNullable<ChatDelta['tool_results']>[number]): NonNullable<ChatDelta['tool_results']>[number] {
   return {
     ...result,
     ...(result.output === undefined ? {} : { output: boundToolResultText(result.output) }),
@@ -92,7 +92,7 @@ export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | 
     }))
   }
   // Bridge extension beside `tool_calls`: the finished call's outcome, keyed by the same id.
-  if (hasToolResults) choiceDelta.tool_results = delta.tool_results
+  if (hasToolResults) choiceDelta.tool_results = delta.tool_results!.map(boundToolResult)
 
   // Usage/profile metadata without content/reasoning/tool_calls/finish carries
   // `choices: []`, not an empty choice, so strict OpenAI clients do not parse
