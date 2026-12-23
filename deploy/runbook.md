@@ -65,14 +65,14 @@ Model ids you can use:
 | `bridge/claude` / `bridge/claude/sonnet` | Claude Code + Anthropic Sonnet |
 | `bridge/claude/opus` | Claude Code + Anthropic Opus |
 | `bridge/claude/haiku` | Claude Code + Anthropic Haiku |
-| `bridge/claude/claude-sonnet-4-5-20250929` | specific Anthropic version id |
-| `bridge/claudish/gemini-2.0-flash` | Claude Code workflow, Gemini brain |
+| `bridge/claude/claude-sonnet-5-6` | specific Anthropic version id |
+| `bridge/claudish/google@gemini-3.8-flash` | Claude Code workflow, Gemini brain |
 | `bridge/claudish/<whatever>` | whatever BIG_MODEL / SMALL_MODEL are set to in env |
-| `bridge/codex` / `bridge/codex/gpt-5-codex` | Codex CLI, Codex subscription |
+| `bridge/codex` / `bridge/codex/gpt-6.2-sol` | Codex CLI, Codex subscription |
 | `bridge/opencode/kimi-for-coding` | opencode + kimi plugin → Kimi Code sub |
-| `bridge/opencode/anthropic/claude-sonnet-4-5` | opencode against Anthropic |
-| `bridge/openai/gpt-4o` | direct OpenAI API, metered |
-| `bridge/zai/glm-4.6` | direct Z.AI API, metered |
+| `bridge/opencode/anthropic/claude-sonnet-5-6` | opencode against Anthropic |
+| `bridge/openai/gpt-6.2-sol` | direct OpenAI API, metered |
+| `bridge/zai/glm-5.3` | direct Z.AI API, metered |
 
 Session id aliases — all of these resume the same conversation:
 
@@ -94,8 +94,8 @@ Session id aliases — all of these resume the same conversation:
 
 ```
 CLAUDE_PROXY_PROVIDER=google          # or openai, openrouter
-CLAUDE_PROXY_BIG_MODEL=gemini-2.0-flash
-CLAUDE_PROXY_SMALL_MODEL=gemini-2.0-flash-lite
+CLAUDE_PROXY_BIG_MODEL=gemini-3.8-flash
+CLAUDE_PROXY_SMALL_MODEL=gemini-3.5-flash-lite
 GEMINI_API_KEY=...
 OPENROUTER_API_KEY=...                 # if provider=openrouter
 ```

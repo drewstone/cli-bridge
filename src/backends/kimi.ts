@@ -5,7 +5,7 @@
  * steer interrupts the running prompt and sends the input as its next one (the row's `steer: interrupt`).
  *
  * Model id scheme: `<harness>/<model>` where `<harness>` defaults to `kimi-code` (the product name Moonshot ships
- * the CLI under) and `<model>` is what Kimi CLI accepts (e.g., `kimi-for-coding`, `kimi-k2.6`); the bare harness
+ * the CLI under) and `<model>` is what Kimi CLI accepts (e.g., `kimi-for-coding`, `k3.1-pro`); the bare harness
  * name keeps the CLI's configured default.
  *
  * What the Bridge adds to the row's launch, each measured on the `kimi acp` surface (kimi-code 2.7.2):
