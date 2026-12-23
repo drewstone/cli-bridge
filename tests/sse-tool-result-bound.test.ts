@@ -46,7 +46,7 @@ describe('tool result bound on the SSE wire', () => {
   })
 
   it('never splits a surrogate pair at either cut', () => {
-    const [result] = wireToolResults('😀'.repeat(TOOL_RESULT_TEXT_MAX_UNITS))
+    const [result] = wireToolResults(`a${'😀'.repeat(TOOL_RESULT_TEXT_MAX_UNITS)}b`)
     expect(result!.output).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/)
   })
 
