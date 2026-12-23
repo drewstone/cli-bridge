@@ -575,7 +575,9 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
     `--property=TasksMax=${tasksMax}`,
     `--property=MemoryMax=${memoryMax}`,
     ...(runtimeMaxSec === null ? [] : [`--property=RuntimeMaxSec=${runtimeMaxSec}`]),
-    '--property=OOMPolicy=stop',
+    // `stop` ends the agent because one of its children ran out of memory. The kernel already kills only
+    // the largest process, and release() empties the scope, so nothing is left behind.
+    '--property=OOMPolicy=continue',
     '--',
     jailed.bin,
     ...jailed.args,
