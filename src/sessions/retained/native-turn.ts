@@ -590,7 +590,7 @@ function acpStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
-  const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
+  const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
   let nextContentIndex = 0
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const content = (key: string, kind: 'text' | 'reasoning', delta: string): StreamEvent[] => {
@@ -635,16 +635,20 @@ function acpStep(
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const id = stringValue(update.toolCallId)
       if (!id) return null
-      const known = tools.get(id) ?? { name: 'tool', args: {} }
+      const known = tools.get(id) ?? { name: 'tool', args: {}, status: null }
       const name = stringValue(update.title) ?? known.name
       const args = recordValue(update.rawInput) ?? known.args
-      tools.set(id, { name, args })
       const output = Array.isArray(update.content)
         ? update.content.map((item) => stringValue(recordValue(recordValue(item)?.content)?.text) ?? '').filter(Boolean).join('\n')
         : undefined
       const status = update.status === 'completed' ? 'completed' : update.status === 'failed' ? 'error'
         : update.status === 'in_progress' ? 'running' : kind === 'tool_call' ? 'pending' : null
+      tools.set(id, { name, args, status: status ?? known.status })
       if (!status) return []
+      // Kimi repeats `in_progress` for every fragment of a call's input it streams: one 27 KB write sent about 6,500 on
+      // 2026-12-23, and Braid took 5 minutes to work through them. Publish an open call only when it changed.
+      if ((status === 'running' || status === 'pending') && status === known.status && name === known.name
+        && (args === known.args || JSON.stringify(args) === JSON.stringify(known.args))) return []
       return [{ type: 'message.part.updated', part: toolPart(sessionId, run.id, id, name, args, status,
         status === 'completed' ? { output: output ?? null } : status === 'error' ? { error: output || 'tool failed' } : undefined) }]
     }
