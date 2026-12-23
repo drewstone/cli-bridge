@@ -1261,7 +1261,7 @@ function reasoningEvent(sessionId: string, runId: string, index: number, text: s
 }
 
 /**
- * A failed tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
+ * A tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
  * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
  * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
  * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
@@ -1276,6 +1276,14 @@ function tail(text: string, max: number, where: string): string {
   const unit = text.charCodeAt(start)
   if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
   return head + text.slice(start)
+}
+
+/** A tool's output within TOOL_OUTPUT_CHARS, success or failure (a structured result is cut as its JSON text). */
+function boundedToolOutput(output: unknown): unknown {
+  if (typeof output === 'string') return tail(output, TOOL_OUTPUT_CHARS, '')
+  if (output === null || output === undefined) return output
+  const text = JSON.stringify(output)
+  return text !== undefined && text.length > TOOL_OUTPUT_CHARS ? tail(text, TOOL_OUTPUT_CHARS, '') : output
 }
 
 function toolPart(
@@ -1299,7 +1307,7 @@ function toolPart(
     state = {
       status: 'completed',
       input,
-      output: event?.result ?? event?.output ?? null,
+      output: boundedToolOutput(event?.result ?? event?.output ?? null),
       time: { start: now, end: now },
     }
   } else {
@@ -1311,7 +1319,7 @@ function toolPart(
       status: 'error',
       input,
       error: tail(error, CONTRACT_MAX_STRING_LENGTH, cut && event?.result === undefined ? '; output holds more' : ''),
-      output: typeof output === 'string' ? tail(output, TOOL_OUTPUT_CHARS, '') : output,
+      output: boundedToolOutput(output),
       time: { start: now, end: now },
     }
   }
