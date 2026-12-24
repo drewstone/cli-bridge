@@ -1,0 +1,23 @@
+diff --git a/dist/wire/acp-updates.mjs b/dist/wire/acp-updates.mjs
+index 6ea6755..eef3d7c 100644
+--- a/dist/wire/acp-updates.mjs
++++ b/dist/wire/acp-updates.mjs
+@@ -252,14 +252,16 @@ function createAcpUpdateDecoder(usage) {
+ 			...input
+ 		};
+ 		if (status !== "completed" && status !== "failed") {
+-			if (chunk && status !== void 0 && status !== "pending") call.output = (call.output ?? "") + chunk;
++			if (chunk && status !== void 0 && status !== "pending") call.output = chunk;
++			if (call.running && update.rawInput === void 0) return [];
++			if (status !== void 0 && status !== "pending") call.running = true;
+ 			return [{
+ 				...event,
+ 				phase: "update",
+ 				...call.output === void 0 ? {} : { output: call.output }
+ 			}];
+ 		}
+-		if (chunk) call.output = (call.output ?? "") + chunk;
++		if (chunk) call.output = chunk;
+ 		const output = !chunk && update.rawOutput !== void 0 ? update.rawOutput : call.output;
+ 		return [{
+ 			...event,

@@ -96,6 +96,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return answer(message.id, params.sessionId, text)
     }
     if (text === 'hold') { held = message.id; return }
+    // Kimi Code sends the whole input typed so far with every fragment of a tool call.
+    if (text === 'write a long file') {
+      const tool = (update) => send({ method: 'session/update', params: { sessionId: params.sessionId, update: { toolCallId: 'write-1', ...update } } })
+      const content = (value) => [{ type: 'content', content: { type: 'text', text: value } }]
+      tool({ sessionUpdate: 'tool_call', title: 'WriteFile', kind: 'edit', status: 'pending' })
+      for (let n = 1; n <= 300; n += 1) tool({ sessionUpdate: 'tool_call_update', status: 'in_progress', content: content('x'.repeat(100 * n)) })
+      tool({ sessionUpdate: 'tool_call_update', status: 'completed', content: content('wrote 300 lines') })
+    }
     // A tool call: Grok and goose ask first unless the session runs unattended (Grok's _meta.yoloMode).
     if (text === 'use a tool') {
       if (yolo.has(params.sessionId)) return answer(message.id, params.sessionId, 'tool ran')
@@ -273,6 +281,20 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
     expect(capabilities.status, JSON.stringify(document)).toBe(200)
     // No interaction kind is claimed: the document omits interactions, which the contract reads as none.
     expect(document.interactions).toBeUndefined()
+  }, 40_000)
+
+  it('keeps the last content of a tool call whose agent resends all of it with every fragment', async () => {
+    const session = await retained('goose', 'goose-long-write')
+    try {
+      const events = await runEvents(await session.turn('write a long file'))
+      const states = events.filter((event) => event.type === 'message.part.updated' && event.part?.type === 'tool').map((event) => event.part.state)
+      // 300 resends of up to 30,000 characters: the call starts, runs and settles once.
+      expect(states.length).toBeLessThanOrEqual(4)
+      expect(states.at(-1)).toMatchObject({ status: 'completed', output: 'wrote 300 lines' })
+      expect(textOf(events)).toBe('echo write a long file')
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
   }, 40_000)
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {

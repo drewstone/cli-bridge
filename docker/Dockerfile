@@ -40,6 +40,7 @@ RUN sh /usr/local/share/cli-bridge/install-harness.sh kimi
 
 # --- App install ---
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ patches/
 COPY tests/runtime-consumer/package.json tests/runtime-consumer/
 RUN corepack enable && corepack prepare pnpm@12.6.0 --activate \
   && pnpm install --frozen-lockfile --prod=false
