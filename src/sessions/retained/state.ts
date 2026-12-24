@@ -76,7 +76,8 @@ export class RetainedSessionState {
                 : runStatus === 'done'
                   ? 'idle'
                   : runStatus === 'error'
-                    ? 'unknown'
+                    // Idle once the failed turn's own boundary is recorded; until then nothing proves the session.
+                    ? record.status === 'idle' ? 'idle' : 'unknown'
                     : record.status
     return {
       id: record.id,

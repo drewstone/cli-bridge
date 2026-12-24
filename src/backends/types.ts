@@ -784,6 +784,11 @@ export interface NativeSession {
    */
   readonly executorSlot?: ExecutorSlot
   isClosed(): boolean
+  /**
+   * The runner itself ended its last turn, with an answer or an error, and its context boundary can be read, so the
+   * session can take another. A session without this is closed after a failed turn.
+   */
+  lastTurnEnded?(): boolean
   onClose(listener: (reason: Error) => void): () => void
   whenClosed(): Promise<void>
   providerSessionId(): string | null

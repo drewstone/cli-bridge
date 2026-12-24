@@ -11,7 +11,7 @@
 import type { NativeSession } from '../../backends/types.js'
 import type { Run } from '../../runs/registry.js'
 import type { SessionStore } from '../store.js'
-import { completedTurnBoundary } from './context-boundary.js'
+import { endedTurnBoundary } from './context-boundary.js'
 import { RetainedSessionError } from './types.js'
 
 export async function commitCompletedTurn(input: {
@@ -31,8 +31,11 @@ export async function commitCompletedTurn(input: {
   const current = store.getRetained(sessionId)
   if (!current || current.runId !== runId) return
   let boundary = current.contextBoundary
-  if (snapshot.status === 'done') {
-    boundary = await completedTurnBoundary(native, {
+  // A turn the runner ended with an error (a usage limit) leaves its session open. The session goes on only from a
+  // boundary observed for that very run; without one it stays unknown.
+  let continues = snapshot.status === 'done'
+  if (continues || (snapshot.status === 'error' && native.lastTurnEnded?.() === true)) {
+    const observed = await endedTurnBoundary(native, {
       runId,
       sessionId,
       backend: input.backend,
@@ -41,6 +44,8 @@ export async function commitCompletedTurn(input: {
       executionId: snapshot.executionId ?? runId,
       requestDigest: snapshot.requestDigest,
     })
+    continues ||= observed.runId === runId
+    if (continues) boundary = observed
   }
   // Boundary observation is asynchronous. Re-read immediately before
   // the synchronous SQLite update so a close that won during that wait
@@ -52,11 +57,11 @@ export async function commitCompletedTurn(input: {
       latest.status === 'running'
         ? snapshot.status === 'cancelled'
           ? 'cancelled'
-          : snapshot.status === 'done'
+          : continues
             ? 'idle'
             : 'unknown'
         : latest.status,
-    turns: snapshot.status === 'done' ? latest.turns + 1 : latest.turns,
+    turns: continues ? latest.turns + 1 : latest.turns,
     internalId: native.providerSessionId() ?? latest.internalId,
     contextBoundary: boundary,
   })

@@ -169,14 +169,19 @@ async function usageSince(source: AcpUsageSource, agentSessionId: string, before
  * failure, such as `storage_unavailable`), through the client's wrapping errors.
  */
 function acpErrorDetail(error: unknown): string {
+  const rpc = rpcAnswer(error)
+  if (rpc) return JSON.stringify({ code: rpc.code, message: rpc.message, data: rpc.data })
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** The JSON-RPC error the agent answered a request with, or null when it did not answer (a timeout, a lost wire). */
+function rpcAnswer(error: unknown): (Error & { code: number; data?: unknown }) | null {
   let current: unknown = error
   for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
-    const rpc = current as Error & { code?: unknown; data?: unknown }
-    if (typeof rpc.code === 'number') return JSON.stringify({ code: rpc.code, message: rpc.message, data: rpc.data })
-    if (!(current.cause instanceof Error)) break
+    if (typeof (current as { code?: unknown }).code === 'number') return current as Error & { code: number }
     current = current.cause
   }
-  return error instanceof Error ? error.message : String(error)
+  return null
 }
 
 /**
@@ -344,7 +349,10 @@ export class LiveNativeSession implements NativeSession {
   private turnState: TurnState | null = null
   /** The session control running between turns, if any: a turn does not start on the wire until it ends. */
   private controlling: string | null = null
-  private completedTurns = 0
+  /** Turns the agent ended, with an answer or an error. */
+  private endedTurns = 0
+  /** A turn was sent and the agent has not ended it, so what its session holds is not known. */
+  private turnOpen = false
   /** The newest native message id a turn reported (OpenCode's), its context boundary. */
   private nativeMessageId: string | null = null
   /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
@@ -388,6 +396,7 @@ export class LiveNativeSession implements NativeSession {
   /** A wire that reports what became of each steer in the turn itself (OpenCode). */
   private get reportsSteers(): boolean { return this.launch.kind === 'opencode-http' }
   isClosed(): boolean { return this.life.closed }
+  lastTurnEnded(): boolean { return this.revision() !== null }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
@@ -473,6 +482,7 @@ export class LiveNativeSession implements NativeSession {
     const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
+    this.turnOpen = true
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
     let usage: LiveUsage | undefined
@@ -498,8 +508,11 @@ export class LiveNativeSession implements NativeSession {
           if (event.kind === 'stop') { stop = event; continue }
           yield { type: LIVE_WIRE_EVENT, event }
         }
+        this.turnOpen = false
       } catch (error) {
         if (signal.aborted || this.life.closed) throw error
+        // An error the agent answered with ends the turn; after a timeout or a lost wire it may still run.
+        this.turnOpen = rpcAnswer(error) === null
         stop = { kind: 'stop', reason: 'error', error: acpErrorDetail(error) }
       }
       if (source && stop?.reason !== 'error') {
@@ -508,9 +521,11 @@ export class LiveNativeSession implements NativeSession {
       }
       yield* state.steered.splice(0)
       state.settled = true
-      if (stop?.reason !== 'error') this.completedTurns += 1
+      if (!this.turnOpen) this.endedTurns += 1
       const opencode = this.launch.kind === 'opencode-http'
       if (opencode && typeof stop?.native?.messageID === 'string') this.nativeMessageId = stop.native.messageID
+      // A turn cut short that names no message may have written one: the earlier id is no longer the newest.
+      else if (stop?.reason === 'error' || stop?.reason === 'cancelled') this.nativeMessageId = null
       yield {
         type: LIVE_TURN_SETTLED,
         stopReason: stop?.reason ?? 'end',
@@ -779,23 +794,29 @@ export class LiveNativeSession implements NativeSession {
   /**
    * The agent session and its revision, read only between turns. Claude's revision is the last message id on its
    * stream, so a turn Claude started itself moves it; OpenCode's is its newest message id, which names the same
-   * committed history whichever process continues it; another wire's is the turns this process has completed.
+   * committed history whichever process continues it; another wire's is the turns the agent has ended in this process.
+   * A turn the agent did not end leaves no boundary to read.
    */
   async contextBoundary(input: {
     runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string
   }): Promise<NativeContextBoundaryProof | null> {
-    const sessionId = this.live?.nativeSessionId
-    if (this.life.closed || this.turnState || this.claudeWire.selfTurn || !sessionId) return null
-    const opencode = this.launch.kind === 'opencode-http'
-    if (opencode ? !this.nativeMessageId : this.completedTurns === 0) return null
-    const position = this.launch.kind === 'claude-stream' ? this.claudeWire.lastUuid ?? `turns-${this.completedTurns}` : this.completedTurns
-    const revision = opencode ? `opencode:${sessionId}:${this.nativeMessageId}` : `${this.launch.kind}:${sessionId}:${position}`
+    const revision = this.revision()
+    if (revision === null) return null
     return {
       ...input,
       requestDigest: input.requestDigest as `sha256:${string}`,
       boundary: { kind: 'revision', revision: revision.length <= 512 ? revision : `id:${canonicalCandidateDigest(revision).slice(7)}` },
       observedAt: new Date().toISOString(),
     }
+  }
+
+  private revision(): string | null {
+    const sessionId = this.live?.nativeSessionId
+    if (this.life.closed || this.turnState || this.turnOpen || this.claudeWire.selfTurn || !sessionId) return null
+    const opencode = this.launch.kind === 'opencode-http'
+    if (opencode ? !this.nativeMessageId : this.endedTurns === 0) return null
+    const position = this.launch.kind === 'claude-stream' ? this.claudeWire.lastUuid ?? `turns-${this.endedTurns}` : this.endedTurns
+    return opencode ? `opencode:${sessionId}:${this.nativeMessageId}` : `${this.launch.kind}:${sessionId}:${position}`
   }
 
   /**
