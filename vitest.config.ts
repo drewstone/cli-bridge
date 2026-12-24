@@ -2,6 +2,9 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
+    // These tests start real processes and compress tens of megabytes. The deploy check runs them on
+    // shared machines, where Vitest's 5 s default held a deploy over a case that took 6.4 s.
+    testTimeout: 30_000,
     exclude: [
       '**/node_modules/**',
       '**/.git/**',
