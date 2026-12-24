@@ -357,7 +357,7 @@ Behavior:
   bridge environment) or `agent_profile.model.maxTotalOutputTokens` is preserved via `min`,
   and the runner's own `min` with the model catalog's output limit applies on the wire.
   Measured against OpenCode 1.18.30 with a local recording endpoint
-  (`tests/opencode-output-cap-real.test.ts`, `tests/opencode-output-cap-plugin.test.ts`):
+  (`tests/opencode-output-cap-real.test.ts`):
   wire `max_tokens` per request, receipt-refunded remainders on continuations, hidden retries
   after refused attempts and lost streams refused before the wire, reasoning tokens counted,
   duplicate and cross-session notifications replayed, concurrent-turn isolation, and uncapped
