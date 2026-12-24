@@ -52,6 +52,8 @@ export class Run {
   private settled?: Promise<void>
   private finishing?: Promise<void>
   private nativeCapture?: NativeRunCapture
+  /** The turn never reached the runner, so what the runner last ended was an earlier turn. */
+  private canonicalSetupFailed = false
   /** Typed failure raised before the backend produced any output. */
   private setupError: unknown
   /**
@@ -194,13 +196,19 @@ export class Run {
 
   /**
    * Transfer a retained provider session to the next native run without
-   * letting the completed run close it when its replay window expires.
+   * letting the ended run close it when its replay window expires.
    */
   takeNativeControl(control: NativeSession): Promise<boolean> {
     return this.native.lane(async () => {
-      if (this.status !== 'done' || this.isCancelling()) return false
+      if (!this.leavesNativeOpen(this.status)) return false
       return this.native.releaseForHandoff(control)
     })
+  }
+
+  /** The runner outlives a turn it ended itself: a completed one, or one it failed, as at a usage limit. */
+  private leavesNativeOpen(status: RunStatus): boolean {
+    if (this.isCancelling() || this.canonicalSetupFailed) return false
+    return status === 'done' || (status === 'error' && this.native.current()?.lastTurnEnded?.() === true)
   }
 
   /** Inspect retained provider state while close and handoff are excluded. */
@@ -276,6 +284,7 @@ export class Run {
 
   failCanonicalSetup(error: unknown): void {
     if (this.settled || this.isTerminal()) return
+    this.canonicalSetupFailed = true
     this.settled = this.canonical.failSetup(error)
   }
 
@@ -485,7 +494,7 @@ export class Run {
     if (this.disposed) return
     this.status = outcome
     this.endedAt = endedAt
-    if (outcome !== 'done' && !this.nativeCancellationRequest) void this.native.finalize(false).catch((error) => {
+    if (outcome !== 'done' && !this.leavesNativeOpen(outcome) && !this.nativeCancellationRequest) void this.native.finalize(false).catch((error) => {
       console.error(`[cli-bridge] run ${this.id} finalization proof failed:`, error)
     })
     this.log.scheduleRetention(endedAt)

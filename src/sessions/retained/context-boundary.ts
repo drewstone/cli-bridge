@@ -200,8 +200,8 @@ export function staleBoundaryExpectation(durable: NativeContextBoundaryProof): R
   )
 }
 
-/** The boundary to persist for a completed turn; never throws. */
-export async function completedTurnBoundary(
+/** The boundary to persist for a turn the runner ended; never throws. */
+export async function endedTurnBoundary(
   native: NativeSession,
   input: {
     runId: string
