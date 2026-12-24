@@ -26,3 +26,8 @@ allowBuilds:
 overrides:
   '@tangle-network/agent-interface': 5.10.56
   zod: 4.6.7
+
+# agent-container#29720, carried until the Bridge moves to sdk-cli-runner 0.3.164 or later: an ACP tool update's
+# content replaces the last one, and an update that only repeats "running" is dropped.
+patchedDependencies:
+  '@tangle-network/sdk-cli-runner@0.3.102': patches/sdk-cli-runner@0.3.102.patch
