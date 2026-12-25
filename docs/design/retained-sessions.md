@@ -82,8 +82,10 @@ The durable session view's `context_boundary` field returns the exact stored `Na
 
 A turn the runner ended with an error, such as a usage limit, leaves its process and session open.
 The run stays `error`, and the bridge records the boundary it observed for that run, so the next turn continues the session with its memory.
-When the runner exits or is stopped inside a turn, the bridge ends its process and records where the run left the session.
-Claude Code and Codex keep their own history on disk, so the next turn starts a new process that reopens the session by id, with its memory and with the interrupted turn as far as it got.
+Claude Code and Codex keep their own history on disk, so a new process can reopen a session by id, with its memory and with an interrupted turn as far as it got.
+When the runner dies inside a turn it had begun to answer, the bridge starts it again at once and asks it to check its last step and carry on (`src/sessions/retained/runner-restart.ts`).
+The run goes on under the same id, with a `runner_restarted` warning event, up to three times in one turn.
+A turn that still ends that way fails, the bridge records where it left the session, and the next turn reopens it there.
 The same holds when an idle runner exits, or the bridge restarts between turns.
 The session is `unknown`, and every later turn is refused, when the runner had not answered anything yet, when it no longer has the session, when the turn was cancelled, and for a runner that cannot continue a session by id.
 

@@ -5,7 +5,6 @@ import {
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
-import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
 import { openNativeSession } from './live-session-native.js'
@@ -25,8 +24,6 @@ const COMMANDS_TIMEOUT_MS = 15_000
 /** A command list is a quick read; it does not queue long behind live sessions for a runner slot. */
 const COMMANDS_SLOT_WAIT_MS = 5_000
 const CLAUDE_LAUNCH = rowLaunch(HARNESS_ROWS['claude-code'], 'claude-stream')
-/** The interactions the shared driver raises with a form or as a tool permission. */
-const CLAUDE_INTERACTIONS = (['permission', 'question', 'plan'] as const).filter((kind) => claudeStreamDriver.serves.has(kind))
 
 /**
  * Claude Code with one retained process per session, on its row's `claude-stream` wire through the shared driver
@@ -39,6 +36,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
   readonly userHostConfiguration = true
   readonly nativeImageInput = true
   readonly nativeResume = true
+  readonly nativePlanMode = true
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -47,8 +45,8 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
       sessions: { continue: true, list: true, messages: true },
       nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
       structuredOutput: { jsonSchema: true },
-      // `question` is Claude's AskUserQuestion and `plan` its ExitPlanMode, where the driver raises them with a form.
-      interactions: { kinds: CLAUDE_INTERACTIONS, answerFieldTypes: CLAUDE_INTERACTIONS.includes('question') ? ['select', 'text'] : ['select'], responseScopes: ['interaction'],
+      // `question` is Claude's AskUserQuestion and `plan` its ExitPlanMode.
+      interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
         secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
       workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
     }

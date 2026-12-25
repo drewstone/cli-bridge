@@ -40,6 +40,8 @@ import type { SpawnResult } from '../executors/types.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { ClaudeChildTasks, type ChildTaskUpdate } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
+import { PLAN_ANSWER_SPEC, planDecision } from './claude-interactions.js'
+import { CODEX_IMPLEMENT_PLAN, codexQuestionAnswers, codexQuestionForm } from './codex-interactions.js'
 
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
@@ -236,7 +238,7 @@ async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterabl
 /** The longest line the Bridge holds to read beside the driver (a tool result can be large). */
 const WIRE_LINE_MAX = 64 * 1024 * 1024
 /** The Codex notifications that can name a subagent: the rest of its stream is not parsed twice. */
-const CODEX_CHILD_LINE = /subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"/u
+const CODEX_READ_LINE = /subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"|"type":"plan"|"reasoningEffort"/u
 
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
@@ -337,6 +339,8 @@ export async function openNativeSession(launch: NativeLaunch, spawned: SpawnResu
   return native
 }
 
+type TurnMode = NonNullable<NativeTurnOptions['permissionMode']>
+
 interface TurnState {
   settled: boolean
   /** Replies owed for steers sent as an agent command: the next chunks without a `messageId` are those replies. */
@@ -364,7 +368,16 @@ export class LiveNativeSession implements NativeSession {
   /** The newest native message id a turn reported (OpenCode's), its context boundary. */
   private nativeMessageId: string | null = null
   /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
-  private readonly claudeWire = { lastUuid: null as string | null, selfTurn: false, unreadable: 0 }
+  private readonly claudeWire = { lastUuid: null as string | null, selfTurn: false, unreadable: 0, mode: null as string | null }
+  /** The permission mode a plan turn replaced in Claude, which the next ordinary turn returns to. */
+  private modeBeforePlan: string | null = null
+  /** Codex's thread as a change of its collaboration mode names it, and the plan its last planning turn ended with. */
+  private readonly codexThread = { mode: 'default' as TurnMode, model: null as string | null, effort: null as string | null,
+    plan: null as { id: string; text: string } | null }
+  /** Questions and plans waiting on their answer, by interaction id, with what the runner asked. */
+  private readonly dialogs = new Map<string, { ask: 'question' | 'plan'; payload: Record<string, unknown> }>()
+  /** Takes the decision on the plan a Codex turn is held open for. */
+  private decidePlan: ((response: Record<string, unknown>) => void) | null = null
   /** The end of the runner's output that no newline has closed yet, for `readWire`. */
   private wireLine = ''
   /** The runner's subagents. One can outlive the turn that started it, so they belong to the session. */
@@ -500,6 +513,15 @@ export class LiveNativeSession implements NativeSession {
     const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
+    if (this.launch.kind === 'claude-stream') {
+      try {
+        await this.enterClaudeMode(live, options?.permissionMode)
+      } catch (error) {
+        this.turnState = null
+        throw new BackendError(`${this.options.name} did not change its permission mode: ${this.publicDetail(acpErrorDetail(error))}`,
+          'upstream', undefined, { providerDispatch: 'not_started' })
+      }
+    }
     this.turnOpen = true
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
@@ -509,24 +531,34 @@ export class LiveNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       try {
-        const events = live.prompt({ blocks: await this.blocks(prompt, options), turnControls }, signal)
-        for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
-          yield* state.steered.splice(0)
-          yield* this.childFrames()
-          if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
-          if (event.kind === 'steer') {
-            yield { type: 'steer', ...(event.operationId ? { operationId: event.operationId } : {}), state: event.state }
-            continue
+        // One prompt, except a Codex plan: its decision is Codex's next prompt inside the same turn.
+        let next: { blocks: ContentBlock[]; mode: TurnMode } | null = { blocks: await this.blocks(prompt, options), mode: options?.permissionMode ?? 'default' }
+        while (next) {
+          const { blocks, mode }: { blocks: ContentBlock[]; mode: TurnMode } = next
+          next = null
+          stop = undefined
+          this.codexThread.plan = null
+          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode, turnControls)] }, signal)
+          for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
+            yield* state.steered.splice(0)
+            yield* this.childFrames()
+            if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
+            if (event.kind === 'steer') {
+              yield { type: 'steer', ...(event.operationId ? { operationId: event.operationId } : {}), state: event.state }
+              continue
+            }
+            if (event.kind === 'usage') {
+              usage = this.decode(event.record, usage)
+              // OpenCode's step receipts are each one model call's own record, which its turn reader reads.
+              if (this.launch.kind === 'opencode-http') yield { type: LIVE_WIRE_EVENT, event }
+              continue
+            }
+            if (event.kind === 'stop') { stop = event; continue }
+            this.answered = true
+            yield { type: LIVE_WIRE_EVENT, event: this.dialog(event) }
           }
-          if (event.kind === 'usage') {
-            usage = this.decode(event.record, usage)
-            // OpenCode's step receipts are each one model call's own record, which its turn reader reads.
-            if (this.launch.kind === 'opencode-http') yield { type: LIVE_WIRE_EVENT, event }
-            continue
-          }
-          if (event.kind === 'stop') { stop = event; continue }
-          this.answered = true
-          yield { type: LIVE_WIRE_EVENT, event }
+          const plan = this.codexThread.plan as { id: string; text: string } | null
+          if (plan && this.codexThread.mode === 'plan' && stop?.reason === 'end') next = yield* this.holdForPlan(plan, signal)
         }
         this.turnOpen = false
       } catch (error) {
@@ -561,7 +593,84 @@ export class LiveNativeSession implements NativeSession {
       signal.removeEventListener('abort', onAbort)
       if (this.turnState === state) this.turnState = null
       this.receipt = false
+      this.dialogs.clear()
     }
+  }
+
+  /**
+   * Plan mode is asked per turn. A plan turn remembers the mode it replaced and the next ordinary turn returns to it,
+   * unless Claude already left plan mode itself, which an approved plan does.
+   */
+  private async enterClaudeMode(live: LiveSession, asked: TurnMode | undefined): Promise<void> {
+    const planning = this.claudeWire.mode === 'plan'
+    if (asked === 'plan' ? planning : !planning || this.modeBeforePlan === null) {
+      if (asked !== 'plan') this.modeBeforePlan = null
+      return
+    }
+    const mode = asked === 'plan' ? 'plan' : this.modeBeforePlan ?? 'default'
+    // Read first: Claude reports its new mode on the stream before the request is seen to be answered.
+    const replaced = this.claudeWire.mode ?? 'default'
+    await live.set('mode', mode)
+    this.modeBeforePlan = asked === 'plan' ? replaced : null
+    this.claudeWire.mode = mode
+  }
+
+  /**
+   * The mode parameter of a Codex turn. Codex keeps a thread's mode until a turn names another, so a turn names it
+   * only when it differs from the thread's: a thread never asked to plan never sends the parameter.
+   */
+  private collaboration(mode: TurnMode, turnControls: ReadonlyArray<{ params: unknown }>): Array<{ method: string; params: unknown }> {
+    const thread = this.codexThread
+    if (this.launch.kind !== 'codex-app-server' || mode === thread.mode) return []
+    const named = Object.assign({}, ...turnControls.map(({ params }) => params)) as { model?: string; effort?: string }
+    const model = named.model ?? thread.model
+    if (!model) throw new BackendError(`${this.options.name} did not name the thread model, which a change of collaboration mode needs`, 'upstream')
+    thread.mode = mode
+    return [{ method: 'turn/start', params: { collaborationMode: { mode,
+      settings: { model, reasoning_effort: named.effort ?? thread.effort, developer_instructions: null } } } }]
+  }
+
+  /**
+   * The planning turn is over and Codex waits for nothing, so the Bridge asks for the decision itself and then acts as
+   * Codex's own terminal does: an approved plan is implemented by a turn outside plan mode, feedback is the next
+   * planning turn, and a refusal without feedback ends the turn with the thread still planning.
+   */
+  private async *holdForPlan(plan: { id: string; text: string }, signal: AbortSignal):
+    AsyncGenerator<unknown, { blocks: ContentBlock[]; mode: TurnMode } | null> {
+    let release = (): void => {}
+    const decided = new Promise<Record<string, unknown> | null>((resolve) => {
+      this.decidePlan = resolve
+      release = () => resolve(null)
+    })
+    signal.addEventListener('abort', release, { once: true })
+    const unsubscribe = this.life.onClose(release)
+    if (signal.aborted) release()
+    try {
+      yield { type: LIVE_WIRE_EVENT, event: this.dialog({ kind: 'interaction', id: `plan:${plan.id}`, ask: 'plan', payload: {
+        kind: 'plan', title: "Codex's plan is ready", body: plan.text.trim().slice(0, 16_000) } }) }
+      const response = await decided
+      if (!response) throw new BackendError(`${this.options.name} stopped before its plan was decided`, signal.aborted ? 'aborted' : 'upstream')
+      const { approved, feedback } = planDecision(response)
+      if (approved) return { blocks: [{ type: 'text', text: CODEX_IMPLEMENT_PLAN }], mode: 'default' }
+      return feedback ? { blocks: [{ type: 'text', text: feedback }], mode: 'plan' } : null
+    } finally {
+      this.decidePlan = null
+      signal.removeEventListener('abort', release)
+      unsubscribe()
+    }
+  }
+
+  /**
+   * A question or plan as the Bridge publishes it. Every plan takes the same answer, with the feedback a refusal hands
+   * the model; Codex's driver passes its question on as Codex sent it, which has no form of its own.
+   */
+  private dialog(event: WireEvent): WireEvent {
+    if (event.kind !== 'interaction' || (event.ask !== 'question' && event.ask !== 'plan')) return event
+    const payload = (event.payload !== null && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+    this.dialogs.set(event.id, { ask: event.ask, payload })
+    if (event.ask === 'plan') return { ...event, payload: { ...payload, answerSpec: PLAN_ANSWER_SPEC } }
+    const form = this.launch.kind === 'codex-app-server' ? codexQuestionForm(payload) : null
+    return form ? { ...event, payload: form } : event
   }
 
   /** The turn's text, and its images as the runner's own image input (base64 blocks the wire encodes). */
@@ -686,9 +795,15 @@ export class LiveNativeSession implements NativeSession {
       side(grant === 'allow_once' || response.confirmed === true)
       return
     }
+    const asked = this.dialogs.get(id)
+    this.dialogs.delete(id)
+    if (asked?.ask === 'plan' && this.decidePlan) return this.decidePlan(response)
     const feedback = typeof response.feedback === 'string' ? response.feedback : undefined
     // A refusal that carries the caller's reason declines with it (a plan sent back); a bare one cancels.
-    const reply: InteractionResponse = response.cancelled === true
+    const reply: InteractionResponse = asked && this.launch.kind === 'claude-stream' ? claudeDialogReply(id, asked.ask, response)
+      : asked?.ask === 'question' && this.launch.kind === 'codex-app-server' && response.cancelled !== true
+      ? { id, outcome: 'accepted', data: { answer: codexQuestionAnswers(asked.payload, (response.answers ?? {}) as Record<string, unknown>) } }
+      : response.cancelled === true
       ? feedback !== undefined ? { id, outcome: 'declined', data: { feedback } } : { id, outcome: 'cancelled' }
       : response.answers && typeof response.answers === 'object' ? { id, outcome: 'accepted', data: response.answers as ReplyData }
       // ACP's answer has no session scope the Bridge offers: only allow-once accepts there, as before.
@@ -713,6 +828,10 @@ export class LiveNativeSession implements NativeSession {
 
   async set(control: NativeSessionControl, value: string): Promise<void> {
     await this.control(`set ${control}`, (live) => live.set(control, value))
+    if (control === 'mode') {
+      this.claudeWire.mode = value
+      this.modeBeforePlan = null
+    } else this.codexThread[control] = value
   }
 
   /**
@@ -802,7 +921,7 @@ export class LiveNativeSession implements NativeSession {
     while ((end = this.wireLine.indexOf('\n')) >= 0) {
       const text = this.wireLine.slice(0, end)
       this.wireLine = this.wireLine.slice(end + 1)
-      if (this.launch.kind === 'codex-app-server' && !CODEX_CHILD_LINE.test(text)) continue
+      if (this.launch.kind === 'codex-app-server' && !CODEX_READ_LINE.test(text)) continue
       let record: unknown
       try { record = JSON.parse(text) } catch { continue }
       if (!record || typeof record !== 'object') continue
@@ -820,16 +939,26 @@ export class LiveNativeSession implements NativeSession {
     const child = this.claudeChildren.read(record)
     if (child) this.childUpdates.push(child)
     const { type, uuid } = record
+    if (type === 'system' && typeof record.permissionMode === 'string') wire.mode = record.permissionMode
     if (type !== 'assistant' && type !== 'user' && type !== 'result') return
     if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
     else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`
     if (!this.turnState) wire.selfTurn = type !== 'result'
   }
 
-  private readCodexRecord({ method, params }: Record<string, unknown>): void {
+  private readCodexRecord({ method, params, result }: Record<string, unknown>): void {
+    // The answer that opened the thread names its model and effort.
+    if (result !== null && typeof result === 'object') {
+      const { thread: opened, model, reasoningEffort } = result as Record<string, unknown>
+      if (opened && typeof model === 'string') Object.assign(this.codexThread, { model, effort: typeof reasoningEffort === 'string' ? reasoningEffort : null })
+      return
+    }
     const thread = this.live?.nativeSessionId
     if (!thread || typeof method !== 'string' || !params || typeof params !== 'object') return
     this.childUpdates.push(...this.codexChildren.read(method, params as Record<string, unknown>, thread))
+    const { threadId, item } = params as { threadId?: unknown; item?: { type?: unknown; id?: unknown; text?: unknown } }
+    if (method === 'item/completed' && threadId === thread && item?.type === 'plan')
+      this.codexThread.plan = { id: String(item.id), text: typeof item.text === 'string' ? item.text : '' }
   }
 
   /**
@@ -879,6 +1008,17 @@ export class LiveNativeSession implements NativeSession {
     this.life.end(new Error(`${this.options.name} native session closed`))
     await this.life.closing
   }
+}
+
+/**
+ * The answer Claude's driver takes for a question or a plan. A refusal is a denial with its reason, which leaves the
+ * model working; the driver's own cancel would also interrupt the turn.
+ */
+function claudeDialogReply(id: string, ask: 'question' | 'plan', response: Record<string, unknown>): InteractionResponse {
+  const { approved, feedback } = planDecision(response)
+  if (ask === 'plan' ? approved : response.cancelled !== true) return { id, outcome: 'accepted', data: (response.answers ?? {}) as ReplyData }
+  return { id, outcome: 'declined', data: { message: ask === 'question' ? 'The user declined to answer.'
+    : feedback || 'The user did not approve this plan. Keep planning, and ask before changing anything.' } }
 }
 
 /**

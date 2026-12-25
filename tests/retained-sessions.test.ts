@@ -523,6 +523,7 @@ class HangingNative extends FakeNative {
     yield { type: 'session', id: 'pi-hanging' }
     await new Promise<void>((resolve, reject) => {
       const onAbort = (): void => reject(new Error('aborted'))
+      if (signal.aborted) return onAbort()
       signal.addEventListener('abort', onAbort, { once: true })
       void resolve
     })

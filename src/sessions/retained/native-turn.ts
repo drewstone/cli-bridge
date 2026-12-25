@@ -52,6 +52,8 @@ export interface NativeTurnInput {
   backendName: string
   providerName: string
   environmentId: string
+  /** The turn's next content part. A runner started again inside the turn counts on, so it replaces no earlier part. */
+  content: { next: number }
   interactions: RequestedInteractions
   /**
    * Who answers permission prompts. `unattended-allow` and `unattended-deny` make the Bridge
@@ -169,7 +171,6 @@ function settledStatus(failure: string | null): StreamEvent {
  */
 function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
-  let nextContentIndex = 0
   return (event) => {
     const type = String(event.type ?? '')
     if (type === OPENCLAW_TURN_SETTLED) {
@@ -179,7 +180,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
     const text = typeof event.text === 'string' ? event.text : ''
     const usage = recordValue(event.usage)
     return [
-      ...(text ? [textEvent(sessionId, run.id, nextContentIndex++, text, text)] : []),
+      ...(text ? [textEvent(sessionId, run.id, input.content.next++, text, text)] : []),
       ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
         freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
         cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
@@ -190,7 +191,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 /**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
- * starts when the other kind or a tool call comes between; a tool call is one tool part. The settle frame
+ * starts when the other kind, a tool call or an interaction comes between; a tool call is one tool part. The settle frame
  * carries the turn's usage. A subagent's update is a `child-task` event; its own tool calls and a steer's receipt
  * stay raw.
  */
@@ -202,7 +203,6 @@ function liveStep(
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
   let open: { kind: 'text' | 'reasoning'; index: number; text: string } | null = null
-  let nextContentIndex = 0
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
   return (frame) => {
     const type = String(frame.type ?? '')
@@ -233,7 +233,7 @@ function liveStep(
     if (kind === 'text' || kind === 'reasoning') {
       const delta = stringValue(event.delta)
       if (!delta) return []
-      if (open?.kind !== kind) open = { kind, index: nextContentIndex++, text: '' }
+      if (open?.kind !== kind) open = { kind, index: input.content.next++, text: '' }
       open.text += delta
       return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, open.index, open.text, delta)]
     }
@@ -252,13 +252,16 @@ function liveStep(
     if (kind === 'interaction') {
       const nativeId = stringValue(event.id)
       if (!nativeId) return []
+      // What the agent says after the answer is a new part, not the end of the sentence before it.
+      open = null
       const payload = recordValue(event.payload) ?? {}
       const form = interactionForm(payload, event.ask)
       if (form) {
         const interaction = boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
         if (interaction) {
           const admitted = admitInteraction(input, interaction, deferAnswer)
-          const plan = form.kind === 'plan' ? durablePlanFromNative(recordValue(payload.plan) ?? null) : null
+          const plan = form.kind !== 'plan' ? null : durablePlanFromNative(recordValue(payload.plan) ?? {
+            id: boundedRuntimeId(`${run.id}:plan:${nativeId}`), revision: 1, body: form.body, submittedAt: new Date().toISOString() })
           return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
         }
       }

@@ -872,11 +872,11 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 | The runner does | The caller sees | The caller answers or sends |
 |---|---|---|
 | asks to use a tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
-| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
+| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `answer`, `q2`, `q3`, ..., with the runner's options and write-ins allowed | `data: { "answer": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
 | starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
 | compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
 
-Plan turns (`provider_options: { "permissionMode": "plan" }`) are refused with 501 `capability_denied` while Claude Code and Codex run on the shared wire drivers, which do not yet carry a per-turn plan mode; `GET /v1/capabilities` lists no `plan` interaction for either.
+A turn with `provider_options: { "permissionMode": "plan" }` runs in the runner's own plan mode; the next ordinary turn returns to the mode it replaced. The finished plan is a `plan.submitted` event and then an `interaction` of kind `plan`: `data: { "decision": ["approve"] }` lets the runner carry it out, and `data: { "decision": ["reject"], "feedback": "..." }` keeps it planning with that reason.
 `POST /v1/sessions/:id/controls` with `{ "mode": "plan" }` or `{ "mode": "default" }` switches a Claude Code session's mode for its later turns; no other mode is accepted, since one that skips the asks would bypass the interaction policy.
 `POST /v1/sessions/:id/fork`, `/compact` and `/controls` hold the session's lane as a turn does: a turn posted while one runs waits for it, and a control posted during a running turn is refused with 409 `active_run`.
 A fork is refused with 501 for Codex in the isolated host configuration and for Pi, which keep a session's native state in a directory keyed by the Bridge session; the runner would write the fork beside its parent, where the fork's own runner does not look.
@@ -915,7 +915,7 @@ A retained Codex session answers on the same wire as the Claude Code session abo
 | asks to run a command, change a file or call an MCP tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
 | starts a sub-agent | `child-task` events with one `childId` per sub-agent: `started`, `running`, then `completed`, `failed` or `cancelled` | nothing; an approval the sub-agent asks for is a `permission` interaction of the run |
 
-A plan turn is refused with 501 until the shared Codex driver carries Codex's plan collaboration mode; Codex asks a question only in plan mode, so its sessions list `permission` alone.
+Codex asks nothing about a finished plan, so the Bridge holds the turn open for the decision: an approved plan is implemented in the same turn, feedback starts another planning step, and a refusal without feedback ends the turn. Codex asks a question only in plan mode.
 Outside plan mode a question is part of the reply, and the answer is the next turn.
 
 An `image` part with an absolute `path` reaches Codex as its own image input, under the path rule above.
