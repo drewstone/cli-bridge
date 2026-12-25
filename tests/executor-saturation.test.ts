@@ -26,11 +26,16 @@ import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { mountHealth } from '../src/routes/health.js'
 import { ExecutorSaturatedError } from '../src/executors/types.js'
 import type { Backend, ChatDelta, ChatRequest } from '../src/backends/types.js'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { text } from 'node:stream/consumers'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { processGroupExists } from '../src/executors/process-tree.js'
+
+/** A killed process that nobody has collected yet still has a pid, but it runs no more. */
+function running(pid: number): boolean {
+  try { process.kill(pid, 0) } catch { return false }
+  try { return !/\) Z /u.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return process.platform !== 'linux' }
+}
 
 /** A backend whose only behaviour is the refusal the host semaphore raises. */
 class SaturatedBackend implements Backend {
@@ -189,48 +194,51 @@ describe('host executor — typed saturation refusal', () => {
     }
   })
 
-  it.skipIf(process.platform === 'win32')('holds the slot after leader exit while its helper survives', async () => {
+  // Once as this host holds a command, and once below the parent a Linux host without a cgroup gives it. That parent
+  // ends only after what the command left has ended, so the helper is asked when the next command gets the slot.
+  it.skipIf(process.platform === 'win32').each(['as this host holds it', 'without a cgroup'])('gives the slot of an ended leader away only once its helper is gone, %s', async (how) => {
     // This checks process lifetime, not the 400ms admission cap tested above.
-    process.env.BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS = '5000'
+    process.env.BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS = '20000'
+    if (how === 'without a cgroup') {
+      vi.doMock('../src/executors/owned-cgroup.js', () => ({
+        createOwnedCgroup: () => { throw Object.assign(new Error('this host has no cgroup'), { code: 'ENOENT' }) },
+      }))
+    }
     const { hostSpawner, hostExecutorSnapshot } = await import('../src/executors/host.js')
     const { terminateSpawned } = await import('../src/executors/process-tree.js')
     const helperCode = "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"
-    const leaderCode = `const {spawn}=require('node:child_process');const helper=spawn(process.execPath,['-e',${JSON.stringify(helperCode)}],{stdio:['ignore','pipe','ignore']});helper.stdout.once('data',()=>process.stdout.write('ready'));process.on('SIGTERM',()=>process.exit(0));setInterval(()=>{},1000)`
+    const leaderCode = `const {spawn}=require('node:child_process');const helper=spawn(process.execPath,['-e',${JSON.stringify(helperCode)}],{stdio:['ignore','pipe','ignore']});helper.stdout.once('data',()=>process.stdout.write(String(helper.pid)));process.on('SIGTERM',()=>process.exit(0));setInterval(()=>{},1000)`
     const holder = await hostSpawner('node', ['-e', leaderCode], {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let next: Awaited<ReturnType<typeof hostSpawner>> | undefined
-    const groupId = holder.child.pid as number
+    let helper = 0
     try {
-      await new Promise<void>((resolve) => holder.child.stdout?.once('data', () => resolve()))
-      let admitted = false
+      helper = Number(await new Promise<string>((resolve) => holder.child.stdout?.once('data', (data) => resolve(String(data)))))
+      expect(running(helper)).toBe(true)
+      let helperAtAdmission: boolean | undefined
       const waiting = hostSpawner('node', ['-e', 'setTimeout(()=>{},1000)'], {
         stdio: ['ignore', 'pipe', 'pipe'],
-        acquireDeadlineMs: 5_000,
+        acquireDeadlineMs: 20_000,
       }).then((spawned) => {
-        admitted = true
+        helperAtAdmission = running(helper)
         return spawned
       })
-      const leaderExit = new Promise<void>((resolve) => holder.child.once('exit', () => resolve()))
+      expect(hostExecutorSnapshot()).toMatchObject({ in_flight: 1, queued: 1 })
       // Abort also reaps descendants on Linux. Exercise the independent leader-exit path.
       expect(holder.child.kill('SIGTERM')).toBe(true)
-      await leaderExit
-      expect(processGroupExists(groupId)).toBe(true)
-      await new Promise<void>((resolve) => setTimeout(resolve, 50))
-      expect(admitted).toBe(false)
-      expect(hostExecutorSnapshot()).toMatchObject({ in_flight: 1, queued: 1 })
-      process.kill(-groupId, 'SIGKILL')
       next = await waiting
-      expect(admitted).toBe(true)
+      expect(helperAtAdmission).toBe(false)
     } finally {
-      try { process.kill(-groupId, 'SIGKILL') } catch { /* already stopped */ }
+      vi.doUnmock('../src/executors/owned-cgroup.js')
+      if (helper && running(helper)) process.kill(helper, 'SIGKILL')
       holder.release()
       if (next) {
         await terminateSpawned(next)
         next.release()
       }
     }
-  })
+  }, 30_000)
 })
 
 describe('saturation refusal — the prose signature deployed clients key on', () => {
