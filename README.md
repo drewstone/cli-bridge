@@ -873,7 +873,7 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 |---|---|---|
 | asks to use a tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
 | asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
-| starts a subagent | no `child-task` events yet: the shared stream-json driver does not report subagents, so the subagent's work shows as the turn's tool calls | nothing |
+| starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
 | compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
 
 Plan turns (`provider_options: { "permissionMode": "plan" }`) are refused with 501 `capability_denied` while Claude Code and Codex run on the shared wire drivers, which do not yet carry a per-turn plan mode; `GET /v1/capabilities` lists no `plan` interaction for either.
@@ -913,7 +913,7 @@ A retained Codex session answers on the same wire as the Claude Code session abo
 | Codex does | The caller sees | The caller answers or sends |
 |---|---|---|
 | asks to run a command, change a file or call an MCP tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
-| starts a sub-agent | no `child-task` events yet: the shared app-server driver does not report sub-agent threads | nothing; an approval the sub-agent asks for is a `permission` interaction of the run |
+| starts a sub-agent | `child-task` events with one `childId` per sub-agent: `started`, `running`, then `completed`, `failed` or `cancelled` | nothing; an approval the sub-agent asks for is a `permission` interaction of the run |
 
 A plan turn is refused with 501 until the shared Codex driver carries Codex's plan collaboration mode; Codex asks a question only in plan mode, so its sessions list `permission` alone.
 Outside plan mode a question is part of the reply, and the answer is the next turn.

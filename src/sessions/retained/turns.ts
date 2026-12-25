@@ -511,7 +511,6 @@ export class RetainedTurnRunner {
           interactions,
           interactionPolicy,
           answerInteraction: (interaction, decision) => this.answerInteraction(interaction, decision),
-          onProviderSessionId: (providerSessionId) => this.store.updateRetained(id, { internalId: providerSessionId }),
         }),
       )
       const finalization = pump

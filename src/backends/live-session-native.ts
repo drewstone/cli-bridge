@@ -8,7 +8,7 @@
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
  * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
- * once a second prompt or an interrupt carried it), and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
+ * once a second prompt or an interrupt carried it), a subagent's update as `{ type: LIVE_CHILD_TASK, task }`, and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
  * stop reason and the turn's usage, decoded once by harness-sessions' `decodeUsage` with the usage row the
  * launch names (native-turn.ts reads these frames).
  */
@@ -38,6 +38,8 @@ import { NativeChild, publicErrorText, redactedStderrTail } from './native-child
 import type { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import type { SpawnResult } from '../executors/types.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
+import { ClaudeChildTasks, type ChildTaskUpdate } from './claude-child-tasks.js'
+import { CodexChildTasks } from './codex-child-tasks.js'
 
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
@@ -56,6 +58,8 @@ const DRIVERS = {
 
 /** A frame carrying one of the driver's `WireEvent`s. */
 export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
+/** A frame carrying one subagent's update, a `ChildTaskUpdate`. */
+export const LIVE_CHILD_TASK = 'cli-bridge.live.child_task'
 /** The Bridge-made frame that ends a turn: `{ stopReason, usage?, structured?, error? }`. */
 export const LIVE_TURN_SETTLED = 'cli-bridge.live.turn_settled'
 
@@ -229,10 +233,12 @@ async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterabl
   }
 }
 
-/** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
-/** The longest Claude stream-json line the Bridge holds to read its message id (a tool result can be large). */
-const CLAUDE_WIRE_LINE_MAX = 64 * 1024 * 1024
+/** The longest line the Bridge holds to read beside the driver (a tool result can be large). */
+const WIRE_LINE_MAX = 64 * 1024 * 1024
+/** The Codex notifications that can name a subagent: the rest of its stream is not parsed twice. */
+const CODEX_CHILD_LINE = /subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"/u
 
+/** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
   const { child } = spawned
   if (pipes && (!child.stdin || !child.stdout || !child.stderr)) throw new Error('the process has no stdio pipes')
@@ -358,7 +364,14 @@ export class LiveNativeSession implements NativeSession {
   /** The newest native message id a turn reported (OpenCode's), its context boundary. */
   private nativeMessageId: string | null = null
   /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
-  private readonly claudeWire = { line: '', lastUuid: null as string | null, selfTurn: false, unreadable: 0 }
+  private readonly claudeWire = { lastUuid: null as string | null, selfTurn: false, unreadable: 0 }
+  /** The end of the runner's output that no newline has closed yet, for `readWire`. */
+  private wireLine = ''
+  /** The runner's subagents. One can outlive the turn that started it, so they belong to the session. */
+  private readonly claudeChildren = new ClaudeChildTasks()
+  private readonly codexChildren = new CodexChildTasks()
+  /** Subagent updates read since the last frame, yielded before the turn's next event; between turns they wait. */
+  private readonly childUpdates: ChildTaskUpdate[] = []
   /** The update just read was a steer command's reply, not model text. */
   private receipt = false
   private readonly usageRow: UsageRow | null
@@ -380,7 +393,7 @@ export class LiveNativeSession implements NativeSession {
     this.usageRow = launch.kind === 'acp' ? usageRowFor(launch) : options.usageRow ?? null
     this.life = new NativeChild(spawned, {
       names: { process: `${options.name} ${launch.kind}`, session: `${options.name} native session` },
-      onStdout: launch.kind === 'claude-stream' ? (chunk) => this.readClaudeWire(chunk) : () => {},
+      onStdout: launch.kind === 'claude-stream' || launch.kind === 'codex-app-server' ? (chunk) => this.readWire(chunk) : () => {},
       onEnd: () => { this.connection?.close() },
       cleanup: options.cleanup,
       ...(options.publicStderr ? { publicStderr: options.publicStderr } : {}),
@@ -399,6 +412,8 @@ export class LiveNativeSession implements NativeSession {
   private get reportsSteers(): boolean { return this.launch.kind === 'opencode-http' }
   isClosed(): boolean { return this.life.closed }
   lastTurnEnded(): boolean { return this.revision() !== null }
+  /** Whether a subagent, not the run's own agent, made this tool call. */
+  madeByChild(toolCallId: string): boolean { return this.claudeChildren.madeCall(toolCallId) }
   hasHistory(): boolean { return this.answered && !!this.live?.nativeSessionId }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
@@ -497,6 +512,7 @@ export class LiveNativeSession implements NativeSession {
         const events = live.prompt({ blocks: await this.blocks(prompt, options), turnControls }, signal)
         for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
           yield* state.steered.splice(0)
+          yield* this.childFrames()
           if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
           if (event.kind === 'steer') {
             yield { type: 'steer', ...(event.operationId ? { operationId: event.operationId } : {}), state: event.state }
@@ -524,6 +540,7 @@ export class LiveNativeSession implements NativeSession {
         if (seen) { usage = storeUsage(seen.delta); this.storeTotals = seen.totals }
       }
       yield* state.steered.splice(0)
+      yield* this.childFrames()
       state.settled = true
       if (!this.turnOpen) this.endedTurns += 1
       const opencode = this.launch.kind === 'opencode-http'
@@ -765,34 +782,54 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
-  /**
-   * Claude's stream-json lines, read beside the driver: the last message id Claude wrote, including the turns it starts
-   * itself after a background task ends, which the driver drops between the Bridge's turns. A message between turns
-   * opens such a turn, and its result closes it.
-   */
-  private readClaudeWire(chunk: string): void {
-    const wire = this.claudeWire
-    wire.line += chunk
-    if (wire.line.length > CLAUDE_WIRE_LINE_MAX && !wire.line.includes('\n')) {
-      // A line too long to hold: the boundary still moves, to a value no earlier proof carries.
-      wire.line = ''
-      wire.unreadable += 1
-      wire.lastUuid = `unread-${wire.unreadable}`
+  private childFrames(): { type: typeof LIVE_CHILD_TASK; task: ChildTaskUpdate }[] {
+    return this.childUpdates.splice(0).map((task) => ({ type: LIVE_CHILD_TASK, task }))
+  }
+
+  /** Claude's and Codex's lines, read beside the driver for what it does not carry. */
+  private readWire(chunk: string): void {
+    this.wireLine += chunk
+    if (this.wireLine.length > WIRE_LINE_MAX && !this.wireLine.includes('\n')) {
+      this.wireLine = ''
+      if (this.launch.kind === 'claude-stream') {
+        // A line too long to hold: the boundary still moves, to a value no earlier proof carries.
+        this.claudeWire.unreadable += 1
+        this.claudeWire.lastUuid = `unread-${this.claudeWire.unreadable}`
+      }
       return
     }
     let end: number
-    while ((end = wire.line.indexOf('\n')) >= 0) {
-      const text = wire.line.slice(0, end)
-      wire.line = wire.line.slice(end + 1)
+    while ((end = this.wireLine.indexOf('\n')) >= 0) {
+      const text = this.wireLine.slice(0, end)
+      this.wireLine = this.wireLine.slice(end + 1)
+      if (this.launch.kind === 'codex-app-server' && !CODEX_CHILD_LINE.test(text)) continue
       let record: unknown
       try { record = JSON.parse(text) } catch { continue }
       if (!record || typeof record !== 'object') continue
-      const { type, uuid } = record as { type?: unknown; uuid?: unknown }
-      if (type !== 'assistant' && type !== 'user' && type !== 'result') continue
-      if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
-      else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`
-      if (!this.turnState) wire.selfTurn = type !== 'result'
+      if (this.launch.kind === 'claude-stream') this.readClaudeRecord(record as Record<string, unknown>)
+      else this.readCodexRecord(record as Record<string, unknown>)
     }
+  }
+
+  /**
+   * The last message id Claude wrote, including the turns it starts itself after a background task ends, which the
+   * driver drops between the Bridge's turns. A message between turns opens such a turn, and its result closes it.
+   */
+  private readClaudeRecord(record: Record<string, unknown>): void {
+    const wire = this.claudeWire
+    const child = this.claudeChildren.read(record)
+    if (child) this.childUpdates.push(child)
+    const { type, uuid } = record
+    if (type !== 'assistant' && type !== 'user' && type !== 'result') return
+    if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
+    else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`
+    if (!this.turnState) wire.selfTurn = type !== 'result'
+  }
+
+  private readCodexRecord({ method, params }: Record<string, unknown>): void {
+    const thread = this.live?.nativeSessionId
+    if (!thread || typeof method !== 'string' || !params || typeof params !== 'object') return
+    this.childUpdates.push(...this.codexChildren.read(method, params as Record<string, unknown>, thread))
   }
 
   /**
