@@ -17,11 +17,15 @@ const claude = String.raw`
 const readline = require('node:readline')
 if (process.argv.includes('--version')) { console.log('2.1.346 (Claude Code)'); process.exit(0) }
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
-const session = '00000000-0000-4000-8000-000000000347'
+const session = process.argv[process.argv.indexOf('--session-id') + 1]
 let n = 0, line = 0, clock = Date.parse('2026-01-01T00:00:00.000Z')
 const stamp = () => ({ uuid: 'line-' + (++line), session_id: session, written_at: new Date(clock += 1000).toISOString() })
 const system = (subtype, fields) => emit({ type: 'system', subtype, ...fields, ...stamp() })
-const say = (content, parent) => emit({ type: 'assistant', uuid: 'a-' + (++line), parent_tool_use_id: parent ?? null, message: { id: 'm-' + line, model: 'claude-sonnet', content } })
+const say = (content, parent) => {
+  for (const block of parent ? [] : content) if (block.type === 'text')
+    emit({ type: 'stream_event', session_id: session, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: block.text } } })
+  emit({ type: 'assistant', uuid: 'a-' + (++line), parent_tool_use_id: parent ?? null, message: { id: 'm-' + line, model: 'claude-sonnet', content } })
+}
 const hear = (content, parent) => emit({ type: 'user', uuid: 'u-' + (++line), parent_tool_use_id: parent ?? null, message: { role: 'user', content } })
 const finish = (text) => {
   say([{ type: 'text', text }])

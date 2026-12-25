@@ -14,6 +14,7 @@ function nativeReplaying(frames: Record<string, unknown>[]): LiveNativeSession {
   return Object.create(LiveNativeSession.prototype, {
     launch: { value: { kind: 'codex-app-server' } },
     captureTurn: { value: undefined },
+    madeByChild: { value: () => false },
     turn: { value: async function* () { yield* frames } },
   }) as LiveNativeSession
 }
