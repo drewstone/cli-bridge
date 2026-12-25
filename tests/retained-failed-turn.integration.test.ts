@@ -16,7 +16,7 @@ import {
   nativeContextContinuationTurnDigest,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const BEARER = 'retained-failed-turn'
@@ -102,10 +102,20 @@ const call = async (path: string, body?: unknown) => await fetch(`${bridge.url}$
 
 const session = async (id: string): Promise<Session> => await (await call(`/v1/sessions/${id}`)).json() as Session
 
+const opened: string[] = []
+// Each open session holds one of the Bridge's four places for a runner.
+afterEach(async () => {
+  for (const id of opened.splice(0)) {
+    const closed = await call(`/v1/sessions/${id}/close`, {})
+    expect(closed.status, await closed.clone().text()).toBeLessThan(300)
+  }
+})
+
 async function open(id: string): Promise<void> {
   const cwd = await mkdtemp(join(root, 'work-'))
   const created = await call('/v1/sessions', { id, model: 'codex/gpt-6.2-astra', cwd, interaction_policy: 'unattended-allow' })
   expect(created.status, await created.clone().text()).toBeLessThan(300)
+  opened.push(id)
 }
 
 const post = async (id: string, turn: string, message: string) =>
