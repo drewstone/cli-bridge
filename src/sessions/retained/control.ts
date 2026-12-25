@@ -14,7 +14,7 @@ import {
   type AgentRunCancellationRequest,
   type AgentRunControlRef,
 } from '@tangle-network/agent-interface'
-import type { NativeSession } from '../../backends/types.js'
+import { BackendError, type NativeSession } from '../../backends/types.js'
 import { RunInteractionCancelledError, type Run, type RunRegistry } from '../../runs/registry.js'
 import type { SessionStore } from '../store.js'
 import { controlConflict, statusForControlAcknowledgement } from './control-acknowledgement.js'
@@ -263,6 +263,8 @@ export class RetainedControl {
       this.store.updateRetainedControlOperation(input.operationId, input.requestDigest, acknowledgement)
       return { acknowledgement, status: 200 }
     } catch (error) {
+      // The turn settled between the check above and the write: nothing was sent, so the caller may send it as a turn.
+      const neverSent = error instanceof BackendError && error.providerDispatch === 'not_started'
       const acknowledgement: RetainedControlAcknowledgement = {
         ...pending,
         status:
@@ -270,14 +272,16 @@ export class RetainedControl {
             ? 'cancelled'
             : error instanceof SteerAdmissionLostError
               ? 'conflict'
-              : 'effect_unknown',
+              : neverSent
+                ? 'unknown_run'
+                : 'effect_unknown',
         message: error instanceof Error ? error.message : String(error),
         retryable: false,
       }
       this.store.updateRetainedControlOperation(input.operationId, input.requestDigest, acknowledgement)
       return {
         acknowledgement,
-        status: error instanceof RunInteractionCancelledError || error instanceof SteerAdmissionLostError ? 409 : 502,
+        status: error instanceof RunInteractionCancelledError || error instanceof SteerAdmissionLostError ? 409 : neverSent ? 404 : 502,
       }
     }
   }

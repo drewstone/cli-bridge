@@ -110,8 +110,8 @@ export interface Config extends NativeHarnessConfig, AcpHarnessConfig {
     cliTimeoutMsDefault: number;
     /**
      * `CLAUDE_BACKGROUND_HOLD_MS`. Longest a retained Claude turn stays open after its `result` while background
-     * tasks it started still run, so the turn Claude starts on its own when one ends is part of it. Absent, 30 min
-     * (`CLAUDE_BACKGROUND_HOLD_MS` in claude-native-session.ts).
+     * tasks it started still run, so the turn Claude starts on its own when one ends is part of it. Absent, as long
+     * as they run.
      */
     claudeBackgroundHoldMs?: number;
     admission: {

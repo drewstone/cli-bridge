@@ -864,11 +864,13 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 | asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
 | submits a plan (`ExitPlanMode`) | a `plan.submitted` event, then an `interaction` of kind `plan` | `data: { "decision": ["approve"] }` or `{ "decision": ["reject"], "feedback": "..." }` |
 | starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
+| is idle while a background task it started still runs | the run stays `running`, with a `tool-heartbeat` event at once and every 15 seconds that names the tool call that started the task; when the task ends, the runner's own turn about it in the same run | nothing, or a steer, which the runner reads at once |
 | compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
 
 A turn runs in the runner's plan mode with `provider_options: { "permissionMode": "plan" }`; the next ordinary turn returns to the mode it replaced.
 A turn receives a kind only when its `interactions` map admits it, and a turn that omits the map admits every kind `GET /v1/capabilities` lists.
-On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question.
+On a session with `interaction_policy` `unattended-allow` or `unattended-deny` the Bridge answers a permission and a plan itself and declines a question, also when the runner asks after its turn has ended.
+`CLAUDE_BACKGROUND_HOLD_MS` limits how long a background task may keep a turn open; without it a turn stays open as long as the task runs.
 `BRIDGE_INTERACTION_POLICY=unattended-allow` or `unattended-deny` makes that the operator's decision for every retained session on the Bridge, whatever a session or a turn asks, for a Bridge nobody watches.
 A prompt it answers appears in the run's events as an `interaction_answered_by_policy` warning; the session's `create_request_digest` still covers only what the caller sent.
 
