@@ -3,7 +3,7 @@
  * planning, the decision on a finished plan, and an image handed to Codex as its own image input. The server is
  * tests/fixtures/codex-app-server.cjs, which speaks what Codex 0.177.4 was measured to speak: `collaborationMode`
  * on `turn/start` kept by the thread, `item/tool/requestUserInput` in plan mode only, a `plan` item ending the
- * planning turn with no request of Codex's own, and `localImage` input items. No model is called.
+ * planning turn with no request of Codex's own, and `image` input items. No model is called.
  */
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -153,12 +153,12 @@ describe('retained Codex session: question and plan interactions, plan mode and 
       options: [{ value: 'Blue', label: 'Blue', description: 'the blue one' }, { value: 'Red', label: 'Red', description: 'the red one' }] }])
     expect(asked.text).toEqual(['ANSWERED {"color":{"answers":["Blue"]}}'])
 
-    // The thread stays in plan mode, so the next planning turn names no mode; a declined question has no answer.
+    // The thread stays in plan mode, so the next planning turn names no mode; a declined question is handed back empty.
     const declined = await turn(id, { message: 'ask color', interactions: { question: true }, provider_options: { permissionMode: 'plan' } }, () => ({ outcome: 'declined' }))
-    expect(declined.text).toEqual(['ANSWERED {}'])
+    expect(declined.text).toEqual(['ANSWERED {"color":{"answers":[]}}'])
     // A turn that did not admit questions gets none, and Codex is still answered.
     const unasked = await turn(id, { message: 'ask color', interactions: { permission: true }, provider_options: { permissionMode: 'plan' } })
-    expect(unasked.text).toEqual(['ANSWERED {}'])
+    expect(unasked.text).toEqual(['ANSWERED {"color":{"answers":[]}}'])
     expect(unasked.events.filter((event) => event.type === 'warning')).toMatchObject([{ code: 'interaction_not_requested' }])
     // An ordinary turn leaves plan mode, where Codex has no question tool.
     expect((await turn(id, { message: 'ask color', interactions: { question: true } })).text).toEqual(['request_user_input is unavailable in Default mode'])
@@ -248,10 +248,10 @@ describe('retained Codex session: question and plan interactions, plan mode and 
     await writeFile(join(root, 'outside.png'), PNG)
     const described = await turn(id, { parts: [{ type: 'text', text: 'describe' }, { type: 'image', path: join(cwd, 'pixel.png') }] })
     expect(described.run, shown(described.events)).toBe('done')
-    expect(described.text).toEqual([`IMAGE pixel.png ${PNG.length} bytes`])
+    expect(described.text).toEqual([`IMAGE image/png ${PNG.length} bytes`])
     const outside = await turn(id, { parts: [{ type: 'text', text: 'describe' }, { type: 'image', path: join(root, 'outside.png') }] })
     expect(JSON.stringify(outside.error ?? outside.events.filter((event) => event.type === 'status'))).toContain('outside the session working directory')
     expect((await turn(id, { message: 'describe' })).text).toEqual(['NO IMAGE'])
-    expect((await turnStarts(cwd)).map((params) => params.input.map((part: Event) => part.type))).toEqual([['text', 'localImage'], ['text']])
+    expect((await turnStarts(cwd)).map((params) => params.input.map((part: Event) => part.type))).toEqual([['text', 'image'], ['text']])
   }, 60_000)
 })

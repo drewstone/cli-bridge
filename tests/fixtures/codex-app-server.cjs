@@ -12,7 +12,7 @@
 // Measured on Codex 0.177.4: `turn/start` may name a `collaborationMode`, which the thread keeps for later turns.
 // In plan mode `ask <id>` asks `item/tool/requestUserInput` (outside it Codex refuses the tool) and `plan <file>`
 // ends the turn with a `plan` item; `Implement the plan.` outside plan mode writes that file. `describe` reports
-// the turn's `localImage` input item. `skills/list` names the skills under `skills/` of the Codex home, and a turn
+// the turn's `image` input item, a data URL. `skills/list` names the skills under `skills/` of the Codex home, and a turn
 // whose input carries a `skill` item answers with that skill's last line. `thread/compact/start` compacts as a turn
 // of its own with a `contextCompaction` item. `spawn <file> [v1]` starts a sub-agent on a thread of its own, which
 // asks approval for a command that writes the file; the parent thread reports it with `subAgentActivity` items, or
@@ -209,8 +209,8 @@ async function runTurn(threadId, turnId, text, input) {
       reply = `IMPLEMENTED ${thread.planned}`
     }
   } else if (verb === 'describe') {
-    const image = input.find((part) => part.type === 'localImage')
-    reply = image ? `IMAGE ${path.basename(image.path)} ${fs.statSync(image.path).size} bytes` : 'NO IMAGE'
+    const [, mediaType, data] = /^data:([^;]+);base64,(.*)$/u.exec(input.find((part) => part.type === 'image')?.url ?? '') ?? []
+    reply = data ? `IMAGE ${mediaType} ${Buffer.from(data, 'base64').length} bytes` : 'NO IMAGE'
   } else if (verb === 'remember') {
     thread.memory = arg
     reply = 'OK'

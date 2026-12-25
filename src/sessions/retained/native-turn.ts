@@ -191,7 +191,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 /**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
- * starts when the other kind or a tool call comes between; a tool call is one tool part. The settle frame
+ * starts when the other kind, a tool call or an interaction comes between; a tool call is one tool part. The settle frame
  * carries the turn's usage. A subagent's update is a `child-task` event; its own tool calls and a steer's receipt
  * stay raw.
  */
@@ -252,6 +252,8 @@ function liveStep(
     if (kind === 'interaction') {
       const nativeId = stringValue(event.id)
       if (!nativeId) return []
+      // What the agent says after the answer is a new part, not the end of the sentence before it.
+      open = null
       const payload = recordValue(event.payload) ?? {}
       const form = interactionForm(payload, event.ask)
       if (form) {

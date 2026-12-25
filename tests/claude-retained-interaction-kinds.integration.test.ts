@@ -24,6 +24,9 @@ const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
 const session = '00000000-0000-4000-8000-000000000346'
 let pending = null, n = 0, mode = 'default'
 const finish = (text) => {
+  // Claude streams its text as deltas (--include-partial-messages); the shared driver reads the text from them.
+  emit({ type: 'stream_event', session_id: session, parent_tool_use_id: null,
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
   emit({ type: 'assistant', uuid: 'a-' + n, message: { id: 'm-' + n, model: 'claude-sonnet', content: [{ type: 'text', text }] } })
   emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false, usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0 })
 }

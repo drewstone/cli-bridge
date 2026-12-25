@@ -42,7 +42,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     threadId = params.threadId
     if (!existsSync(store())) return send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } })
     heard = JSON.parse(readFileSync(store(), 'utf8'))
-    return setTimeout(() => send({ id, result: { thread: { id: threadId } } }), 300)
+    const opened = setInterval(() => {
+      if (existsSync(join(__dirname, 'keep-starting'))) return
+      clearInterval(opened)
+      send({ id, result: { thread: { id: threadId } } })
+    }, 20)
+    return
   }
   if (method !== 'turn/start') return send({ id, result: {} })
   const turn = { id: 'turn-' + (++turns) }
@@ -253,6 +258,9 @@ it.each([
   const id = `die-${before.length}`
   await open(id)
   for (const message of before) await turn(id, `before-${message.length}`, message)
+  // The new process does not finish starting until this file is gone.
+  const keepStarting = join(root, 'keep-starting')
+  await writeFile(keepStarting, '')
   expect((await post(id, 'killed', dying)).status).toBe(202)
   // Follow the live run until the runner has begun to answer.
   const live = (await call(`/v1/runs/${id}-killed/events`)).body!.pipeThrough(new TextDecoderStream())
@@ -263,6 +271,7 @@ it.each([
   const early = await post(id, 'early', 'and this')
   expect(early.status, await early.clone().text()).toBe(409)
   expect(await early.text()).toContain('active_run')
+  await rm(keepStarting)
 
   const killed = await ended(`${id}-killed`)
   expect(killed.status, killed.events).toBe('done')
