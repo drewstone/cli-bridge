@@ -363,6 +363,11 @@ export class RetainedSessionService {
     return this.state.view(this.state.require(id))
   }
 
+  /** Resolves once an ended turn of the session has recorded its outcome and context boundary. */
+  async whenRecorded(id: string): Promise<void> {
+    await this.turns.whenRecorded(id)
+  }
+
   /** The sessions the model's runner started itself under `cwd`; one is continued with `provider_options.nativeSessionId`. */
   async nativeSessions(model: string | undefined, cwd: string | undefined, limit: number): Promise<NativeSessionRow[]> {
     return await nativeSessionsFor({ registry: this.registry, hostConfiguration: this.hostConfiguration, model, cwd, limit })

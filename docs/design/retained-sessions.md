@@ -80,6 +80,10 @@ The bridge binds both values to the normalized request digest before native star
 
 The durable session view's `context_boundary` field returns the exact stored `NativeContextBoundaryProof`.
 
+A turn the runner ended with an error, such as a usage limit, leaves its process and session open.
+The run stays `error`, and the bridge records the boundary it observed for that run, so the next turn continues the session with its memory.
+When the bridge cannot observe that boundary (the runner exited, did not end the turn, or the turn was cancelled), it closes the runner, the session is `unknown`, and every later turn is refused.
+
 ## Native continuation
 
 The continuation route accepts `{ request, turn }` using the pinned Agent Interface schemas.

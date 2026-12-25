@@ -100,8 +100,9 @@ export function mountRetainedSessions(
     }
   })
 
-  app.get('/v1/sessions/:id', (c) => {
+  app.get('/v1/sessions/:id', async (c) => {
     try {
+      await service.whenRecorded(c.req.param('id'))
       return c.json(service.get(c.req.param('id')))
     } catch (error) {
       return retainedError(c, error)

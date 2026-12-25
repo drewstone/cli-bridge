@@ -182,6 +182,12 @@ export class RetainedTurnRunner {
     await (this.finalizations.get(runId) ?? Promise.resolve())
   }
 
+  /** Wait until a session whose turn has ended recorded that turn's outcome and context boundary. */
+  async whenRecorded(sessionId: string): Promise<void> {
+    const runId = this.store.getRetained(sessionId)?.runId
+    if (runId && this.runs.get(runId)?.snapshot().terminal) await this.finalizations.get(runId)?.catch(() => {})
+  }
+
   /** Wait for every in-flight durable commit, or report which ones hung. */
   async awaitFinalizations(timeoutMs: number): Promise<void> {
     const pending = [...this.finalizations.values()]
