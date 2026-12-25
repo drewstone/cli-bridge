@@ -29,5 +29,7 @@ overrides:
 
 # agent-container#29720, carried until the Bridge moves to sdk-cli-runner 0.3.164 or later: an ACP tool update's
 # content replaces the last one, and an update that only repeats "running" is dropped.
+# The opencode-http part is not in 0.3.164: the provider's own words when OpenCode records its error as JSON, from
+# agent-container's fix/opencode-provider-reason.
 patchedDependencies:
   '@tangle-network/sdk-cli-runner@0.3.102': patches/sdk-cli-runner@0.3.102.patch
