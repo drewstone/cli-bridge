@@ -44,7 +44,11 @@ const server = createServer((req, res) => {
         type: 'function_call', id: 'command_' + i, call_id: 'probe_' + i, name: 'exec_command', arguments: JSON.stringify({ cmd }),
       } }))
     } else {
-      event('response.output_item.done', { item: { type: 'message', role: 'assistant', id: 'msg_probe', content: [{ type: 'output_text', text: 'pong' }] } })
+      // A live session passes on the text as it streams, so send the delta as the Responses API does.
+      const message = { type: 'message', role: 'assistant', id: 'msg_probe' }
+      event('response.output_item.added', { output_index: 0, item: { ...message, content: [] } })
+      event('response.output_text.delta', { item_id: message.id, output_index: 0, content_index: 0, delta: 'pong' })
+      event('response.output_item.done', { output_index: 0, item: { ...message, content: [{ type: 'output_text', text: 'pong' }] } })
     }
     event('response.completed', { response: { id: 'resp_probe', usage: { input_tokens: 1, input_tokens_details: null, output_tokens: 1, output_tokens_details: null, total_tokens: 2 } } })
     res.end()
