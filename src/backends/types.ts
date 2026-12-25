@@ -789,6 +789,8 @@ export interface NativeSession {
    * session can take another. A session without this is closed after a failed turn.
    */
   lastTurnEnded?(): boolean
+  /** The runner answered in this session, so its own store holds a history that a new process can continue by id. */
+  hasHistory?(): boolean
   onClose(listener: (reason: Error) => void): () => void
   whenClosed(): Promise<void>
   providerSessionId(): string | null

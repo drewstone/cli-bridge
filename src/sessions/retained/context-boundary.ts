@@ -10,6 +10,7 @@
 
 import {
   NativeContextBoundaryProofSchema,
+  canonicalCandidateDigest,
   canonicalCandidateJson,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
@@ -198,6 +199,18 @@ export function staleBoundaryExpectation(durable: NativeContextBoundaryProof): R
     durable,
     durable,
   )
+}
+
+/** Where a run left a session whose runner is gone: the end of the runner's own store for it. */
+export function exitedBoundary(
+  run: { runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string },
+  nativeSessionId: string,
+): Record<string, unknown> {
+  return NativeContextBoundaryProofSchema.parse({
+    ...run,
+    boundary: { kind: 'revision', revision: `exited:${nativeSessionId}:${canonicalCandidateDigest(run.runId).slice(7, 39)}` },
+    observedAt: new Date().toISOString(),
+  }) as unknown as Record<string, unknown>
 }
 
 /** The boundary to persist for a turn the runner ended; never throws. */

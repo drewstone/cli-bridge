@@ -58,6 +58,10 @@ export class ClaudeNativeSession implements NativeSession {
   private lastMessageUuid: string | null = null
   private buffer = ''
   private abortInFlight: Promise<void> | null = null
+  /** Claude ended the last turn, with an answer or an error; after a turn it did not end, what its session holds is unknown. */
+  private turnEnded = false
+  /** Claude said something in this session: its transcript then holds the turn that asked for it. */
+  private answered = false
   /** Background tasks the active turn started that have not ended. */
   private readonly heldTasks = new Set<string>()
   /** Claude is idle after a `result` the turn did not settle on because `heldTasks` still run. */
@@ -92,6 +96,8 @@ export class ClaudeNativeSession implements NativeSession {
 
   providerSessionId(): string { return this.sessionId }
   isClosed(): boolean { return this.life.closed }
+  lastTurnEnded(): boolean { return !this.life.closed && !this.turnCommands && this.turnEnded && !!this.lastMessageUuid }
+  hasHistory(): boolean { return this.answered }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
@@ -106,6 +112,7 @@ export class ClaudeNativeSession implements NativeSession {
     const commands = new Set<string>()
     this.turnCommands = commands
     this.turnSettling = false
+    this.turnEnded = false
     this.endHold()
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -182,7 +189,7 @@ export class ClaudeNativeSession implements NativeSession {
   async contextBoundary(input: {
     runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string
   }): Promise<NativeContextBoundaryProof | null> {
-    if (this.life.closed || this.turnCommands || !this.lastMessageUuid) return null
+    if (!this.lastTurnEnded()) return null
     const revision = `claude:${this.sessionId}:${this.lastMessageUuid}`
     return {
       ...input,
@@ -278,6 +285,7 @@ export class ClaudeNativeSession implements NativeSession {
     const { type } = message
     if ((type === 'user' || type === 'assistant') && message.isReplay !== true && typeof message.uuid === 'string')
       this.lastMessageUuid = message.uuid
+    if (type === 'assistant') this.answered = true
     if (type === 'system' && typeof message.permissionMode === 'string') this.permissionMode = message.permissionMode
     const uuid = typeof message.command_uuid === 'string' ? message.command_uuid : null
     const state = typeof message.state === 'string' ? message.state : null
@@ -371,6 +379,7 @@ export class ClaudeNativeSession implements NativeSession {
     if (!this.turnCommands || this.turnSettling) return
     this.endHold()
     this.turnSettling = true
+    this.turnEnded = true
     this.enqueue({ type: CLAUDE_TURN_SETTLED })
   }
 

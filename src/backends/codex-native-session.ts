@@ -118,6 +118,10 @@ export class CodexNativeSession implements NativeSession {
   private threadId: string | null = null
   private turnState: TurnState | null = null
   private lastTurnId: string | null = null
+  /** Codex ended the last turn, with an answer or an error; after a turn it did not end, what its thread holds is unknown. */
+  private turnEnded = false
+  /** Codex said or did something in this thread: its store then holds the turn that asked for it. */
+  private answered = false
   /** The thread's model and effort as Codex reported them; a change of collaboration mode must name them. */
   private model: string | null = null
   private effort: string | null = null
@@ -176,6 +180,8 @@ export class CodexNativeSession implements NativeSession {
   }
 
   isClosed(): boolean { return this.life.closed }
+  lastTurnEnded(): boolean { return !this.life.closed && !this.turnState && !!this.threadId && this.turnEnded && !!this.lastTurnId }
+  hasHistory(): boolean { return this.answered && !!this.threadId }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
@@ -249,6 +255,7 @@ export class CodexNativeSession implements NativeSession {
     const state: TurnState = { turnId: null, starting: null, steers: new Map(), settling: false, diagnostics: new BoundedDiagnosticBuffer(),
       planning: mode === 'plan', plan: null }
     this.turnState = state
+    this.turnEnded = false
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
@@ -354,7 +361,7 @@ export class CodexNativeSession implements NativeSession {
   private async decidePlan(decision: { approved: boolean; feedback: string }): Promise<void> {
     const state = this.turnState
     if (!state || state.settling || !this.threadId) throw new BackendError('Codex has no plan waiting for a decision', 'capability_denied')
-    const settle = (): void => { state.settling = true; this.enqueue({ type: CODEX_TURN_SETTLED }) }
+    const settle = (): void => { state.settling = true; this.turnEnded = true; this.enqueue({ type: CODEX_TURN_SETTLED }) }
     if (!decision.approved && !decision.feedback) return settle()
     const mode = decision.approved ? 'default' : 'plan'
     state.planning = !decision.approved
@@ -376,7 +383,7 @@ export class CodexNativeSession implements NativeSession {
   async contextBoundary(input: {
     runId: string; provider: string; environmentId: string; sessionId: string; executionId: string; requestDigest: string
   }): Promise<NativeContextBoundaryProof | null> {
-    if (this.life.closed || this.turnState || !this.threadId || !this.lastTurnId) return null
+    if (!this.lastTurnEnded()) return null
     const revision = `codex:${this.threadId}:${this.lastTurnId}`
     return {
       ...input,
@@ -502,6 +509,7 @@ export class CodexNativeSession implements NativeSession {
     if (method === 'turn/started') nameTurn(state, turnId)
     this.enqueue(message)
     const item = record(params.item)
+    if (method.startsWith('item/') && item?.type !== 'userMessage') this.answered = true
     if (method === 'item/started' && item?.type === 'userMessage' && typeof item.clientId === 'string') {
       const operationId = state.steers.get(item.clientId)
       state.steers.delete(item.clientId)
@@ -517,6 +525,7 @@ export class CodexNativeSession implements NativeSession {
       state.plan = null
       if (plan) return this.holdForPlan(state, plan)
       state.settling = true
+      this.turnEnded = true
       this.enqueue({ type: CODEX_TURN_SETTLED })
     }
   }

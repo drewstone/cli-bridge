@@ -29,7 +29,18 @@ export class RetainedSessionState {
   constructor(
     private readonly store: SessionStore,
     private readonly runs: RunRegistry,
+    /** Whether this backend's runner continues a session by id in a new process. */
+    private readonly resumesById: (backend: string) => boolean = () => false,
   ) {}
+
+  /**
+   * The session's runner process is gone, and the next turn starts a new one that continues the runner's own
+   * session by id. True only when the last run recorded where it left the session.
+   */
+  reopens(record: RetainedSessionRecord): boolean {
+    return record.status === 'idle' && record.turns > 0 && !!record.internalId && record.runId !== null
+      && record.contextBoundary?.runId === record.runId && this.resumesById(record.backend)
+  }
 
   require(id: string): RetainedSessionRecord {
     let record = this.store.getRetained(id)
@@ -50,7 +61,8 @@ export class RetainedSessionState {
     if (
       !this.admissions.has(id) &&
       (record.status === 'running' || (record.status === 'idle' && record.turns > 0)) &&
-      !this.runs.nativeSession(id)
+      !this.runs.nativeSession(id) &&
+      !this.reopens(record)
     ) {
       this.store.updateRetained(id, { status: 'unknown' })
       record = this.store.getRetained(id)!
@@ -147,6 +159,11 @@ export class RetainedSessionState {
   }
 
   recordUnexpectedNativeClose(sessionId: string, runId: string, requestDigest: string, reason: Error): void {
+    const idle = this.store.getRetained(sessionId)
+    if (idle?.runId === runId && this.reopens(idle)) {
+      console.error(`[cli-bridge] the idle runner of retained session ${JSON.stringify(sessionId)} exited; its next turn reopens it:`, reason)
+      return
+    }
     const run = this.runs.get(runId)
     if (run) this.markUnknown(sessionId, runId, requestDigest, run)
     else {
