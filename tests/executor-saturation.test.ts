@@ -213,6 +213,7 @@ describe('host executor — typed saturation refusal', () => {
     })
     let next: Awaited<ReturnType<typeof hostSpawner>> | undefined
     let helper = 0
+    let t0 = 0
     try {
       helper = Number(await new Promise<string>((resolve) => holder.child.stdout?.once('data', (data) => resolve(String(data)))))
       expect(running(helper)).toBe(true)
@@ -222,10 +223,14 @@ describe('host executor — typed saturation refusal', () => {
         acquireDeadlineMs: 20_000,
       }).then((spawned) => {
         helperAtAdmission = running(helper)
+        const raw = (() => { try { return readFileSync(`/proc/${helper}/stat`, 'utf8').slice(0, 60) } catch (e) { return String(e) } })()
+        let alive = 'yes'; try { process.kill(helper, 0) } catch (e) { alive = String(e) }
+        console.log('SEEN', how, 'helper', helper, 'running', helperAtAdmission, 'kill0', alive, 'stat', raw, 'ms', Date.now() - t0, readFileSync('/proc/self/cgroup', 'utf8').trim())
         return spawned
       })
       expect(hostExecutorSnapshot()).toMatchObject({ in_flight: 1, queued: 1 })
       // Abort also reaps descendants on Linux. Exercise the independent leader-exit path.
+      t0 = Date.now()
       expect(holder.child.kill('SIGTERM')).toBe(true)
       next = await waiting
       expect(helperAtAdmission).toBe(false)
