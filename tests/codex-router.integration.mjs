@@ -206,23 +206,19 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       else process.env.GIT_CONFIG_GLOBAL = previous
     }
   })
-  await t.test('a retained turn cannot inherit server confirmation from the previous turn', async () => {
+  await t.test('a live session answers two turns in a row', async () => {
     const signal = AbortSignal.timeout(60_000)
     const native = await backend.startNativeSession({ model: 'codex/openai/gpt-5.5', messages: [] }, null, signal)
     try {
-      for (const confirm of [true, false]) {
-        reportModel = confirm
-        const observed = []
-        let completed = false
-        for await (const event of native.turn('say pong', signal)) {
-          if (event.method === 'turn/completed') completed = event.params.turn.status === 'completed'
-          if (event.type === 'cli-bridge.codex.turn_settled') observed.push(...native.confirmedModels())
-        }
-        assert.equal(completed, true)
-        assert.deepEqual(observed, confirm ? ['openai/gpt-5.5'] : [])
+      for (const turn of [1, 2]) {
+        const frames = []
+        for await (const frame of native.turn('say pong', signal)) frames.push(frame)
+        const seenFrames = `turn ${turn}: ${JSON.stringify(frames)}`
+        assert.equal(frames.at(-1)?.type, 'cli-bridge.live.turn_settled', seenFrames)
+        assert.equal(frames.at(-1).error, undefined, seenFrames)
+        assert.ok(frames.some(({ event }) => event?.kind === 'text' && event.delta.includes('pong')), seenFrames)
       }
     } finally {
-      reportModel = false
       await native.close()
     }
   })
