@@ -136,7 +136,7 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
 `
 
 describe('retained Claude session: a background task that ends after the turn\'s result', () => {
-  let root: string, bridge: BridgeServer, capped: BridgeServer
+  let root: string, bridge: BridgeServer, capped: BridgeServer, unwatched: BridgeServer
   let counter = 0
 
   beforeAll(async () => {
@@ -148,10 +148,14 @@ describe('retained Claude session: a background task that ends after the turn\'s
         BRIDGE_DATA_DIR: join(root, name), BRIDGE_BACKENDS: 'claude', CLAUDE_BIN: bin, ...env }), port: 0 },
       cwd: root, quiet: true, handleSignals: false,
     })
-    ;[bridge, capped] = await Promise.all([start('state'), start('capped', { CLAUDE_BACKGROUND_HOLD_MS: String(HOLD_MS) })])
+    ;[bridge, capped, unwatched] = await Promise.all([
+      start('state'),
+      start('capped', { CLAUDE_BACKGROUND_HOLD_MS: String(HOLD_MS) }),
+      start('unwatched', { BRIDGE_INTERACTION_POLICY: 'unattended-allow' }),
+    ])
   }, 60_000)
   afterAll(async () => {
-    await Promise.all([bridge?.close(), capped?.close()])
+    await Promise.all([bridge?.close(), capped?.close(), unwatched?.close()])
     await rm(root, { recursive: true, force: true })
   })
 
@@ -345,6 +349,17 @@ describe('retained Claude session: a background task that ends after the turn\'s
   ])('answers what Claude asks outside any turn as the policy says: %s under %s is %s', async (message, policy, answer) => {
     const on = await session(bridge, policy)
     expect((await turn(on, message)).text).toBe('IDLE')
+    await until('Claude\'s request to be answered', () => answers(on.cwd) !== '', 5_000)
+    expect(answers(on.cwd)).toBe(`perm-LATE ${answer}\n`)
+  }, 60_000)
+
+  // The operator of a Bridge nobody watches sets the policy there; its callers create every session `interactive`.
+  it.each([
+    { setting: 'BRIDGE_INTERACTION_POLICY=unattended-allow', on: () => unwatched, answer: 'allow' },
+    { setting: 'no BRIDGE_INTERACTION_POLICY', on: () => bridge, answer: 'deny' },
+  ])('answers a command of a session that Claude woke by itself with $answer under $setting', async ({ on: chosen, answer }) => {
+    const on = await session(chosen(), 'interactive')
+    expect((await turn(on, 'late')).text).toBe('IDLE')
     await until('Claude\'s request to be answered', () => answers(on.cwd) !== '', 5_000)
     expect(answers(on.cwd)).toBe(`perm-LATE ${answer}\n`)
   }, 60_000)
