@@ -31,7 +31,7 @@ import {
   type RetainedBoundaryBinding,
 } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
-import { RESTARTED_RUNNER_PROMPT, turnAcrossRestarts } from './runner-restart.js'
+import { KILLED_FROM_OUTSIDE, RESTARTED_RUNNER_PROMPT, turnAcrossRestarts } from './runner-restart.js'
 import { RUNNER_CONTROLS_KEY, recordedRunnerControls, retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
 import { renderTurnInput, type RetainedTurnInput } from './schema.js'
 import {
@@ -338,6 +338,17 @@ export class RetainedTurnRunner {
       )
     }
     const existingNative = existingControl?.session ?? null
+    // The session's runner ended, but a command it had started can outlive it, as on a host that is out of memory.
+    const leftSomething = reopening && activeRun ? await activeRun.lostRunnerLeftSomething().catch((cause) => {
+      console.error(`[cli-bridge] no new runner starts for retained session ${JSON.stringify(id)}:`, cause)
+      throw new RetainedSessionError(
+        'the agent stopped, and something it had started is still running, so it was not started again; '
+          + 'its conversation is kept, send the message again in a moment',
+        409,
+        'active_run',
+      )
+    }) : false
+    if (leftSomething) console.error(`[cli-bridge] retained session ${JSON.stringify(id)}: ${KILLED_FROM_OUTSIDE}`)
     await verifyLiveBoundary(existingControl, retained, runId,
       { provider: providerName, environmentId, executionId, requestDigest }, binding, options.onBoundaryVerified)
     let claim: ReturnType<RunRegistry['claim']>
@@ -513,6 +524,7 @@ export class RetainedTurnRunner {
         runner,
         signal: run.signal,
         resumesById: backend.nativeResume === true,
+        ...(leftSomething ? { notice: { type: 'warning', code: 'runner_killed_outside', message: KILLED_FROM_OUTSIDE } } : {}),
         turn: (current, restarted) => canonicalTurn({
           native: current,
           toolChoice: input.tool_choice,
@@ -529,11 +541,11 @@ export class RetainedTurnRunner {
           interactionPolicy,
           answerInteraction: (interaction, decision) => this.answerInteraction(interaction, decision),
         }),
+        letGo: (dead) => run.releaseLostNativeControl(dead),
         restart: async (dead) => {
           const release = run.reserveNativeControlAttachment()
           try {
             const nativeSessionId = dead.providerSessionId()
-            await run.releaseLostNativeControl(dead)
             await this.admitSubscription?.(request, backend.name, run.signal)
             runner = await startRunner({ ...this.state.require(id), internalId: nativeSessionId })
             // Losing the runner marked the session unknown; a close or another run in between wins.

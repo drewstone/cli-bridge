@@ -49,11 +49,14 @@ export async function commitCompletedTurn(input: {
     continues ||= observed.runId === runId
     if (continues) boundary = observed
   }
-  // The runner exited or was stopped inside the turn. Once its process is gone, its own store holds the session as
-  // far as it got, and the next turn reopens it there (RetainedSessionState.reopens).
+  // The runner exited or was stopped inside the turn. Its own store holds the session as far as it got, and the next
+  // turn reopens it there (RetainedSessionState.reopens), after it waited for the proof that nothing of the old process
+  // runs (RetainedTurnRunner.beginTurnNow).
   const reopens = !continues && snapshot.status === 'error' && input.resumesById && native.hasHistory?.() === true
   if (reopens) {
-    await native.close()
+    await native.close().catch((error) => {
+      console.error(`[cli-bridge] the stopped runner of retained session ${JSON.stringify(sessionId)} is not proven gone:`, error)
+    })
     continues = true
     boundary = exitedBoundary({ runId, sessionId, provider: input.provider, environmentId: input.environmentId,
       executionId: snapshot.executionId ?? runId, requestDigest: snapshot.requestDigest }, native.providerSessionId()!)
