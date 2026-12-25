@@ -133,11 +133,13 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       expect(pluginPackageReady(global)).toBe(true)
 
       // The first task of a launch the Bridge has not seen starts its own server. It stays open, holding a slot.
+      const standby = servers.nextWarm()
       await create('task-1')
       const cold = await turn('task-1', 'task-1-run')
       expect(cold.status, cold.body).toBe('done')
-      // The user reads the answer and types the next task; the server for the next session starts meanwhile.
-      await pause(5_000)
+      // The user reads the answer and types the next task; the server for the next session starts meanwhile. A loaded
+      // host takes longer than any fixed pause, so wait for the server itself.
+      await standby(60_000)
 
       // A session of another launch takes the second slot: the waiting server holds none, or this turn would wait
       // 5 s and be refused.
@@ -171,9 +173,10 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
 
       // Braid launched again lists the models, and the server for a launch seen last starts again before the user's
       // first task.
+      const restarted = servers.nextWarm()
       const relisted = await call('/v1/models')
       expect(relisted.ok).toBe(true)
-      await pause(5_000)
+      await restarted(60_000)
       await create('task-3')
       const nextServer = servers.beforeSend()
       const relaunched = await turn('task-3', 'task-3-run')
