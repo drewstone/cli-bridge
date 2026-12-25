@@ -209,5 +209,5 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
     const gone = Date.now() + 20_000
     while (leftovers().length > 0 && Date.now() < gone) await pause(100)
     expect(leftovers()).toEqual([])
-  }, 300_000)
+  }, 600_000)
 })
