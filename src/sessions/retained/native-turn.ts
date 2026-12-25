@@ -69,6 +69,8 @@ export interface NativeTurnInput {
   backendName: string
   providerName: string
   environmentId: string
+  /** The turn's next content part. A runner started again inside the turn counts on, so it replaces no earlier part. */
+  content: { next: number }
   interactions: RequestedInteractions
   /**
    * Who answers permission prompts. `unattended-allow` and `unattended-deny` make the Bridge
@@ -362,7 +364,6 @@ function claudeStep(
   const { run, sessionId, backendName } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
   const models = new Set<string>()
-  let nextContentIndex = 0
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const children = claudeChildTasks.get(native) ?? new ClaudeChildTasks()
@@ -403,9 +404,9 @@ function claudeStep(
         const name = stringValue(block?.name)
         if (block?.type === 'text' && text) {
           if (event.isApiErrorMessage === true) failure ??= sanitizeUpstreamErrorDetail(text)
-          out.push(textEvent(sessionId, run.id, nextContentIndex++, text, text))
+          out.push(textEvent(sessionId, run.id, input.content.next++, text, text))
         } else if (block?.type === 'thinking' && thinking) {
-          out.push(reasoningEvent(sessionId, run.id, nextContentIndex++, thinking, thinking))
+          out.push(reasoningEvent(sessionId, run.id, input.content.next++, thinking, thinking))
         } else if (block?.type === 'tool_use' && id && name) {
           const args = recordValue(block.input) ?? {}
           tools.set(id, { name, args })
@@ -496,13 +497,12 @@ function kimiStep(
   const parts = new Map<string, { index: number; text: string }>()
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
   const steps = new Set<string>()
-  let nextContentIndex = 0
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   // Publish only what extends the item's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (itemId: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
     let entry = parts.get(itemId)
-    if (!entry) parts.set(itemId, entry = { index: nextContentIndex++, text: '' })
+    if (!entry) parts.set(itemId, entry = { index: input.content.next++, text: '' })
     const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
     if (!appended) return []
     entry.text += appended
@@ -598,11 +598,10 @@ function acpStep(
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let nextContentIndex = 0
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const content = (key: string, kind: 'text' | 'reasoning', delta: string): StreamEvent[] => {
     let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
+    if (!entry) parts.set(key, entry = { index: input.content.next++, text: '' })
     entry.text += delta
     return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, delta)]
   }
@@ -670,11 +669,10 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
-  let nextContentIndex = 0
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
   const content = (key: string, kind: 'text' | 'reasoning', delta: string): StreamEvent[] => {
     let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
+    if (!entry) parts.set(key, entry = { index: input.content.next++, text: '' })
     entry.text += delta
     return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, entry.index, entry.text, delta)]
   }
@@ -736,7 +734,6 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
 function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown>; turnId: unknown; ended: boolean }>()
-  let nextContentIndex = 0
   const tool = (id: string, status: 'running' | 'completed' | 'error', outcome?: Record<string, unknown>): StreamEvent[] => {
     const known = tools.get(id)
     if (!known) return []
@@ -756,7 +753,7 @@ function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => St
       ]
     }
     if (type === 'messages') {
-      return exoAssistantParts(event).map((part) => (part.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, nextContentIndex++, part.text, part.text))
+      return exoAssistantParts(event).map((part) => (part.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, input.content.next++, part.text, part.text))
     }
     if (type === 'tool_requested') {
       const id = stringValue(event.tool_call_id)
@@ -793,7 +790,6 @@ function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => St
  */
 function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
-  let nextContentIndex = 0
   return (event) => {
     const type = String(event.type ?? '')
     if (type === OPENCLAW_TURN_SETTLED) {
@@ -803,7 +799,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
     const text = typeof event.text === 'string' ? event.text : ''
     const usage = recordValue(event.usage)
     return [
-      ...(text ? [textEvent(sessionId, run.id, nextContentIndex++, text, text)] : []),
+      ...(text ? [textEvent(sessionId, run.id, input.content.next++, text, text)] : []),
       ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
         freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
         cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
@@ -831,7 +827,6 @@ function codexStep(
   const tools = new Map<string, 'pending' | 'running' | 'completed' | 'error'>()
   const models = new Set<string>()
   let lastTotal: string | null = null
-  let nextContentIndex = 0
   let processing = false
   let failure: string | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: backendName, event })
@@ -840,7 +835,7 @@ function codexStep(
   // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (key: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
     let entry = parts.get(key)
-    if (!entry) parts.set(key, entry = { index: nextContentIndex++, text: '' })
+    if (!entry) parts.set(key, entry = { index: input.content.next++, text: '' })
     const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
     if (!appended) return []
     entry.text += appended
@@ -1012,7 +1007,6 @@ function opencodeStep(
   const tools = new Map<string, string>()
   const steps = new Set<string>()
   const models = new OpencodeModelObservations()
-  let nextContentIndex = 0
   let processing = false
   let failure: string | null = null
   /** The current model call wrote answer text or called a tool. */
@@ -1032,7 +1026,7 @@ function opencodeStep(
   // Publish only what extends the part's text; a stale or rewritten snapshot adds nothing the deltas did not.
   const content = (partId: string, kind: 'text' | 'reasoning', delta: string | null, snapshot = ''): StreamEvent[] => {
     let entry = parts.get(partId)
-    if (!entry) parts.set(partId, entry = { index: nextContentIndex++, kind, text: '' })
+    if (!entry) parts.set(partId, entry = { index: input.content.next++, kind, text: '' })
     const appended = delta ?? (snapshot.startsWith(entry.text) ? snapshot.slice(entry.text.length) : '')
     if (!appended) return []
     entry.text += appended

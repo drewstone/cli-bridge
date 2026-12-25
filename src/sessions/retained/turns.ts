@@ -31,6 +31,7 @@ import {
   type RetainedBoundaryBinding,
 } from './context-boundary.js'
 import { canonicalTurn } from './native-turn.js'
+import { RESTARTED_RUNNER_PROMPT, turnAcrossRestarts } from './runner-restart.js'
 import { retainedRunSnapshot, unknownRunSnapshot, type RetainedSessionState } from './state.js'
 import { renderTurnInput, type RetainedTurnInput } from './schema.js'
 import {
@@ -311,7 +312,9 @@ export class RetainedTurnRunner {
     const turnOptions = await nativeTurnOptions({ backend, parts: input.parts, providerOptions: config.providerOptions,
       cwd: retained.cwd, userHost: retained.metadata.host_configuration === 'user' })
     const existingControl = this.runs.nativeSession(id)
-    if (existingControl && !existingControl.run.snapshot().terminal) {
+    // A turn whose runner is being started again holds no runner for a moment and is still the active one.
+    const activeRun = existingControl?.run ?? (retained.runId ? this.runs.get(retained.runId) : null)
+    if (activeRun && !activeRun.snapshot().terminal) {
       throw new RetainedSessionError(
         'a turn is already active; use the steering endpoint for active-run input',
         409,
@@ -416,7 +419,6 @@ export class RetainedTurnRunner {
       }
     }
     let releaseNativeAttachment: (() => void) | null = null
-    let releaseCoordination: (() => void) | undefined
     let native: NativeSession | null = existingNative
     let nativeOwnedByRun = false
     try {
@@ -439,37 +441,46 @@ export class RetainedTurnRunner {
         priorTurns: retained.turns,
         nativeSessionId: () => this.store.getRetained(id)?.internalId ?? run.nativeSession()?.providerSessionId() ?? null,
       }, run)
-      try {
-        // Bind the live child to its host endpoints even when no coordinator is present.
-        const hasEndpoint = Object.values(request.runtime_attachments?.mcp ?? {}).some(server => /^http:/iu.test(server.url ?? ''))
-        const needsBinding = request.runtimeCoordinationBearer !== undefined || (hasEndpoint && this.prepareNativeCoordination)
-        const coordination = needsBinding ? canonicalCandidateDigest({
-          bearer: request.runtimeCoordinationBearer ?? null,
-          attachments: request.runtime_attachments ?? null,
-        }) : undefined
-        if (!native) {
-          if (coordination !== undefined) {
-            if (!this.prepareNativeCoordination) {
-              throw new RetainedSessionError('retained Runtime coordination is unavailable', 501, 'capability_denied')
-            }
-            releaseCoordination = await this.prepareNativeCoordination(request, backend.name, run.signal)
+      // Bind the live child to its host endpoints even when no coordinator is present.
+      const hasEndpoint = Object.values(request.runtime_attachments?.mcp ?? {}).some(server => /^http:/iu.test(server.url ?? ''))
+      const needsBinding = request.runtimeCoordinationBearer !== undefined || (hasEndpoint && this.prepareNativeCoordination)
+      const coordination = needsBinding ? canonicalCandidateDigest({
+        bearer: request.runtimeCoordinationBearer ?? null,
+        attachments: request.runtime_attachments ?? null,
+      }) : undefined
+      const startRunner = async (record: RetainedSessionRecord): Promise<NativeSession> => {
+        let releaseCoordination: (() => void) | undefined
+        if (coordination !== undefined) {
+          if (!this.prepareNativeCoordination) {
+            throw new RetainedSessionError('retained Runtime coordination is unavailable', 501, 'capability_denied')
           }
+          releaseCoordination = await this.prepareNativeCoordination(request, backend.name, run.signal)
+        }
+        try {
           const journal = backend.name === 'codex' || backend.name === 'claude-code'
           if (journal) request.jailSpec ??= this.resolveNativeJail?.(request, backend.name)
           const root = (journal || backend.name === 'opencode') && process.platform === 'linux' && this.rawCaptureDir
           const observe = journal ? this.observeJournal : undefined
           const capture = root || observe ? { ...(root && { root }), observe, snapshot: run.snapshot() } : undefined
-          native = await backend.startNativeSession(request, sessionRecordFor(retained), run.signal, capture)
-          run.setNativeControl(native)
+          const started = await backend.startNativeSession(request, sessionRecordFor(record), run.signal, capture)
+          run.setNativeControl(started)
           nativeOwnedByRun = true
           if (releaseCoordination && coordination !== undefined) {
             const release = releaseCoordination
-            this.nativeCoordination.set(native, coordination)
-            void native.whenClosed().then(release, release).catch(() => {
+            this.nativeCoordination.set(started, coordination)
+            void started.whenClosed().then(release, release).catch(() => {
               console.error('[cli-bridge] unable to release a retained coordination binding')
             })
-            releaseCoordination = undefined
           }
+          return started
+        } catch (error) {
+          releaseCoordination?.()
+          throw error
+        }
+      }
+      try {
+        if (!native) {
+          native = await startRunner(retained)
         } else {
           if (this.nativeCoordination.get(native) !== coordination) {
             throw new RetainedSessionError('the live native session has a different Runtime coordination binding', 409, 'capability_denied')
@@ -499,24 +510,46 @@ export class RetainedTurnRunner {
             }
           : {}),
       })
-      const settledNative = native
-      const pump = run.pumpCanonical(
-        canonicalTurn({
-          native: settledNative,
+      let runner = native
+      const content = { next: 0 }
+      const pump = run.pumpCanonical(turnAcrossRestarts({
+        runner,
+        signal: run.signal,
+        resumesById: backend.nativeResume === true,
+        turn: (current, restarted) => canonicalTurn({
+          native: current,
           toolChoice: input.tool_choice,
-          turnOptions,
+          // The images reached the runner with the message, which its session already holds.
+          turnOptions: restarted ? turnOptions?.permissionMode && { permissionMode: turnOptions.permissionMode } : turnOptions,
           run,
           sessionId: id,
-          prompt,
+          prompt: restarted ? RESTARTED_RUNNER_PROMPT : prompt,
           backendName: retained.backend,
           providerName,
           environmentId,
+          content,
           interactions,
           interactionPolicy,
           answerInteraction: (interaction, decision) => this.answerInteraction(interaction, decision),
           onProviderSessionId: (providerSessionId) => this.store.updateRetained(id, { internalId: providerSessionId }),
         }),
-      )
+        restart: async (dead) => {
+          const release = run.reserveNativeControlAttachment()
+          try {
+            const nativeSessionId = dead.providerSessionId()
+            await run.releaseLostNativeControl(dead)
+            await this.admitSubscription?.(request, backend.name, run.signal)
+            runner = await startRunner({ ...this.state.require(id), internalId: nativeSessionId })
+            // Losing the runner marked the session unknown; a close or another run in between wins.
+            const latest = this.store.getRetained(id)
+            if (latest?.runId !== runId || (latest.status !== 'unknown' && latest.status !== 'running')) {
+              throw new Error(`retained session ${JSON.stringify(id)} was closed while its runner was starting again`)
+            }
+            this.store.updateRetained(id, { status: 'running' })
+            return runner
+          } finally { release() }
+        },
+      }))
       const finalization = pump
         .then(() =>
           commitCompletedTurn({
@@ -528,7 +561,7 @@ export class RetainedTurnRunner {
             provider: providerName,
             environmentId,
             run,
-            native: settledNative,
+            native: runner,
             resumesById: backend.nativeResume === true,
           }),
         )
@@ -549,7 +582,6 @@ export class RetainedTurnRunner {
         },
       )
     } catch (error) {
-      releaseCoordination?.()
       releaseNativeAttachment?.()
       return recoverFailedTurnAdmission({
         store: this.store,

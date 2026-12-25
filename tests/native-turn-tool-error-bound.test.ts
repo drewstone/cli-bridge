@@ -33,6 +33,7 @@ async function turnEvents(frames: Record<string, unknown>[]): Promise<StreamEven
     backendName: 'kimi',
     providerName: 'kimi',
     environmentId: 'environment-tool-error-bound',
+    content: { next: 0 },
     interactions: {} as NativeTurnInput['interactions'],
     interactionPolicy: 'unattended-allow',
     answerInteraction: async () => {},

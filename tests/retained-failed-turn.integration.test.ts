@@ -5,7 +5,8 @@
  * so an answer shows whether the same thread, and the same process, went on. No model is called.
  *
  * The failed run stays `error` and the cancelled one `cancelled`. After a failure the runner reported, the same
- * process goes on. After the runner's process is gone, a new one reopens the thread by id. A thread the runner no
+ * process goes on. After the runner's process is gone, a new one reopens the thread by id: at once and inside the same turn when the runner had begun to
+ * answer it, else at the next message. A thread the runner no
  * longer has, and a runner that never answered, stay refused.
  */
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -41,7 +42,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     threadId = params.threadId
     if (!existsSync(store())) return send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } })
     heard = JSON.parse(readFileSync(store(), 'utf8'))
-    return send({ id, result: { thread: { id: threadId } } })
+    const opened = setInterval(() => {
+      if (existsSync(join(__dirname, 'keep-starting'))) return
+      clearInterval(opened)
+      send({ id, result: { thread: { id: threadId } } })
+    }, 20)
+    return
   }
   if (method !== 'turn/start') return send({ id, result: {} })
   const turn = { id: 'turn-' + (++turns) }
@@ -52,6 +58,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   setTimeout(() => {
     if (text === 'hold') return
     if (text === 'exit') return process.exit(1)
+    if (text.startsWith('die') || heard.includes('die always')) {
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId: turn.id, itemId: 'message-' + turns, delta: 'HALF ' + process.pid } })
+      if (text === 'die reporting it') send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { message: 'The CLI exited with code 137' } } } })
+      return setTimeout(() => process.kill(process.pid, 'SIGKILL'), 50)
+    }
     if (text === 'limit') return send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { message: ${JSON.stringify(LIMIT)} } } } })
     send({ method: 'item/agentMessage/delta', params: { threadId, turnId: turn.id, itemId: 'message-' + turns, delta: 'PID ' + process.pid + ' HEARD ' + heard.join(' | ') } })
     send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } } })
@@ -253,6 +264,66 @@ it.each([
   expect(response.status, JSON.stringify(body)).toBe(200)
   expect(body.acknowledgement.status).toBe('accepted')
   expect(body.result?.text).toContain(`HEARD remember heron | ${heard} | go on`)
+}, 60_000)
+
+const texts = (events: string): { id: string; text: string }[] => [...events.matchAll(/^data: (.*)$/gmu)].flatMap(([, data]) => {
+  const { event } = JSON.parse(data!) as { event?: { type: string; part?: { type: string; id: string; text: string } } }
+  return event?.type === 'message.part.updated' && event.part?.type === 'text' ? [event.part] : []
+})
+
+it.each([
+  { name: 'the first turn', message: 'die', before: [] },
+  { name: 'a later turn', message: 'die', before: ['remember heron'] },
+  { name: 'a turn whose failure was reported first', message: 'die reporting it', before: ['remember heron', 'and swan'] },
+])('finishes $name in a new process when the runner is killed while it answers', async ({ message: dying, before }) => {
+  const id = `die-${before.length}`
+  await open(id)
+  for (const message of before) await turn(id, `before-${message.length}`, message)
+  // The new process does not finish starting until this file is gone.
+  const keepStarting = join(root, 'keep-starting')
+  await writeFile(keepStarting, '')
+  expect((await post(id, 'killed', dying)).status).toBe(202)
+  // Follow the live run until the runner has begun to answer.
+  const live = (await call(`/v1/runs/${id}-killed/events`)).body!.pipeThrough(new TextDecoderStream())
+  let seen = ''
+  for await (const chunk of live) if ((seen += chunk).includes('HALF')) break
+  // A message that arrives while the runner is starting again does not lose the session. It is refused as early at once,
+  // or waits for the new runner and is then refused, or runs after the turn when that ended first.
+  const early = post(id, 'early', 'and this')
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  await rm(keepStarting)
+  const answer = await early
+  const ranAfter = answer.status === 202
+  if (!ranAfter) expect([answer.status, await answer.text()]).toEqual([409, expect.stringContaining('active_run')])
+
+  const killed = await ended(`${id}-killed`)
+  expect(killed.status, killed.events).toBe('done')
+  expect(killed.events).toContain('runner_restarted')
+  const said = texts(killed.events)
+  const half = said.find(({ text }) => text.startsWith('HALF'))!
+  const rest = said.find(({ text }) => text.includes('HEARD'))!
+  expect(rest.text).toContain(`HEARD ${[...before, dying, 'Your process stopped unexpectedly'].join(' | ')}`)
+  expect(rest.text).not.toContain(`PID ${half.text.slice(5)} `)
+  // The rest of the answer is its own part: it does not replace what the user already read.
+  expect(rest.id).not.toBe(half.id)
+  if (ranAfter) expect((await ended(`${id}-early`)).status).toBe('done')
+  expect(await session(id)).toMatchObject({ status: 'idle', turns: before.length + (ranAfter ? 2 : 1),
+    context_boundary: { runId: `${id}-${ranAfter ? 'early' : 'killed'}` } })
+
+  const next = await turn(id, 'next', 'what did I say?')
+  expect(next.status, next.events).toBe('done')
+  expect(runnerPid(next.events)).toBe(Number(/PID (\d+)/u.exec(rest.text)![1]))
+}, 60_000)
+
+it('gives a turn up after three new processes died in it, and keeps the session', async () => {
+  const id = 'die-always'
+  await open(id)
+  const failed = await turn(id, 'failed', 'die always')
+  expect(failed.status, failed.events).toBe('error')
+  expect(new Set(texts(failed.events).map(({ text }) => text)).size).toBe(4)
+  expect(failed.events.match(/"status":"failed"/gu)).toHaveLength(1)
+  expect(failed.events).toContain('Its conversation is kept: send a message and it carries on.')
+  expect(await session(id)).toMatchObject({ status: 'idle', turns: 1, context_boundary: { runId: `${id}-failed` } })
 }, 60_000)
 
 it('refuses the next turn when the runner exited before it answered anything', async () => {
