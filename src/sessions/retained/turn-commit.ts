@@ -49,9 +49,13 @@ export async function commitCompletedTurn(input: {
     continues ||= observed.runId === runId
     if (continues) boundary = observed
   }
-  // The runner exited or was stopped inside the turn. Once its process is gone, its own store holds the session as
-  // far as it got, and the next turn reopens it there (RetainedSessionState.reopens).
-  const reopens = !continues && snapshot.status === 'error' && input.resumesById && native.hasHistory?.() === true
+  // The runner exited or was stopped inside the turn, by itself or by a cancel. Once its process is gone, its own store
+  // holds the session as far as it got, and the next turn reopens it there (RetainedSessionState.reopens). A close that
+  // cannot prove the process gone fails here, and the session is unknown: no second process ever starts beside it.
+  // A cancelled runner that had only just reopened the session, and said nothing yet, still left the earlier turns.
+  const answered = native.hasHistory?.() === true || (snapshot.status === 'cancelled' && current.turns > 0)
+  const stopped = snapshot.status === 'error' || snapshot.status === 'cancelled'
+  const reopens = !continues && stopped && input.resumesById && answered
   if (reopens) {
     await native.close()
     continues = true
@@ -65,11 +69,12 @@ export async function commitCompletedTurn(input: {
   if (!latest || latest.runId !== runId) return
   store.updateRetained(sessionId, {
     status:
-      latest.status === 'running' || (reopens && latest.status === 'unknown')
-        ? snapshot.status === 'cancelled'
-          ? 'cancelled'
-          : continues
-            ? 'idle'
+      // The cancel's own answer may have marked the session before its process was proven gone.
+      latest.status === 'running' || (reopens && (latest.status === 'unknown' || latest.status === 'cancelled'))
+        ? continues
+          ? 'idle'
+          : snapshot.status === 'cancelled'
+            ? 'cancelled'
             : 'unknown'
         : latest.status,
     turns: continues ? latest.turns + 1 : latest.turns,
