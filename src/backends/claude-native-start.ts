@@ -24,7 +24,6 @@ const COMMANDS_TIMEOUT_MS = 15_000
 /** A command list is a quick read; it does not queue long behind live sessions for a runner slot. */
 const COMMANDS_SLOT_WAIT_MS = 5_000
 const CLAUDE_LAUNCH = rowLaunch(HARNESS_ROWS['claude-code'], 'claude-stream')
-/** The interactions the shared driver raises with a form or as a tool permission. */
 
 /**
  * Claude Code with one retained process per session, on its row's `claude-stream` wire through the shared driver

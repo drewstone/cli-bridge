@@ -608,8 +608,10 @@ export class LiveNativeSession implements NativeSession {
       return
     }
     const mode = asked === 'plan' ? 'plan' : this.modeBeforePlan ?? 'default'
+    // Read first: Claude reports its new mode on the stream before the request is seen to be answered.
+    const replaced = this.claudeWire.mode ?? 'default'
     await live.set('mode', mode)
-    this.modeBeforePlan = asked === 'plan' ? this.claudeWire.mode ?? 'default' : null
+    this.modeBeforePlan = asked === 'plan' ? replaced : null
     this.claudeWire.mode = mode
   }
 
