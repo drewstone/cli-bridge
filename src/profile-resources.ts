@@ -21,6 +21,7 @@
  */
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type {
   AgentProfile,
   AgentProfileResourceRef as ResourceRef,
@@ -139,6 +140,23 @@ export async function resolveProfileResources(
   admitted.add(req)
 }
 
+/**
+ * GitHub's file host refuses in short bursts ("503 Backend.max_conn reached"), and one refusal would fail the request.
+ * The materializer's own per-file limit still ends the wait. Carried until the Bridge takes an agent-profile-materialize
+ * release with agent-container#30607, which retries the same way.
+ */
+const REFUSAL_RETRY_DELAYS_MS = [250, 1_000, 2_500]
+
+async function fetchPastRefusals(input: Parameters<typeof fetch>[0], init: RequestInit & { signal: AbortSignal }): Promise<Response> {
+  for (const delay of REFUSAL_RETRY_DELAYS_MS) {
+    const response = await fetch(input, init)
+    if (response.status !== 429 && response.status < 500) return response
+    await response.body?.cancel()
+    await sleep(delay, undefined, { signal: init.signal })
+  }
+  return await fetch(input, init)
+}
+
 /** Fetch the GitHub resources a profile names, so the workspace written for it carries their bytes. */
 export async function fetchProfileResources(profile: AgentProfile | null, signal: AbortSignal): Promise<void> {
   const resources = profile?.resources
@@ -156,7 +174,7 @@ export async function fetchProfileResources(profile: AgentProfile | null, signal
     signal.throwIfAborted()
     resolved = await resolveAgentProfileResources({ ...profile, resources: known } as AgentProfile, {
       fetch: (input, init) =>
-        fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
+        fetchPastRefusals(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
     })
   } catch (error) {
     if (signal.aborted) throw new BackendError('The request was aborted while its profile resources were fetched', 'aborted', error)
