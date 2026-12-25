@@ -306,19 +306,6 @@ async function exactCancellation(
   const cancelRequested = runs.cancel(runId)
   const snapshot = await terminalSnapshot(run, waitMs.value)
   setRunHeaders(c, snapshot)
-  if (snapshot.status === 'unknown') {
-    const unknown = cancellationAcknowledgement({
-      operationId: request.operationId,
-      requestDigest: request.requestDigest,
-      run: request.run,
-      status: 'unknown',
-      effect: 'unknown',
-      message: 'the run ended without proof of its outcome; its runner may still be alive',
-      retryable: false,
-    })
-    persistExactAcknowledgement(store, request, unknown)
-    return c.json(unknown)
-  }
   const effect = snapshot.status === 'cancelled'
     ? 'cancelled' as const
     : snapshot.terminal
