@@ -75,7 +75,7 @@ class ToolUsingBackend extends TestBackend {
         id: 'call_2',
         name: 'Bash',
         arguments: JSON.stringify({
-          command: 'curl -H "Authorization: Bearer live-bearer-value" https://x.test && git push https://me:ghs_tokenvalue1@github.com/a/b && gh auth login --with-token flag-token-value',
+          command: 'curl -H "Authorization: Bearer live-bearer-value" https://x.test && git push https://me:ghs_tokenvalue1@github.com/a/b && /usr/bin/gh auth login --with-token flag-token-value',
           description: 'PROSE',
         }),
       }],
@@ -352,7 +352,7 @@ describe('span shape conformance', () => {
     // contents, prose and tool output must not land in a file that outlives the request.
     expect(read?.attributes['input.value']).toBe('{"path":"/etc/hosts"}')
     expect(JSON.parse(String(bash?.attributes['input.value']))).toEqual({
-      command: 'curl -H "Authorization: Bearer <redacted> https://x.test && git push https://<redacted>@github.com/a/b && gh auth login --with-token <redacted>',
+      command: 'curl -H "Authorization: Bearer <redacted> https://x.test && git push https://<redacted>@github.com/a/b && /usr/bin/gh auth login --with-token <redacted>',
     })
     expect(readFileSync(ctx.file, 'utf8')).not.toMatch(/FILE-BYTES|PROSE|live-bearer-value|ghs_tokenvalue1|flag-token-value|\/private-dir/)
 
