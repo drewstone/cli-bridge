@@ -5,7 +5,7 @@
  * so an answer shows whether the same thread, and the same process, went on. No model is called.
  *
  * The failed run stays `error` and the cancelled one `cancelled`. After a failure the runner reported, the same
- * process goes on. After the runner's process is gone, a new one reopens the thread by id: at once and inside the same turn when the runner had begun to
+ * process goes on. After the runner's process is gone, a new one reopens the thread by id: inside the same turn when the runner had begun to
  * answer it, else at the next message. A thread the runner no
  * longer has, and a runner that never answered, stay refused.
  */
@@ -133,7 +133,8 @@ const post = async (id: string, turn: string, message: string) =>
   await call(`/v1/sessions/${id}/turns`, { message, run_id: `${id}-${turn}`, execution_id: `${id}-${turn}` })
 
 const ended = async (runId: string): Promise<{ status: string; events: string }> => {
-  for (let attempt = 0; attempt < 200; attempt++) {
+  // A turn whose runner dies four times waits 14 s in all before it is started again.
+  for (let attempt = 0; attempt < 800; attempt++) {
     const run = await (await call(`/v1/runs/${encodeURIComponent(runId)}`)).json() as { status: string; terminal: boolean }
     if (run.terminal) return { status: run.status, events: await (await call(`/v1/runs/${encodeURIComponent(runId)}/events`)).text() }
     await new Promise((resolve) => setTimeout(resolve, 50))
