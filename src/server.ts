@@ -317,6 +317,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
   const models = mountModels(app, { registry, catalog, opencodeBin: config.opencodeBin, piBin: config.piBin, cwd, describe: nativeCatalog.describe,
     bins: Object.fromEntries(localHarnesses.map(([name, harness]) => [harness, config[`${name}Bin`]])),
     seats: () => detectLocalSeats({ config, cwd }) })
+  extras.shutdownHooks.push(models.close)
   mountSessions(app, { sessions, retained, observedJournals })
   mountRetainedSessions(app, retained, { includeSessionList: false })
   mountRuns(app, { runs, retainedRuns: retained, retainedStore: sessions }); mountInteractive(app, { config, cwd, shutdownHooks: extras.shutdownHooks })
