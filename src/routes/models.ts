@@ -12,7 +12,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import type { Hono } from 'hono'
-import { boundedProbe, resolveHealthProbeTimeoutMs } from '../backends/health.js'
+import { boundedProbe, resolveHealthProbeTimeoutMs, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
@@ -86,7 +86,12 @@ async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal):
   // with OpenCode's catalog reads: run together on a Sandbox's two cores, one listing in three came back without
   // OpenCode's routes. With cores for both, the reads start now and a ready OpenCode's rows join them.
   if (availableParallelism() >= LISTING_READS_AHEAD_CORES && backends.some(({ name }) => name === 'opencode')) startOpenCodeReads(deps, signal)
-  const health = await Promise.all(backends.map((backend) => boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)))
+  const health = await Promise.all(backends.map((backend) => {
+    // A probe with no waiting caller is stopped. This second wait lets a slow first start finish after the listing has
+    // answered: OpenCode's plugin install starts from its version, and the next listing finds a measured verdict.
+    void boundedProbe(backend, resolveRetainedHealthProbeTimeoutMs(), signal)
+    return boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
+  }))
   signal?.throwIfAborted()
   const described = await Promise.all(backends.map(async (backend, index) => {
     if (health[index]!.state !== 'ready') return []
