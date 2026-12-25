@@ -179,13 +179,13 @@ describe('retained Claude session: question and plan interactions, plan mode and
     const requests: Record<string, any>[] = []
     const asked = await turn(id, { message: 'ask', interactions: { question: true } }, (request) => {
       requests.push(request)
-      return { outcome: 'accepted', data: { q1: ['Blue'], q2: ['Fast', 'Cheap'] } }
+      return { outcome: 'accepted', data: { answer: ['Blue'], q2: ['Fast', 'Cheap'] } }
     })
     expect(asked.run, JSON.stringify(asked.events.filter((event) => event.type !== 'raw'))).toBe('done')
     expect(requests).toHaveLength(1)
     expect(requests[0]).toMatchObject({ kind: 'question', title: 'Which color?' })
     expect(requests[0]!.answerSpec.fields).toMatchObject([
-      { type: 'select', name: 'q1', label: 'Which color?', required: true, allowCustom: true,
+      { type: 'select', name: 'answer', label: 'Which color?', required: true, allowCustom: true,
         options: [{ value: 'Red', label: 'Red' }, { value: 'Blue', label: 'Blue' }] },
       { type: 'select', name: 'q2', label: 'Which goals?', multi: true, options: [{ value: 'Fast' }, { value: 'Cheap' }, { value: 'Good' }] },
     ])

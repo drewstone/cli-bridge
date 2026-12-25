@@ -872,7 +872,7 @@ A retained Claude Code session (`POST /v1/sessions`, then `POST /v1/sessions/:id
 | The runner does | The caller sees | The caller answers or sends |
 |---|---|---|
 | asks to use a tool | an `interaction` of kind `permission` | `data: { "grant": ["allow_once"] }` or `declined` |
-| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `q1`, `q2`, ..., with the runner's options and write-ins allowed | `data: { "q1": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
+| asks the user a question (`AskUserQuestion`) | an `interaction` of kind `question`: one `select` field per question, `answer`, `q2`, `q3`, ..., with the runner's options and write-ins allowed | `data: { "answer": ["Blue"], "q2": ["Fast", "Cheap"] }`, or `declined` |
 | starts a subagent | `child-task` events with one `childId` per subagent: `started`, `running` with the tool it last used, then `completed`, `failed` or `cancelled`; `parentChildId` names the subagent that started a nested one | nothing |
 | compacts its context | the runner's `compact_boundary` line as a `raw` event; the session keeps its process and its memory of earlier turns | nothing |
 
