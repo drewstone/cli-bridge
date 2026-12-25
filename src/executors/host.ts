@@ -328,8 +328,8 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     return stopPromise
   }
   const cleanup = async (): Promise<void> => {
-    await terminate()
     place.end()
+    await terminate()
     if (jailCleanup) await jailCleanup()
   }
   const release = (): void => {
