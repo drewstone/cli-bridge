@@ -2146,7 +2146,15 @@ describe('retained Agent Interface sessions', () => {
       const held = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-held', { message: 'hold' }) })
       expect(held.status, await held.clone().text()).toBe(202)
       await waitFor(() => native.held)
-      await fixture.app.request('/v1/runs/run-unkillable-held/cancel?wait_ms=1000', { method: 'POST' })
+      // `cancelled` is the caller's word that nothing of the run is left, on the first ask and on every later one.
+      const end = killable ? 'cancelled' : 'unknown'
+      for (const operation of ['unkillable-cancel', 'unkillable-cancel-again']) {
+        const cancel = await fixture.app.request('/v1/runs/run-unkillable-held/cancel?wait_ms=1000', {
+          method: 'POST', body: cancellationBody(fixture, 'unkillable', operation),
+        })
+        expect(await json(cancel)).toMatchObject({ effect: end })
+        expect(fixture.service.runSnapshot('run-unkillable-held')).toMatchObject({ status: end, terminal: true })
+      }
       await fixture.service.whenRecorded('unkillable')
 
       expect(native.isClosed()).toBe(killable)
