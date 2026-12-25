@@ -62,6 +62,8 @@ export class NativeChild {
   closed = false
   error: Error | null = null
   closing: Promise<void> | null = null
+  /** After the child has closed and was cleaned up: whether something it started may still run. */
+  readonly leftBehind: () => boolean
   private readonly release: () => void
   private readonly terminateChild: () => Promise<void>
   private readonly closeListeners = new Set<(reason: Error) => void>()
@@ -72,6 +74,7 @@ export class NativeChild {
     const { process: processName, session } = options.names
     this.child = spawned.child
     this.release = spawned.release
+    this.leftBehind = () => spawned.leftBehind?.() ?? false
     this.terminateChild = () => spawned.terminate
       ? spawned.terminate()
       : terminateSpawned(spawned).then((outcome) => {

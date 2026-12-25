@@ -177,7 +177,7 @@ export function killTreeSync(child: ChildProcess, signal: NodeJS.Signals = 'SIGT
   trySignal(pid, signal)
 }
 
-function trySignal(target: number, sig: NodeJS.Signals): boolean {
+export function trySignal(target: number, sig: NodeJS.Signals): boolean {
   try {
     process.kill(target, sig)
     return true

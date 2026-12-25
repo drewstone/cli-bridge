@@ -338,6 +338,18 @@ export class RetainedTurnRunner {
       )
     }
     const existingNative = existingControl?.session ?? null
+    if (reopening) {
+      // The session's runner ended, but a command it had started can outlive it, as on a host that is out of memory.
+      await activeRun?.lostRunnerGone().catch((cause) => {
+        console.error(`[cli-bridge] no new runner starts for retained session ${JSON.stringify(id)}:`, cause)
+        throw new RetainedSessionError(
+          'the agent stopped, and something it had started is still running, so it was not started again; '
+            + 'its conversation is kept, send the message again in a moment',
+          409,
+          'active_run',
+        )
+      })
+    }
     await verifyLiveBoundary(existingControl, retained, runId,
       { provider: providerName, environmentId, executionId, requestDigest }, binding, options.onBoundaryVerified)
     let claim: ReturnType<RunRegistry['claim']>
@@ -529,11 +541,11 @@ export class RetainedTurnRunner {
           interactionPolicy,
           answerInteraction: (interaction, decision) => this.answerInteraction(interaction, decision),
         }),
+        letGo: (dead) => run.releaseLostNativeControl(dead),
         restart: async (dead) => {
           const release = run.reserveNativeControlAttachment()
           try {
             const nativeSessionId = dead.providerSessionId()
-            await run.releaseLostNativeControl(dead)
             await this.admitSubscription?.(request, backend.name, run.signal)
             runner = await startRunner({ ...this.state.require(id), internalId: nativeSessionId })
             // Losing the runner marked the session unknown; a close or another run in between wins.
