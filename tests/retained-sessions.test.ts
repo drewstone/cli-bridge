@@ -2160,7 +2160,9 @@ describe('retained Agent Interface sessions', () => {
       expect(native.isClosed()).toBe(killable)
       expect(fixture.store.getRetained('unkillable')!.status).not.toBe('idle')
       const next = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-next', { message: 'go on' }) })
-      expect(next.ok, await next.clone().text()).toBe(false)
+      expect({ status: next.status, body: await json(next) }).toMatchObject({
+        status: 409, body: { error: { type: killable ? 'invalid_state' : 'unknown_session' } },
+      })
       expect(backend.natives).toHaveLength(1)
       expect(native.prompts).toEqual(['first'])
     } finally {
