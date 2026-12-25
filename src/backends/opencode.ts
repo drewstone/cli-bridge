@@ -70,12 +70,12 @@ import { opencodeDatabaseEnv, opencodeSessionId } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv, RETRY_WAIT_LIMIT_MS } from './opencode-coding-plan.js'
 import { OpencodePluginWarmup, prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
 import {
-  OPENCODE_NATIVE_IMPORT_VERSIONS,
+  OPENCODE_NATIVE_IMPORT_SINCE,
   OpencodeContextTransfer,
   opencodeSeriesStoreEnv,
-  qualifiedOpenCodeVersion,
   validateOpenCodeContextTransfer,
 } from './opencode-context-transfer.js'
+import { nativeImportVersion } from './native-import-version.js'
 import type { PreparedContextTransfer } from './types.js'
 
 type UsageReceipt = NonNullable<ChatDelta['usage']>
@@ -168,10 +168,8 @@ export class OpencodeBackend implements NativeSessionBackend {
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
     const health = await versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
-    // The installed import protocol was qualified at these versions. A different
-    // binary needs its own proof before advertisement.
     this.installedVersion = health.version
-    this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedOpenCodeVersion(health.version) !== undefined
+    this.nativeImportProtocolQualified = health.state === 'ready' && nativeImportVersion(health.version, OPENCODE_NATIVE_IMPORT_SINCE) !== undefined
     // Only the real host runner: a test's spawner reports versions no npm install should follow.
     if (!this.closed && health.state === 'ready' && this.spawner === scopedHostSpawner) this.plugins.start(health.version)
     return health
@@ -198,10 +196,10 @@ export class OpencodeBackend implements NativeSessionBackend {
     signal: AbortSignal,
   ): Promise<PreparedContextTransfer> {
     this.validateContextTransfer(request)
-    const installed = qualifiedOpenCodeVersion(this.installedVersion)
+    const installed = nativeImportVersion(this.installedVersion, OPENCODE_NATIVE_IMPORT_SINCE)
     if (!this.contextTransferAvailable() || !installed || !this.opts.stateDir) {
       throw new BackendError(
-        `installed OpenCode native import protocol has not been qualified (installed: ${this.installedVersion ?? 'unknown'}; qualified: ${[...OPENCODE_NATIVE_IMPORT_VERSIONS].join(', ')})`,
+        `installed OpenCode cannot take imported history (installed: ${this.installedVersion ?? 'unknown'}; needs ${OPENCODE_NATIVE_IMPORT_SINCE} or a later release of that major version)`,
         'capability_denied',
       )
     }

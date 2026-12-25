@@ -22,25 +22,10 @@ import { waitForHarnessExit } from './process-lines.js'
 import type { Spawner } from '../executors/types.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
 
-/**
- * OpenCode versions whose `opencode import` of an export document passed
- * tests/opencode-context-transfer-real.test.ts. Add a version only after that
- * test passes against it (`opencode --version`, or OPENCODE_BIN).
- */
-export const OPENCODE_NATIVE_IMPORT_VERSIONS: ReadonlySet<string> = new Set(['1.19.6'])
+/** The oldest OpenCode whose `opencode import` of an export document passed tests/opencode-context-transfer-real.test.ts. */
+export const OPENCODE_NATIVE_IMPORT_SINCE = '1.19.6'
 
 const IMPORT_TIMEOUT_MS = 60_000
-
-export function qualifiedOpenCodeVersion(version: string | undefined): string | undefined {
-  if (!version) return undefined
-  for (const line of version.split(/\r?\n/u)) {
-    const trimmed = line.trim()
-    if (OPENCODE_NATIVE_IMPORT_VERSIONS.has(trimmed)) return trimmed
-    const last = trimmed.split(/\s+/u).at(-1)
-    if (last && OPENCODE_NATIVE_IMPORT_VERSIONS.has(last)) return last
-  }
-  return undefined
-}
 
 /**
  * One store for the import and every later `run` of this bridge session.
