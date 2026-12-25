@@ -1,14 +1,14 @@
 /**
- * A retained Codex session whose turn the runner failed, as it does at a usage limit, through the real Bridge
- * listener. The stand-in is a `codex app-server` process that keeps its thread's messages in its own Codex home, as
- * Codex does, and answers each message with its process id and every message the thread holds, so an answer shows
- * whether the same thread, and the same process, went on. No model is called.
+ * A retained Codex session whose turn the runner failed, as it does at a usage limit, or whose turn was cancelled,
+ * through the real Bridge listener. The stand-in is a `codex app-server` process that keeps its thread's messages in
+ * its own Codex home, as Codex does, and answers each message with its process id and every message the thread holds,
+ * so an answer shows whether the same thread, and the same process, went on. No model is called.
  *
- * The failed run stays `error`. After a failure the runner reported, the same process goes on. After the runner's
- * process is gone, a new one reopens the thread by id. A thread the runner no longer has, a runner that never
- * answered, and a cancelled turn stay refused.
+ * The failed run stays `error` and the cancelled one `cancelled`. After a failure the runner reported, the same
+ * process goes on. After the runner's process is gone, a new one reopens the thread by id. A thread the runner no
+ * longer has, and a runner that never answered, stay refused.
  */
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -181,6 +181,23 @@ it('admits a native continuation of the failed run from its boundary', async () 
   expect(body.result?.text).toContain('HEARD limit | go on')
 }, 60_000)
 
+/** The files in which the runner keeps this session's thread. */
+const threadFiles = async (id: string): Promise<string[]> => {
+  const thread = `thread-${(await session(id)).internal_session_id}.json`
+  return (await readdir(root, { recursive: true })).filter((path) => path.endsWith(thread)).map((path) => join(root, path))
+}
+/** Cancels a turn the runner took and never answers; its run ends `cancelled`. */
+const cancelHeld = async (id: string): Promise<void> => {
+  expect((await post(id, 'held', 'hold')).status).toBe(202)
+  await vi.waitFor(async () => {
+    const [thread] = await threadFiles(id)
+    expect(thread && await readFile(thread, 'utf8')).toContain('"hold"')
+  }, { timeout: 10_000, interval: 25 })
+  const cancelled = await call(`/v1/runs/${id}-held/cancel`, {})
+  expect(cancelled.status, await cancelled.clone().text()).toBeLessThan(300)
+  expect((await ended(`${id}-held`)).status).toBe('cancelled')
+}
+
 const runnerPid = (events: string): number => Number(/PID (\d+) HEARD/u.exec(events)![1])
 const gone = async (pid: number): Promise<void> => {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -196,6 +213,7 @@ it.each([
   } },
   { how: 'is killed between turns', heard: ['remember heron'], lose: async (_id: string, pid: number) => { process.kill(pid, 'SIGKILL') } },
   { how: 'ends with its Bridge', heard: ['remember heron'], lose: async () => { await bridge.close(); await start() } },
+  { how: 'is stopped by a cancel during a turn', heard: ['remember heron', 'hold'], lose: async (id: string) => await cancelHeld(id) },
 ])('reopens the same thread in a new process after the runner $how', async ({ how, heard, lose }) => {
   const id = `reopen-${how.replaceAll(' ', '-')}`
   await open(id)
@@ -215,23 +233,26 @@ it.each([
     context_boundary: { runId: `${id}-next` } })
 }, 60_000)
 
-it('admits a native continuation of a run whose runner exited', async () => {
-  const id = 'exit-continue'
+it.each([
+  { how: 'exited', run: 'failed', heard: 'exit', lose: async (id: string) => { await turn(id, 'failed', 'exit') } },
+  { how: 'was stopped by a cancel', run: 'held', heard: 'hold', lose: async (id: string) => await cancelHeld(id) },
+])('admits a native continuation of a run whose runner $how', async ({ run, heard, lose }) => {
+  const id = `${heard}-continue`
   await open(id)
   await turn(id, 'first', 'remember heron')
-  await turn(id, 'failed', 'exit')
+  await lose(id)
   const expectedBoundary = (await session(id)).context_boundary!
   const { runId, provider, environmentId, sessionId, executionId, requestDigest } = expectedBoundary
-  expect(runId).toBe(`${id}-failed`)
+  expect(runId).toBe(`${id}-${run}`)
   const next = { prompt: 'go on' }
-  const material = { operationId: 'operation-after-exit', turnDigest: nativeContextContinuationTurnDigest(next),
+  const material = { operationId: `operation-after-${heard}`, turnDigest: nativeContextContinuationTurnDigest(next),
     run: { runId, provider, environmentId, sessionId, executionId, requestDigest }, expectedBoundary }
   const response = await call(`/v1/sessions/${id}/continue`,
     { request: { ...material, requestDigest: nativeContextContinuationRequestDigest(material) }, turn: next })
   const body = await response.json() as { acknowledgement: { status: string }; result?: { text?: string } }
   expect(response.status, JSON.stringify(body)).toBe(200)
   expect(body.acknowledgement.status).toBe('accepted')
-  expect(body.result?.text).toContain('HEARD remember heron | exit | go on')
+  expect(body.result?.text).toContain(`HEARD remember heron | ${heard} | go on`)
 }, 60_000)
 
 it('refuses the next turn when the runner exited before it answered anything', async () => {
@@ -248,24 +269,19 @@ it('gives a session up when the runner no longer has its thread', async () => {
   await open(id)
   await turn(id, 'first', 'remember heron')
   await turn(id, 'failed', 'exit')
-  const thread = `thread-${(await session(id)).internal_session_id}.json`
-  const kept = (await readdir(root, { recursive: true })).filter((path) => path.endsWith(thread))
+  const kept = await threadFiles(id)
   expect(kept).toHaveLength(1)
-  await rm(join(root, kept[0]!))
+  await rm(kept[0]!)
   const refused = await post(id, 'next', 'what did I say?')
   expect(refused.status, await refused.clone().text()).toBeGreaterThanOrEqual(500)
   expect((await session(id)).status).toBe('unknown')
   expect((await post(id, 'again', 'what did I say?')).status).toBe(404)
 }, 60_000)
 
-it('refuses the next turn after a cancelled turn', async () => {
-  const id = 'cancelled'
+it('refuses the next turn when the turn was cancelled before the runner answered anything', async () => {
+  const id = 'cancelled-first'
   await open(id)
-  await turn(id, 'first', 'remember heron')
-  expect((await post(id, 'held', 'hold')).status).toBe(202)
-  const cancelled = await call(`/v1/runs/${id}-held/cancel`, {})
-  expect(cancelled.status, await cancelled.clone().text()).toBeLessThan(300)
-  expect((await ended(`${id}-held`)).status).toBe('cancelled')
+  await cancelHeld(id)
   const after = await session(id)
   expect(after.status).toBe('cancelled')
   expect(after.context_boundary?.runId).not.toBe(`${id}-held`)

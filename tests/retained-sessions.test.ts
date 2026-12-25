@@ -2111,6 +2111,55 @@ describe('retained Agent Interface sessions', () => {
     expect(backend.natives).toHaveLength(1)
   })
 
+  // Each runner had answered in the session; what is missing is the one thing the name says.
+  it.each([
+    { missing: 'the runner was not proven gone', nativeResume: true, killable: false },
+    { missing: 'the runner cannot continue a session by id', nativeResume: false, killable: true },
+  ])('starts no second process after a cancelled turn when $missing', async ({ nativeResume, killable }) => {
+    class HeldNative extends FakeNative {
+      held = false
+      stuck = false
+      hasHistory(): boolean { return true }
+      override async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+        if (prompt !== 'hold') return yield* super.turn(prompt, signal)
+        this.held = true
+        this.stuck = !killable
+        notifyConditionChanged()
+        await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))
+      }
+      override async abort(): Promise<void> {
+        if (this.stuck) throw new Error('the runner is still alive after termination')
+        await super.abort()
+      }
+      override async close(): Promise<void> {
+        if (this.stuck) throw new Error('the runner is still alive after termination')
+        await super.close()
+      }
+    }
+    const native = new HeldNative('claude-code')
+    const backend = Object.assign(new FakeNativeBackend(() => native, 'claude-code'), { nativeResume })
+    fixture = setup(backend)
+    try {
+      await fixture.app.request('/v1/sessions', { method: 'POST', body: JSON.stringify({ id: 'unkillable', model: 'claude-code/test' }) })
+      await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-first', { message: 'first' }) })
+      await waitFor(() => fixture!.store.getRetained('unkillable')?.turns === 1)
+      const held = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-held', { message: 'hold' }) })
+      expect(held.status, await held.clone().text()).toBe(202)
+      await waitFor(() => native.held)
+      await fixture.app.request('/v1/runs/run-unkillable-held/cancel?wait_ms=1000', { method: 'POST' })
+      await fixture.service.whenRecorded('unkillable')
+
+      expect(native.isClosed()).toBe(killable)
+      expect(fixture.store.getRetained('unkillable')!.status).not.toBe('idle')
+      const next = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-next', { message: 'go on' }) })
+      expect(next.status, await next.clone().text()).toBe(409)
+      expect(backend.natives).toHaveLength(1)
+      expect(native.prompts).toEqual(['first'])
+    } finally {
+      native.stuck = false
+    }
+  })
+
   it('surfaces finalization persistence failure as unknown and refuses continuation', async () => {
     fixture = setup(new FakeNativeBackend())
     await fixture.app.request('/v1/sessions', {
