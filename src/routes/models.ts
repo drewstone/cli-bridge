@@ -12,7 +12,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import type { Hono } from 'hono'
-import { boundedProbe, resolveHealthProbeTimeoutMs, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
+import { boundedProbe, probeInFlight, resolveHealthProbeTimeoutMs, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import { authSourcesFor, backendHome } from '../jail/auth-preserve.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { ProfileCatalog } from '../profiles/loader.js'
@@ -78,7 +78,11 @@ export async function collectModels(deps: ModelCatalogDependencies, signal?: Abo
   return (await readModels(deps, signal)).models
 }
 
-async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal): Promise<{ models: ModelEntry[]; complete: boolean }> {
+/**
+ * `slowProbes` is the serving Bridge's: a version check that outlasts the listing may finish behind it, until that
+ * signal aborts. A one-shot reader (`listLocalModels`) passes none, so no process outlives its answer.
+ */
+async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal, slowProbes?: AbortSignal): Promise<{ models: ModelEntry[]; complete: boolean }> {
   signal?.throwIfAborted()
   const backends = deps.registry.all()
   // Every health probe first, then each ready backend's rows and descriptions side by side, in the registry's order.
@@ -89,7 +93,7 @@ async function readModels(deps: ModelCatalogDependencies, signal?: AbortSignal):
   const health = await Promise.all(backends.map((backend) => {
     // A probe with no waiting caller is stopped. This second wait lets a slow first start finish after the listing has
     // answered: OpenCode's plugin install starts from its version, and the next listing finds a measured verdict.
-    void boundedProbe(backend, resolveRetainedHealthProbeTimeoutMs(), signal)
+    if (slowProbes) void boundedProbe(backend, resolveRetainedHealthProbeTimeoutMs(), slowProbes)
     return boundedProbe(backend, resolveHealthProbeTimeoutMs(), signal)
   }))
   signal?.throwIfAborted()
@@ -132,13 +136,13 @@ const LISTING_MAX_AGE_MS = 10 * 60_000
  * of OpenCode processes (1.5 to 2.6 s each) that no request has to wait out from its own arrival. A request joins that
  * first read whatever the state is by then: nothing was listed before it.
  */
-function createListing(deps: ModelCatalogDependencies): { get: () => Promise<ModelEntry[]>; warm: () => void } {
+function createListing(deps: ModelCatalogDependencies, slowProbes: AbortSignal): { get: () => Promise<ModelEntry[]>; warm: () => void } {
   type Listing = { from: string; fingerprint: string; started: number; first: boolean; moved: boolean; models: Promise<ModelEntry[]> }
   let current: Listing | undefined
   let reading: Listing | undefined
   const read = (fingerprint: string, first = false): Listing => {
     const listing: Listing = { from: fingerprint, fingerprint, started: Date.now(), first, moved: false, models: Promise.resolve([]) }
-    listing.models = readModels(deps).then(({ models, complete }) => {
+    listing.models = readModels(deps, undefined, slowProbes).then(({ models, complete }) => {
       listing.fingerprint = nativeStateFingerprint(deps)
       listing.moved = listing.fingerprint !== listing.from
       if (complete && (!current || current.started <= listing.started)) current = listing
@@ -254,11 +258,20 @@ async function backendRows(deps: ModelCatalogDependencies, backend: ReturnType<B
  * for both starts no OpenCode process for the seats. Every request reads login state afresh, as the command does;
  * requests that overlap share one read.
  */
-export function mountModels(app: Hono, deps: ModelCatalogDependencies): { warm: () => void } {
-  const listing = createListing(deps)
+export function mountModels(app: Hono, deps: ModelCatalogDependencies): { warm: () => void; close: () => Promise<void> } {
+  const slowProbes = new AbortController()
+  const listing = createListing(deps, slowProbes.signal)
   app.get('/v1/models', async (c) => c.json({ object: 'list', data: await listing.get() }))
   const readSeats = deps.seats
   let seating: Promise<LocalSeat[]> | undefined
   if (readSeats) app.get('/v1/seats', async (c) => c.json(await (seating ??= readSeats().finally(() => { seating = undefined }))))
-  return { warm: listing.warm }
+  return {
+    warm: listing.warm,
+    /** Stop the version checks still running behind a listing, and wait briefly for their processes to end. */
+    async close() {
+      slowProbes.abort()
+      const deadline = Date.now() + 3_000
+      while (deps.registry.all().some(probeInFlight) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    },
+  }
 }

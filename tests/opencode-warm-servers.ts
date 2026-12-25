@@ -25,6 +25,17 @@ export function observeWarmServers() {
   replies.subscribe(observe)
   sends.subscribe(observeSend)
   return {
+    /** Resolves once a server that is not ready now, and has taken no prompt, has answered its warm-up read. */
+    nextWarm() {
+      const before = new Set(ready)
+      return async (timeoutMs: number) => {
+        const deadline = Date.now() + timeoutMs
+        while (![...ready].some((socket) => !before.has(socket) && !prompts.includes(socket))) {
+          expect(Date.now(), 'a server started for the next session answered its warm-up read').toBeLessThan(deadline)
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      }
+    },
     beforeSend() {
       const available = new Set(ready)
       const index = prompts.length
