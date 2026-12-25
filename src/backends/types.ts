@@ -27,6 +27,7 @@ import type {
   AgentProfile,
   AgentProfileMcpServer,
   ContextTransferRequest,
+  InteractionRequest,
   NativeContextBoundaryProof,
   ReasoningEffort,
   RequestedInteractions,
@@ -829,8 +830,18 @@ export interface NativeRunnerCommand {
   source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
 }
 
+/** Who answers a runner's prompts: the caller (`interactive`), or the Bridge for a run nobody watches. */
+export type InteractionPolicy = 'interactive' | 'unattended-deny' | 'unattended-allow'
+
+/** `unattended-allow` grants a permission and a plan. A question has no safe default answer, so it is declined. */
+export function policyAllows(policy: InteractionPolicy, kind: InteractionRequest['kind']): boolean {
+  return policy === 'unattended-allow' && kind !== 'question'
+}
+
 /** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
 export interface NativeTurnOptions {
+  /** The turn's policy, for a runner that can ask again after the turn has ended. Absent: `interactive`. */
+  interactionPolicy?: InteractionPolicy
   /** Image files, handed to the runner as its own image input instead of a path the model must open. */
   images?: readonly { path: string; mediaType: string }[]
   /** `plan`: the runner plans and asks before it changes anything. Absent or `default`: an ordinary turn. */

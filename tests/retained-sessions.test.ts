@@ -6,7 +6,7 @@ import { Database } from '../src/sessions/sqlite.js'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { Backend, BackendHealth, ChatDelta, ChatRequest, NativeSession, NativeSessionBackend } from '../src/backends/types.js'
+import { BackendError, type Backend, type BackendHealth, type ChatDelta, type ChatRequest, type NativeSession, type NativeSessionBackend } from '../src/backends/types.js'
 import type { SessionRecord, SessionStore } from '../src/sessions/store.js'
 import { SessionStore as SqliteSessionStore } from '../src/sessions/store.js'
 import { RunRegistry, RunShutdownTimeoutError } from '../src/runs/registry.js'
@@ -2867,6 +2867,24 @@ describe('retained Agent Interface sessions', () => {
     })
     expect(noLongerLive.status).toBe(404)
     expect(backend.natives[0]!.steers).toEqual([])
+  })
+
+  it('says a steer never reached a turn that had just ended, so the caller can send the message as a turn', async () => {
+    // The turn settles between the admission check and the write: nothing was written, so the effect is known.
+    class SettledNative extends HangingNative {
+      override async steer(): Promise<void> {
+        throw new BackendError('claude native session has no running turn to steer', 'upstream', undefined, { providerDispatch: 'not_started' })
+      }
+    }
+    fixture = setup(new FakeNativeBackend(() => new SettledNative()))
+    await fixture.app.request('/v1/sessions', { method: 'POST', body: JSON.stringify({ id: 'steer-settled', model: 'pi/test' }) })
+    await fixture.app.request('/v1/sessions/steer-settled/turns', { method: 'POST', body: turnBody('steer-settled', { message: 'hang' }) })
+    await waitFor(() => fixture!.runs.nativeSession('steer-settled') !== null)
+    const refused = await fixture.app.request('/v1/sessions/steer-settled/steer', {
+      method: 'POST', body: JSON.stringify(steerRequest(fixture, 'steer-settled', 'steer-settled-1', 'too late')),
+    })
+    expect(await json(refused)).toMatchObject({ status: 'unknown_run', message: 'claude native session has no running turn to steer' })
+    expect(refused.status).toBe(404)
   })
 
   it('does not let a later queued turn bypass an aborted middle request', async () => {

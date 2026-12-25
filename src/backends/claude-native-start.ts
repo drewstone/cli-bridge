@@ -6,7 +6,7 @@ import {
 } from '@tangle-network/agent-interface'
 import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
-import { CLAUDE_BACKGROUND_HOLD_MS, ClaudeNativeSession } from './claude-native-session.js'
+import { ClaudeNativeSession } from './claude-native-session.js'
 import type { ChatRequest, NativeRunnerCommand, NativeSession, NativeSessionBackend, RetainedLaunchCapture } from './types.js'
 import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { BackendError } from './types.js'
@@ -34,11 +34,11 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
   readonly nativeImageInput = true
   readonly nativePlanMode = true
   readonly nativeResume = true
-  private readonly backgroundHoldMs: number
+  private readonly backgroundHoldMs: number | undefined
 
   constructor(opts: ConstructorParameters<typeof ClaudeBackend>[0] & { backgroundHoldMs?: number }) {
     super(opts)
-    this.backgroundHoldMs = opts.backgroundHoldMs ?? CLAUDE_BACKGROUND_HOLD_MS
+    this.backgroundHoldMs = opts.backgroundHoldMs
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
