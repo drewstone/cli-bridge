@@ -333,7 +333,7 @@ export class RetainedTurnRunner {
     if (!existingControl && !reopening && (retained.turns > 0 || retained.status === 'running' || retained.status === 'unknown')) {
       this.store.updateRetained(id, { status: 'unknown' })
       throw new RetainedSessionError(
-        `native session ${JSON.stringify(id)} was lost across bridge restart; its continuation is unknown`,
+        `native session ${JSON.stringify(id)} lost its runner, which ended by itself or with the Bridge; its continuation is unknown`,
         404,
         'unknown_session',
       )

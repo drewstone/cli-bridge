@@ -3,8 +3,8 @@
  * waits for all of those installs before it starts (opencode 1.19.6: config/config.ts, plugin/index.ts). The bridge
  * gives every turn a plugin (`cli-bridge-signals.js`) and a fresh private config directory, so on a clean machine the
  * first turn waited for two cold installs by OpenCode's embedded installer: 208 s, against 9.9 s for the same turn
- * with no plugin, and 8.8 s with both directories already holding the package (beelink2 gate
- * beelink2-2e8cb45f2bca8dfb35992fbee2590dc4, 2026-12-14). The npm CLI installs the same package in 3.5 s.
+ * with no plugin, and 8.8 s with both directories already holding the package (measured on 2026-12-14). The npm CLI
+ * installs the same package in 3.5 s.
  *
  * So before it starts OpenCode, the bridge installs the package once into OpenCode's global config directory with
  * npm, the same package.json, package-lock.json and node_modules OpenCode writes there itself, and points each turn's

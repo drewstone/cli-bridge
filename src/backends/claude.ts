@@ -226,7 +226,7 @@ export function sanitizeUpstreamErrorDetail(detail: string | undefined): string 
  * Leaving out `user` drops the host operator's `~/.claude` layer: its CLAUDE.md
  * and everything that file imports, user skills, commands, subagents, rules,
  * output style, enabled plugins, hooks and user-scope MCP servers. On
- * 2026-10-14 a profile run on beelink2 loaded the host CLAUDE.md and called the
+ * 2026-10-14 a profile run loaded the host CLAUDE.md and called the
  * host's own `operate` skill through this layer. `project` and `local` stay, so
  * the workspace's CLAUDE.md and `.claude/` files still load. The profile adds
  * its instructions through the native prompt and its controls through `--settings`.

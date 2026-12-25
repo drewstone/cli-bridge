@@ -73,17 +73,17 @@ const GIB = 1024 ** 3
  *
  * `MemoryMax` bounds the whole scope: the harness CLI, the tools it runs, and
  * any test workers under them. The old fixed `3G` fit a 32 GB box but killed
- * legitimate work on the 128 GB GTR: on 2026-09-22 the kernel OOM-killed
- * python lanes under Kimi at `anon-rss` ≈ 3.0 GB (pids 953753 and 940526),
- * then 12 discovery-lab lanes, all in `cli-bridge-llm` scopes limited to
- * 3145728 kB, until each bridge got a per-host override.
+ * legitimate work on a 128 GB host: on 2026-09-22 the kernel OOM-killed
+ * Python processes under Kimi at `anon-rss` ≈ 3.0 GB, then 12 more agents,
+ * all in `cli-bridge-llm` scopes limited to 3145728 kB, until each bridge
+ * got a per-host override.
  *
  * - One eighth of host memory: one runaway lane can hold at most 1/8 of RAM,
  *   so the default 4 concurrent scopes hold at most half the host and
  *   interactive sessions and sshd keep the rest.
  * - Rounded up to a whole GiB: `MemTotal` reads below installed RAM because
  *   firmware, the kernel, and integrated-GPU carve-outs reserve some of it
- *   (the 128 GB GTR reports 121 GiB). Rounding up keeps a 64 GB host at 8G
+ *   (a 128 GB host reports 121 GiB). Rounding up keeps a 64 GB host at 8G
  *   when up to 8 GiB is reserved.
  * - Floor 3G: the previous fixed default, which every deployed bridge has run
  *   with, so this change does not tighten the cap on any host. It also covers
