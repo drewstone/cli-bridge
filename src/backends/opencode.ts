@@ -1232,6 +1232,10 @@ export function opencodeOutputCapMessage(flag: number | undefined, tokens: unkno
 export function opencodeOutputCapError(message: string, error: unknown): string | undefined {
   const text = `${message} ${JSON.stringify(error) ?? ''}`
   if (!text.includes(REASONING_BUDGET_EXHAUSTED) && !text.includes('finish_reason=length')) return undefined
+  // The shared driver puts its own description in front of `message` and the provider's words alone in `reason`.
+  const named = error as { data?: { reason?: unknown }; error?: { data?: { reason?: unknown } } } | null | undefined
+  const reason = named?.data?.reason ?? named?.error?.data?.reason
+  if (typeof reason === 'string' && reason.length > 0) return reason
   try {
     const parsed = JSON.parse(message) as unknown
     if (typeof parsed === 'string' && parsed.length > 0) return parsed

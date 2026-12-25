@@ -167,7 +167,7 @@ overrides:
   zod: 4.6.7
 
 patchedDependencies:
-  '@tangle-network/sdk-cli-runner@0.3.102': f099a3096d3bec158af5fe36afbf45b556cdb74973b39226c3b0d25e8db36050
+  '@tangle-network/sdk-cli-runner@0.3.102': 2179e68ec03fbd80020920d017bd5bd6945e6755c0ce60e0045c71a9ce7ce9e5
 
 importers:
 
@@ -199,7 +199,7 @@ importers:
         version: 1.0.5
       '@tangle-network/sdk-cli-runner':
         specifier: 0.3.102
-        version: 0.3.102(patch_hash=f099a3096d3bec158af5fe36afbf45b556cdb74973b39226c3b0d25e8db36050)(@agentclientprotocol/sdk@2.15.0(zod@4.6.7))(@tangle-network/agent-core@1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)))(@tangle-network/agent-interface@5.10.56)(@tangle-network/cli-agent-registry@0.15.652)
+        version: 0.3.102(patch_hash=2179e68ec03fbd80020920d017bd5bd6945e6755c0ce60e0045c71a9ce7ce9e5)(@agentclientprotocol/sdk@2.15.0(zod@4.6.7))(@tangle-network/agent-core@1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)))(@tangle-network/agent-interface@5.10.56)(@tangle-network/cli-agent-registry@0.15.652)
       hono:
         specifier: ^4.13.14
         version: 4.13.14
@@ -1964,7 +1964,7 @@ snapshots:
       - bare-buffer
       - react-native-b4a
 
-  '@tangle-network/sdk-cli-runner@0.3.102(patch_hash=f099a3096d3bec158af5fe36afbf45b556cdb74973b39226c3b0d25e8db36050)(@agentclientprotocol/sdk@2.15.0(zod@4.6.7))(@tangle-network/agent-core@1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)))(@tangle-network/agent-interface@5.10.56)(@tangle-network/cli-agent-registry@0.15.652)':
+  '@tangle-network/sdk-cli-runner@0.3.102(patch_hash=2179e68ec03fbd80020920d017bd5bd6945e6755c0ce60e0045c71a9ce7ce9e5)(@agentclientprotocol/sdk@2.15.0(zod@4.6.7))(@tangle-network/agent-core@1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)))(@tangle-network/agent-interface@5.10.56)(@tangle-network/cli-agent-registry@0.15.652)':
     optionalDependencies:
       '@agentclientprotocol/sdk': 2.15.0(zod@4.6.7)
       '@tangle-network/agent-core': 1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
