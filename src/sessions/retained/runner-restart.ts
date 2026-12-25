@@ -5,11 +5,15 @@
  * the session on disk as far as it got, so a new process can reopen it by id and finish the turn. Without this the
  * turn failed there, and an agent nobody was watching stood still until the next message.
  */
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { StreamEvent } from '@tangle-network/agent-interface'
 import type { NativeSession } from '../../backends/types.js'
 
 /** A runner that keeps dying is not helped by starting it again. */
 const MAX_RESTARTS = 3
+
+/** Before the first restart; each later one waits twice as long. A host that is out of memory needs the time. */
+const FIRST_PAUSE_MS = 2_000
 
 export const RESTARTED_RUNNER_PROMPT = 'Your process stopped unexpectedly while you were working and has been started '
   + 'again. This conversation is complete up to that point, but your last step may have been cut off: check what it did '
@@ -24,7 +28,9 @@ export async function* turnAcrossRestarts(input: {
   resumesById: boolean
   /** The turn on one runner: the caller's message, or after a restart the request to carry on. */
   turn(runner: NativeSession, restarted: boolean): AsyncIterable<TurnEvent>
-  /** Let go of the dead runner and reopen its session in a new one. */
+  /** Resolves once the dead runner and everything it started have ended. Rejects when that is not proven. */
+  letGo(dead: NativeSession): Promise<void>
+  /** Reopen the session of a runner that was let go in a new one. */
   restart(dead: NativeSession): Promise<NativeSession>
 }): AsyncIterable<TurnEvent> {
   let { runner } = input
@@ -47,19 +53,29 @@ export async function* turnAcrossRestarts(input: {
     if (!thrown && !failure) return
     if (await exited(runner, input.signal)) {
       const resumable = input.resumesById && runner.hasHistory?.() === true
+      let notRestarted = ''
       if (resumable && progressed && restarts < MAX_RESTARTS) {
         try {
-          runner = await input.restart(runner)
-          yield { event: { type: 'warning', code: 'runner_restarted',
-            message: 'The agent stopped unexpectedly and was started again. It kept its conversation and is carrying on.' } }
-          continue
+          // A command the runner had started can outlive it. A new runner beside it would do the same work twice.
+          await input.letGo(runner)
         } catch (cause) {
-          console.error('[cli-bridge] a runner that stopped inside a turn could not be started again:', cause)
+          console.error('[cli-bridge] a runner that stopped inside a turn was not proven gone:', cause)
+          notRestarted = ' and was not started again, because something it had started may still be running'
+        }
+        if (!notRestarted && await pause(FIRST_PAUSE_MS * 2 ** restarts, input.signal)) {
+          try {
+            runner = await input.restart(runner)
+            yield { event: { type: 'warning', code: 'runner_restarted',
+              message: 'The agent stopped unexpectedly and was started again. It kept its conversation and is carrying on.' } }
+            continue
+          } catch (cause) {
+            console.error('[cli-bridge] a runner that stopped inside a turn could not be started again:', cause)
+          }
         }
       }
       const reason = thrown?.error instanceof Error ? thrown.error.message : failure?.detail ?? 'no reason given'
       const explained = resumable
-        ? `The agent stopped unexpectedly (${reason}). Its conversation is kept: send a message and it carries on. Its last step may not have finished.`
+        ? `The agent stopped unexpectedly (${reason})${notRestarted}. Its conversation is kept: send a message and it carries on. Its last step may not have finished.`
         : runner.hasHistory?.() === false ? `The agent stopped before it did anything (${reason}). Send the message again.` : reason
       if (failure) failure = { ...failure, detail: explained }
       if (thrown?.error instanceof Error) thrown.error.message = explained
@@ -68,6 +84,12 @@ export async function* turnAcrossRestarts(input: {
     if (thrown) throw thrown.error
     return
   }
+}
+
+/** False when the turn was cancelled meanwhile. */
+async function pause(ms: number, signal: AbortSignal): Promise<boolean> {
+  await sleep(ms, undefined, { signal }).catch(() => {})
+  return !signal.aborted
 }
 
 /** The process is gone and nobody asked it to stop. A turn can fail just before its process is seen to end. */

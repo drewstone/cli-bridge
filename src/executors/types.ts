@@ -155,6 +155,11 @@ export interface SpawnResult {
    */
   terminate?(): Promise<void>
   /**
+   * After `terminate`: whether something the command started may still run where no later call can find it.
+   * Absent where `terminate` itself settles that, however often it is called.
+   */
+  leftBehind?(): boolean
+  /**
    * Release the executor's resources (e.g. pool slot). MUST be called
    * exactly once when the backend's chat() call completes — success,
    * failure, or abort. The implementation is idempotent so double-call

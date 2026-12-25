@@ -198,6 +198,17 @@ export class NativeRunControl {
     await this.finalizeForDisposal(abortFirst())
   }
 
+  /**
+   * Let go of a child that closed by itself, once it and what it started have ended. Rejects while that is not
+   * proven, and may be asked again.
+   */
+  async releaseLost(): Promise<void> {
+    if (this.live()) throw new Error(`run ${this.host.runId} still has a live native session`)
+    // The close began a first attempt. One that failed is repeated here.
+    await this.pendingFinalization?.catch(() => {})
+    await this.finalize(false)
+  }
+
   async finalizeControl(native: NativeSession, abortFirst: boolean): Promise<void> {
     if (this.control !== native) return
     let abortFailure: unknown
@@ -222,6 +233,9 @@ export class NativeRunControl {
       if (this.control === native) this.control = null
       if (this.unexpectedClose === native) this.unexpectedClose = null
       this.cleanupFailure = null
+      if (abortFirst && native.leftBehind?.()) {
+        throw abortFailure ?? new Error(`run ${this.host.runId} was stopped, but something it started may still run`)
+      }
       return
     }
     if (abortFailure !== undefined && closeFailure !== undefined) {

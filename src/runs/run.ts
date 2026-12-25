@@ -189,12 +189,17 @@ export class Run {
     return this.native.live()
   }
 
-  /** Let go of a runner whose process is gone, so this run can take the one that replaces it. */
+  /** Let go of a runner that ended by itself, so this run can take the one that replaces it. */
   async releaseLostNativeControl(control: NativeSession): Promise<void> {
     if (!control.isClosed()) throw new Error(`run ${this.id} still has a live native session`)
     this.cancelOutstandingInteractions('the agent stopped')
-    this.native.live()
-    await this.native.finalization()
+    await this.lostRunnerGone()
+    if (control.leftBehind?.()) throw new Error(`something the runner of run ${this.id} started may still run`)
+  }
+
+  /** Resolves once a runner this run lost, and what it started, have ended. Rejects while that is not proven. */
+  lostRunnerGone(): Promise<void> {
+    return this.native.releaseLost()
   }
 
   /** Keep disposal pending while an asynchronous start or handoff may return a child. */
