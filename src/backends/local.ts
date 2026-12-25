@@ -17,6 +17,6 @@ export function createLocalBackend(config: Config, name: typeof localHarnesses[n
   const Backend = backends[name]
   const launch = { bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`], ...options }
   return name === 'claude'
-    ? new ClaudeNativeBackend(launch)
+    ? new ClaudeNativeBackend({ ...launch, ...(config.claudeBackgroundHoldMs === undefined ? {} : { backgroundHoldMs: config.claudeBackgroundHoldMs }) })
     : new Backend(launch)
 }

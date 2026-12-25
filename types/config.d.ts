@@ -101,6 +101,11 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
      * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
      */
     interactionPolicy?: OperatorInteractionPolicy;
+    /**
+     * `CLAUDE_BACKGROUND_HOLD_MS`. Longest a retained Claude turn stays open after its answer while background tasks it
+     * started still run, so the turn Claude starts on its own when one ends is part of it. Absent, as long as they run.
+     */
+    claudeBackgroundHoldMs?: number;
     /** Dedicated subscription consumers refuse API and unverified native routes. */
     subscriptionsOnly: boolean;
     /** Exo, driven on its HTTP service (ExoBackend). */

@@ -37,6 +37,12 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
   readonly nativeImageInput = true
   readonly nativeResume = true
   readonly nativePlanMode = true
+  private readonly backgroundHoldMs: number | undefined
+
+  constructor(opts: ConstructorParameters<typeof ClaudeBackend>[0] & { backgroundHoldMs?: number }) {
+    super(opts)
+    this.backgroundHoldMs = opts.backgroundHoldMs
+  }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     const generic = genericCliBridgeCapabilities(this.name)
@@ -89,6 +95,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         resumeSessionId: providerSessionId,
         requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : ACK_TIMEOUT_CAP_MS,
         cleanup,
+        holdForBackground: this.backgroundHoldMs === undefined ? {} : { maxMs: this.backgroundHoldMs },
         ...(schema === undefined ? {} : { outputSchemaDigest: canonicalCandidateDigest(schema) }),
       }, signal)
       return Object.assign(native, {

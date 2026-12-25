@@ -137,6 +137,11 @@ export interface Config extends NativeHarnessConfig, WireHarnessConfig {
    * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
    */
   interactionPolicy?: OperatorInteractionPolicy
+  /**
+   * `CLAUDE_BACKGROUND_HOLD_MS`. Longest a retained Claude turn stays open after its answer while background tasks it
+   * started still run, so the turn Claude starts on its own when one ends is part of it. Absent, as long as they run.
+   */
+  claudeBackgroundHoldMs?: number
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
   /** Exo, driven on its HTTP service (ExoBackend). */
@@ -382,6 +387,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     backends,
     hostConfiguration,
     ...(interactionPolicy ? { interactionPolicy } : {}),
+    ...(env.CLAUDE_BACKGROUND_HOLD_MS ? { claudeBackgroundHoldMs: parseNonNegativeInt(env.CLAUDE_BACKGROUND_HOLD_MS, 0) } : {}),
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],

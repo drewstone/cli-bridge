@@ -277,7 +277,16 @@ function liveStep(
       deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: `the agent asked a ${String(event.ask)} cli-bridge cannot publish; it was cancelled` }]
     }
-    // Todos, commands, compaction and background notices are not a turn's output.
+    if (kind === 'background' && event.status === 'waiting') {
+      // The agent is idle, so what it says next is a new part. The call that started the task has its result already;
+      // what still runs is the command or subagent behind it. A subagent's own command is no call of this turn.
+      open = null
+      const id = stringValue(event.toolCallId)
+      if (!id) return null
+      return [{ type: 'tool-heartbeat', toolName: tools.get(id)?.name ?? 'Bash', partId: boundedRuntimeId(`${run.id}:tool:${id}`),
+        elapsedMs: numberValue(event.elapsedMs) ?? 0 }]
+    }
+    // Todos, commands, compaction and other background notices are not a turn's output.
     return []
   }
 }

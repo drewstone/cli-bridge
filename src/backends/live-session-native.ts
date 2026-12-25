@@ -263,6 +263,8 @@ export interface OpenNativeSessionOptions {
   mcpServers: ReadonlyArray<Record<string, unknown>>
   /** The first turn's resolved controls, for a wire that takes its settings when its session opens (Droid). */
   calls?: SessionStart['calls']
+  /** Keeps a turn open until the runner has read the end of each background task it started, on a wire that can (Claude's). */
+  holdForBackground?: SessionStart['holdForBackground']
   /** An agent session id to continue; null opens a new one. */
   resumeSessionId: string | null
   setup?: AcpSessionSetup
@@ -441,6 +443,7 @@ export class LiveNativeSession implements NativeSession {
       ...opened,
       ...(mcpServers.length > 0 ? { mcpServers: mcpServers as unknown as NonNullable<SessionStart['mcpServers']> } : {}),
       ...(this.options.calls?.length ? { calls: this.options.calls } : {}),
+      ...(this.options.holdForBackground ? { holdForBackground: this.options.holdForBackground } : {}),
     }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
     const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
@@ -716,7 +719,7 @@ export class LiveNativeSession implements NativeSession {
     const state = this.turnState
     const live = this.live
     if (this.life.closed || !live || !state || state.settled) {
-      throw new BackendError(`${this.options.name} native session has no running turn to steer`, 'upstream')
+      throw new BackendError(`${this.options.name} native session has no running turn to steer`, 'upstream', undefined, { providerDispatch: 'not_started' })
     }
     const command = this.launch.kind === 'acp' && typeof this.launch.steer === 'object' && 'command' in this.launch.steer
     if (command) state.receipts += 1
