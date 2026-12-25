@@ -90,7 +90,7 @@ When something the runner had started is not proven gone, the runner is not star
 The cancelled run stays `cancelled`; its session is `idle`.
 The new process starts only once the old one and everything it started are proven gone, so one session never has two.
 Until then a turn on a failed or idle session is refused with `active_run`, and the bridge keeps trying to end what is left.
-A host where the bridge cannot make a cgroup has one case without that proof: the runner and the parent the bridge keeps above it (`src/executors/parented-command.ts`) were both killed from outside. The turn then fails and says so, and the next message starts the runner.
+A host where the bridge cannot make a cgroup has one case without that proof: the runner and the parent the bridge keeps above it (`src/executors/parented-command.ts`) were both killed from outside. The turn then fails and says so. The next message starts the runner, and its turn says once, with a `runner_killed_outside` warning event, that commands of the old one may still be running.
 The policy that answers its prompts is resolved again for each turn, so a session without `unattended-allow` does not gain it by being reopened.
 The same holds when an idle runner exits, or the bridge restarts between turns.
 Every later turn is refused when a cancel could not prove the old process gone, when the runner had not answered anything in the session yet, when it no longer has the session, and for a runner that cannot continue a session by id.

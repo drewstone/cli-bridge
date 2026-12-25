@@ -19,6 +19,9 @@ export const RESTARTED_RUNNER_PROMPT = 'Your process stopped unexpectedly while 
   + 'again. This conversation is complete up to that point, but your last step may have been cut off: check what it did '
   + 'before you repeat it. Then carry on with the request you were working on.'
 
+/** Said once, in the first turn after it: nothing could end those commands, and the conversation is worth more. */
+export const KILLED_FROM_OUTSIDE = 'The previous session was killed from outside. Commands it started may still be running.'
+
 type TurnEvent = { event: StreamEvent }
 
 export async function* turnAcrossRestarts(input: {
@@ -26,6 +29,8 @@ export async function* turnAcrossRestarts(input: {
   signal: AbortSignal
   /** This backend's runner continues a session by id in a new process. */
   resumesById: boolean
+  /** What the reader of this turn must know about the runner before it. */
+  notice?: Extract<StreamEvent, { type: 'warning' }>
   /** The turn on one runner: the caller's message, or after a restart the request to carry on. */
   turn(runner: NativeSession, restarted: boolean): AsyncIterable<TurnEvent>
   /** Resolves once the dead runner and everything it started have ended. Rejects when that is not proven. */
@@ -33,7 +38,7 @@ export async function* turnAcrossRestarts(input: {
   /** Reopen the session of a runner that was let go in a new one. */
   restart(dead: NativeSession): Promise<NativeSession>
 }): AsyncIterable<TurnEvent> {
-  let { runner } = input
+  let { runner, notice } = input
   for (let restarts = 0; ; restarts++) {
     // The runner answered, so its store holds the message this turn asked, and starting it again got further.
     let progressed = false
@@ -46,6 +51,10 @@ export async function* turnAcrossRestarts(input: {
         if (event.type === 'status' && event.status === 'started' && restarts > 0) continue
         progressed ||= event.type === 'message.part.updated'
         yield item
+        if (notice && event.type === 'status' && event.status === 'started') {
+          yield { event: notice }
+          notice = undefined
+        }
       }
     } catch (error) {
       thrown = { error }
