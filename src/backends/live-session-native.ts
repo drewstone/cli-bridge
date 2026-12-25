@@ -430,6 +430,7 @@ export class LiveNativeSession implements NativeSession {
   hasHistory(): boolean { return this.answered && !!this.live?.nativeSessionId }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
+  leftBehind(): boolean { return this.life.leftBehind() }
 
   /** Initialize the agent, then open the session: continue the given one, or create one with its setup. */
   async start(signal?: AbortSignal): Promise<void> {

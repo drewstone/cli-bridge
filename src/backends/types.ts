@@ -792,7 +792,10 @@ export interface NativeSession {
   /** The runner answered in this session, so its own store holds a history that a new process can continue by id. */
   hasHistory?(): boolean
   onClose(listener: (reason: Error) => void): () => void
+  /** Resolves once the closed runner and everything it started have ended, except what {@link leftBehind} says. */
   whenClosed(): Promise<void>
+  /** After `whenClosed` or `close`: something the runner started may still run where nothing can find it any more. */
+  leftBehind?(): boolean
   providerSessionId(): string | null
   /** Capture this turn before its terminal event, without closing the shared runner. */
   captureTurn?(snapshot: RunSnapshot): Promise<NativeRunCapture>
