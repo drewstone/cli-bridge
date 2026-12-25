@@ -209,10 +209,10 @@ describe.skipIf(!ENABLED)('a retained opencode turn with a long reasoning part',
     const models = await call('/v1/models')
     expect(models.ok, await models.text()).toBe(true)
     const global = join(scratch, 'config', 'opencode')
-    const ready = Date.now() + 60_000
+    const ready = Date.now() + 180_000 // OpenCode installs its plugin package here; at load 75 that took over a minute
     while (!pluginPackageReady(global) && Date.now() < ready) await pause(250)
     expect(pluginPackageReady(global)).toBe(true)
-  }, 120_000)
+  }, 300_000)
 
   afterAll(async () => {
     await bridge?.close()
@@ -220,7 +220,7 @@ describe.skipIf(!ENABLED)('a retained opencode turn with a long reasoning part',
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]
     Object.assign(process.env, saved)
     rmSync(scratch, { recursive: true, force: true })
-  })
+  }, 60_000)
 
   it('answers status reads, keeps its event stream near the model and its heap bounded while the part streams', async () => {
     const id = 'long-part'
