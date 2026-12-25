@@ -96,6 +96,7 @@ The policy that answers its prompts is resolved again for each turn, so a sessio
 The same holds when an idle runner exits, or the bridge restarts between turns.
 Every later turn is refused when a cancel could not prove the old process gone, when the runner had not answered anything in the session yet, when it no longer has the session, and for a runner that cannot continue a session by id.
 The session is then `unknown`, or `cancelled` when its turn was cancelled.
+A cancelled run whose old process is not proven gone ends `unknown`, and the cancellation is acknowledged as `unknown`, so no caller takes it for a stop it can build on.
 
 ## Native continuation
 
