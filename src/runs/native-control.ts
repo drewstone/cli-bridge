@@ -26,6 +26,8 @@ export class NativeRunControl {
   private closeUnsubscribe: (() => void) | null = null
   private pendingFinalization: Promise<void> | null = null
   private unexpectedClose: NativeSession | null = null
+  /** Something the child that was let go had started may still run. */
+  private leftSomething = false
   private cleanupFailure: unknown = null
   private attachmentReservations = 0
   private readonly attachmentWaiters = new Set<() => void>()
@@ -58,6 +60,7 @@ export class NativeRunControl {
       throw new Error(`run ${this.host.runId} already owns a native session control`)
     }
     this.control = control
+    this.leftSomething = false
     this.unexpectedClose = null
     this.cleanupFailure = null
     this.closeUnsubscribe?.()
@@ -200,13 +203,14 @@ export class NativeRunControl {
 
   /**
    * Let go of a child that closed by itself, once it and what it started have ended. Rejects while that is not
-   * proven, and may be asked again.
+   * proven, and may be asked again. Resolves false when nothing is left, and true when nobody can tell any more.
    */
-  async releaseLost(): Promise<void> {
+  async releaseLost(): Promise<boolean> {
     if (this.live()) throw new Error(`run ${this.host.runId} still has a live native session`)
     // The close began a first attempt. One that failed is repeated here.
     await this.pendingFinalization?.catch(() => {})
     await this.finalize(false)
+    return this.leftSomething
   }
 
   async finalizeControl(native: NativeSession, abortFirst: boolean): Promise<void> {
@@ -230,10 +234,10 @@ export class NativeRunControl {
     if (closeSucceeded) {
       this.closeUnsubscribe?.()
       this.closeUnsubscribe = null
-      if (this.control === native) this.control = null
+      this.letGo(native)
       if (this.unexpectedClose === native) this.unexpectedClose = null
       this.cleanupFailure = null
-      if (abortFirst && native.leftBehind?.()) {
+      if (abortFirst && this.leftSomething) {
         throw abortFailure ?? new Error(`run ${this.host.runId} was stopped, but something it started may still run`)
       }
       return
@@ -268,6 +272,12 @@ export class NativeRunControl {
     }
   }
 
+  private letGo(native: NativeSession): void {
+    if (this.control !== native) return
+    this.control = null
+    this.leftSomething = native.leftBehind?.() === true
+  }
+
   private waitForAttachments(): Promise<void> {
     if (this.attachmentReservations === 0) return Promise.resolve()
     return new Promise((resolve) => this.attachmentWaiters.add(resolve))
@@ -284,7 +294,7 @@ export class NativeRunControl {
     if (!this.pendingFinalization) this.track(closeObservation)
     void closeObservation.then(
       () => {
-        if (this.control === native) this.control = null
+        this.letGo(native)
         if (this.unexpectedClose === native) this.unexpectedClose = null
         this.cleanupFailure = null
       },

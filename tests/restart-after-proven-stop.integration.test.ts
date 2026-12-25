@@ -109,6 +109,8 @@ async function start(holdsWith: 'parent' | 'cgroup'): Promise<void> {
 const read = (name: string): string => existsSync(join(root, name)) ? readFileSync(join(root, name), 'utf8') : ''
 const starts = (): number[] => read('starts').trim().split('\n').map(Number)
 const commandLives = (): boolean => {
+  // No command yet has no number, and no signal may go to process 0: that is this test's own group.
+  if (!/^\d+$/u.test(read('command.pid').trim())) return false
   try {
     const stat = readFileSync(`/proc/${read('command.pid').trim()}/stat`, 'utf8')
     return !stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z')
@@ -165,9 +167,17 @@ describe('held by a parent that outlives the runner', () => {
     expect(killed.status, killed.events).toBe('error')
     expect(killed.events).toContain('was not started again, because something it had started may still be running. Its conversation is kept')
     expect(starts()).toHaveLength(1)
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     const next = await turn('next', 'what did I say?')
+    const lines = logged.mock.calls.map((line) => line.join(' '))
+    logged.mockRestore()
     expect(next.status, next.events).toBe('done')
     expect(next.events).toContain('HEARD work and lose the parent | what did I say?')
+    // Said once, in the turn that found it so, and in the Bridge's log.
+    const said = 'The previous session was killed from outside. Commands it started may still be running.'
+    expect(next.events.split(said)).toHaveLength(2)
+    expect(lines.filter((line) => line.includes(said))).toEqual([expect.stringContaining('"lane"')])
+    expect((await turn('later', 'and now?')).events).not.toContain(said)
   }, 60_000)
 })
 

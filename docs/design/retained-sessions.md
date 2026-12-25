@@ -89,7 +89,7 @@ A turn that still ends that way fails, the bridge records where it left the sess
 When something the runner had started is not proven gone, the runner is not started again: the turn fails, says so, and the session is kept.
 The new process starts only once the old one and everything it started are proven gone, so one session never has two.
 Until then a turn on a failed or idle session is refused with `active_run`, and the bridge keeps trying to end what is left.
-A host where the bridge cannot make a cgroup has one case without that proof: the runner and the parent the bridge keeps above it (`src/executors/parented-command.ts`) were both killed from outside. The turn then fails and says so, and the next message starts the runner.
+A host where the bridge cannot make a cgroup has one case without that proof: the runner and the parent the bridge keeps above it (`src/executors/parented-command.ts`) were both killed from outside. The turn then fails and says so. The next message starts the runner, and its turn says once, with a `runner_killed_outside` warning event, that commands of the old one may still be running.
 The same holds when an idle runner exits, or the bridge restarts between turns.
 The session is `unknown`, and every later turn is refused, when the runner had not answered anything yet, when it no longer has the session, when the turn was cancelled, and for a runner that cannot continue a session by id.
 

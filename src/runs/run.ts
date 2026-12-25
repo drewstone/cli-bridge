@@ -193,12 +193,15 @@ export class Run {
   async releaseLostNativeControl(control: NativeSession): Promise<void> {
     if (!control.isClosed()) throw new Error(`run ${this.id} still has a live native session`)
     this.cancelOutstandingInteractions('the agent stopped')
-    await this.lostRunnerGone()
-    if (control.leftBehind?.()) throw new Error(`something the runner of run ${this.id} started may still run`)
+    if (await this.lostRunnerLeftSomething()) throw new Error(`something the runner of run ${this.id} started may still run`)
   }
 
-  /** Resolves once a runner this run lost, and what it started, have ended. Rejects while that is not proven. */
-  lostRunnerGone(): Promise<void> {
+  /**
+   * Waits until a runner this run lost, and what it started, have ended, and rejects while something still runs. False
+   * when nothing is left, or this run lost no runner. True when that cannot be told any more: the runner was killed
+   * together with the parent that kept what it started.
+   */
+  lostRunnerLeftSomething(): Promise<boolean> {
     return this.native.releaseLost()
   }
 
