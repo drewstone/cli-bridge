@@ -28,6 +28,7 @@ async function turnEvents(frames: Record<string, unknown>[]): Promise<StreamEven
     backendName: 'codex',
     providerName: 'codex',
     environmentId: 'environment-tool-error-bound',
+    content: { next: 0 },
     interactions: {} as NativeTurnInput['interactions'],
     interactionPolicy: 'unattended-allow',
     answerInteraction: async () => {},
