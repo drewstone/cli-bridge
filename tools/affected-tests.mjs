@@ -63,12 +63,18 @@ if (process.argv.includes('--run')) {
   const guest = process.env.BEELINK_GATE_LEDGER_SOCKET && share.includes(grants)
   const node = share.filter((test) => test.endsWith('.mjs'))
   const unit = share.filter((test) => !node.includes(test) && !(guest && test === grants))
+  const failed = []
   let exit = 0
   for (const [command, ...args] of [guest && ['bash', 'tools/check-git-grants.sh', grants],
     index === 1 && selected.length && ['tsc', '--noEmit'], unit.length && ['vitest', 'run', ...unit],
     node.length && ['node', '--test', ...node]].filter(Boolean)) {
     const { status, signal } = spawnSync(command, args, { stdio: 'inherit' })
-    if (status !== 0) exit ||= signal ? 128 + constants.signals[signal] : 1
+    if (status !== 0) {
+      exit ||= signal ? 128 + constants.signals[signal] : 1
+      failed.push(signal ? 'a killed step' : command)
+    }
   }
+  // deploy-check runs failed test files once more, alone, only for a shard that says this.
+  if (failed.join() === 'vitest') console.log('affected-tests: only vitest failed')
   process.exit(exit)
 }
