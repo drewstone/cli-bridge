@@ -29,7 +29,7 @@ export function descendantPids(root) {
   return found
 }
 
-/** SIGKILL every descendant while root is still alive to be their reaper. */
+/** SIGKILL every descendant while root is still alive to be their reaper. Returns those that live on. */
 export async function killDescendants(root) {
   const deadline = Date.now() + 2_000
   const seen = new Set()
@@ -45,7 +45,8 @@ export async function killDescendants(root) {
         try {
           process.kill(pid, 'SIGKILL')
         } catch (error) {
-          if (error?.code !== 'ESRCH') throw error
+          // Gone already, or another user's, as after sudo: that one is returned as alive, and the rest still ends.
+          if (error?.code !== 'ESRCH' && error?.code !== 'EPERM') throw error
         }
       }
     }

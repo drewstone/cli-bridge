@@ -50,14 +50,18 @@ export async function commitCompletedTurn(input: {
     if (continues) boundary = observed
   }
   // The runner exited or was stopped inside the turn, by itself or by a cancel. Once its process is gone, its own store
-  // holds the session as far as it got, and the next turn reopens it there (RetainedSessionState.reopens). A close that
-  // cannot prove the process gone fails here, and the session is unknown: no second process ever starts beside it.
+  // holds the session as far as it got, and the next turn reopens it there (RetainedSessionState.reopens), after it
+  // waited for the proof that nothing of the old process runs (RetainedTurnRunner.beginTurnNow). A cancelled run said
+  // that already, so a close that cannot prove it fails here, and the session is unknown.
   // A cancelled runner that had only just reopened the session, and said nothing yet, still left the earlier turns.
   const answered = native.hasHistory?.() === true || (snapshot.status === 'cancelled' && current.turns > 0)
   const stopped = snapshot.status === 'error' || snapshot.status === 'cancelled'
   const reopens = !continues && stopped && input.resumesById && answered
   if (reopens) {
-    await native.close()
+    await native.close().catch((error) => {
+      if (snapshot.status !== 'error') throw error
+      console.error(`[cli-bridge] the stopped runner of retained session ${JSON.stringify(sessionId)} is not proven gone:`, error)
+    })
     continues = true
     boundary = exitedBoundary({ runId, sessionId, provider: input.provider, environmentId: input.environmentId,
       executionId: snapshot.executionId ?? runId, requestDigest: snapshot.requestDigest }, native.providerSessionId()!)

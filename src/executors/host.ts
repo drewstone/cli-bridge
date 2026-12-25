@@ -6,8 +6,8 @@
  *      the detached process group first. After that grace, cgroup.kill stops
  *      every process the tool started, including one that called setsid and
  *      left the group. When the process cannot create a cgroup, the command
- *      is a child subreaper instead, and cancel kills the descendants that
- *      reparent to it. A process group alone does not. Production evidence:
+ *      runs below a parent that outlives it (parented-command.ts), and what
+ *      reparents to that is killed. A process group alone does not. Production evidence:
  *      9+ orphan `opencode run` processes reparented to PID 1 with elapsed
  *      > 24h, each 300-600 MB.
  *   2. Process-wide counting semaphore so parallel clients can't
@@ -30,7 +30,7 @@ import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
-import { killDescendants, subreaperHelper } from './subreaper.js'
+import { ParentedCommand, withParent } from './parented-command.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type ExecutorSlot, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
 import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
@@ -231,7 +231,7 @@ const CGROUP_HANDOFF = [
 
 let cachedTrackMode: 'cgroup' | 'reaper' | 'group' | undefined
 
-/** Prefer a cgroup. A child subreaper is the session when mkdir is refused. */
+/** Prefer a cgroup. A parent that takes in every orphan below it holds the command when mkdir is refused. */
 function trackMode(): 'cgroup' | 'reaper' | 'group' {
   if (cachedTrackMode) return cachedTrackMode
   if (process.platform !== 'linux') {
@@ -298,22 +298,14 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
   let jailCleanup: (() => Promise<void> | void) | undefined
   let child: ChildProcess | undefined
   let owned: OwnedCgroup | undefined
-  let reaper = false
+  let parented: ParentedCommand | undefined
   let stopPromise: Promise<void> | null = null
   const terminate = (): Promise<void> => {
     if (!child && !owned) return Promise.resolve()
     stopPromise ??= (async () => {
       const pid = child?.pid
-      // Descendants first, while this process is still alive to be their
-      // subreaper. Killing it first would reparent a setsid tool to init.
-      if (reaper && pid !== undefined) {
-        const left = await killDescendants(pid)
-        const exit = child?.exitCode ?? 'none'
-        const signal = child?.signalCode ?? 'none'
-        if (left.length > 0) {
-          throw new Error(`subreaper descendants ${left.join(',')} are still alive after termination (exit=${exit} signal=${signal})`)
-        }
-      }
+      // The parent first: only it still finds a tool that called setsid.
+      await parented?.stop()
       if (child) await killTree(child)
       if (owned) await owned.kill()
       const exit = child?.exitCode ?? 'none'
@@ -358,10 +350,9 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     const nativeStore = effectiveNativeStore(opts, jailed, env)
     // Linux tracks the command by a cgroup the bridge creates. A tool that
     // calls setsid stays in that cgroup. When the cgroup cannot be created,
-    // the command is a child subreaper: a setsid tool is reparented to it,
-    // and cancel kills those descendants. Elsewhere, the process group is the bound.
+    // the command runs below a parent that a setsid tool is reparented to.
+    // Elsewhere, the process group is the bound.
     const mode = trackMode()
-    reaper = mode === 'reaper'
     if (mode === 'cgroup') owned = createOwnedCgroup()
     const command = mode === 'cgroup'
       ? {
@@ -370,20 +361,15 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
           env: { ...(env ?? process.env), CLI_BRIDGE_OWNED_CGROUP: owned!.name },
         }
       : mode === 'reaper'
-        ? {
-            // The helper execs this shell, which searches PATH. A direct execve of
-            // a bare name such as `pi` exits 127 and never starts the CLI.
-            bin: subreaperHelper(),
-            args: ['/bin/sh', '-c', 'exec "$@"', 'cli-bridge', jailed.bin, ...jailed.args],
-            env,
-          }
+        ? { ...withParent(jailed.bin, jailed.args), env }
         : { bin: jailed.bin, args: jailed.args, env }
+    const stdio = opts.stdio ?? ['ignore', 'pipe', 'pipe']
     // detached: true → child is the leader of a new process group whose
     // pgid equals its pid. We do NOT call child.unref() — the bridge still
     // owns the child for the lifetime of the chat() call.
     child = spawn(command.bin, command.args, {
       signal: opts.signal,
-      stdio: opts.stdio ?? ['ignore', 'pipe', 'pipe'],
+      stdio: mode === 'reaper' ? [...stdio, 'pipe'] : stdio,
       cwd: opts.cwd,
       env: command.env,
       detached: true,
@@ -397,15 +383,19 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
       owned!.adopt(child.pid)
     }
-    // The subreaper execs the command in place. A fast exit is its result,
-    // even if it arrives before the next event-loop turn.
-    if (mode === 'reaper') await once(child, 'spawn')
+    if (mode === 'reaper') {
+      if (child.pid !== undefined) parented = new ParentedCommand(child)
+      // A fast exit is the command's result, even if it arrives before the
+      // next event-loop turn.
+      await once(child, 'spawn')
+    }
     const result: SpawnResult = {
       child,
       effectiveNativeStore: nativeStore,
       terminate,
       release,
       spawnError: () => spawnError,
+      ...(parented ? { leftBehind: () => parented!.leftBehind() } : {}),
       ...(place.slot ? { slot: place.slot } : {}),
       ...(jailed.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
     }

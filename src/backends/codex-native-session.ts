@@ -184,6 +184,7 @@ export class CodexNativeSession implements NativeSession {
   hasHistory(): boolean { return this.answered && !!this.threadId }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
+  leftBehind(): boolean { return this.life.leftBehind() }
 
   private async initialize(signal?: AbortSignal): Promise<void> {
     if (this.initialized) return

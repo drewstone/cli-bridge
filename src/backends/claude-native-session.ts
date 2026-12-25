@@ -118,6 +118,7 @@ export class ClaudeNativeSession implements NativeSession {
   hasHistory(): boolean { return this.answered }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
+  leftBehind(): boolean { return this.life.leftBehind() }
 
   async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options: NativeTurnOptions = {}): AsyncIterable<unknown> {
     if (this.life.closed) throw new BackendError('claude native session is closed', 'upstream')
