@@ -82,7 +82,8 @@ The durable session view's `context_boundary` field returns the exact stored `Na
 
 A turn the runner ended with an error, such as a usage limit, leaves its process and session open.
 The run stays `error`, and the bridge records the boundary it observed for that run, so the next turn continues the session with its memory.
-Claude Code and Codex keep their own history on disk, so a new process can reopen a session by id, with its memory and with an interrupted turn as far as it got.
+When the runner exits or is stopped inside a turn, or the turn is cancelled, the bridge ends its process and records where the run left the session.
+Claude Code and Codex keep their own history on disk, so the next turn starts a new process that reopens the session by id, with its memory and with the interrupted turn as far as it got.
 When the runner dies inside a turn it had begun to answer, the bridge ends every command it had started, waits 2 seconds, starts it again, and asks it to check its last step and carry on (`src/sessions/retained/runner-restart.ts`).
 The run goes on under the same id, with a `runner_restarted` warning event, up to three times in one turn, and each wait is twice the one before.
 A turn that still ends that way fails, the bridge records where it left the session, and the next turn reopens it there.
@@ -90,8 +91,11 @@ When something the runner had started is not proven gone, the runner is not star
 The new process starts only once the old one and everything it started are proven gone, so one session never has two.
 Until then a turn on a failed or idle session is refused with `active_run`, and the bridge keeps trying to end what is left.
 A host where the bridge cannot make a cgroup has one case without that proof: the runner and the parent the bridge keeps above it (`src/executors/parented-command.ts`) were both killed from outside. The turn then fails and says so. The next message starts the runner, and its turn says once, with a `runner_killed_outside` warning event, that commands of the old one may still be running.
+The cancelled run stays `cancelled`; its session is `idle`.
+The policy that answers its prompts is resolved again for each turn, so a session without `unattended-allow` does not gain it by being reopened.
 The same holds when an idle runner exits, or the bridge restarts between turns.
-The session is `unknown`, and every later turn is refused, when the runner had not answered anything yet, when it no longer has the session, when the turn was cancelled, and for a runner that cannot continue a session by id.
+Every later turn is refused when a cancel could not prove the old process gone, when the runner had not answered anything in the session yet, when it no longer has the session, and for a runner that cannot continue a session by id.
+The session is then `unknown`, or `cancelled` when its turn was cancelled.
 
 ## Native continuation
 
