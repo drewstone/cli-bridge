@@ -58,10 +58,13 @@ const background = (names, runIds) => {
   for (const job of jobs) hear([{ type: 'tool_result', tool_use_id: job.tool_use_id, content: 'Command running in background with ID: ' + job.task_id }])
   return jobs
 }
-const ended = (jobs) => jobs.forEach((job, index) => {
-  system('task_updated', { task_id: job.task_id, run_id: job.run_id, patch: { status: 'completed' } })
-  system('task_notification', { ...job, status: 'completed', summary: 'done' })
-  system('background_tasks_changed', { tasks: jobs.slice(index + 1).map((left) => ({ task_id: left.task_id, task_type: 'local_bash' })) })
+/** Reports each shell's end; setFirst writes the live set, which only leaves the shell out, before the end itself. */
+const ended = (jobs, { setFirst = false, updated = 'completed', notified = 'completed' } = {}) => jobs.forEach((job, index) => {
+  const live = () => system('background_tasks_changed', { tasks: jobs.slice(index + 1).map((left) => ({ task_id: left.task_id, task_type: 'local_bash' })) })
+  if (setFirst) live()
+  system('task_updated', { task_id: job.task_id, run_id: job.run_id, patch: { status: updated } })
+  system('task_notification', { ...job, status: notified, summary: notified })
+  if (!setFirst) live()
 })
 system('init', { model: 'claude-sonnet', permissionMode: 'default' })
 readline.createInterface({ input: process.stdin }).on('line', (raw) => {
@@ -96,17 +99,15 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
       ended(jobs)
       selfTurn('ONE', { origin: noticeOf(jobs[0]), then: () => selfTurn('TWO', { origin: noticeOf(jobs[1]) }) })
     }, 400)
-  } else if (text === 'gate') {
+  } else if (text === 'gate' || text === 'gate-set-first') {
     // The task ends while Claude answers the next message.
     pendingJob = background(['gate'], true)
+    pendingJob.setFirst = text === 'gate-set-first'
     finish('GATED ')
     done()
-  } else if (text === 'stop') {
+  } else if (text === 'stop' || text === 'stop-set-first') {
     // Claude stops its own task: it is reported stopped and no turn of Claude's own follows.
-    const [job] = background(['stop'], true)
-    system('task_updated', { task_id: job.task_id, run_id: job.run_id, patch: { status: 'killed' } })
-    system('task_notification', { ...job, status: 'stopped', summary: 'stopped' })
-    system('background_tasks_changed', { tasks: [] })
+    ended(background(['stop'], true), { setFirst: text === 'stop-set-first', updated: 'killed', notified: 'stopped' })
     finish('STOPPED')
     done()
   } else if (text === 'agent') {
@@ -126,7 +127,7 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
   } else {
     const jobs = pendingJob
     pendingJob = null
-    if (jobs) ended(jobs)
+    if (jobs) ended(jobs, { setFirst: jobs.setFirst })
     finish('RAN ' + text + ' ')
     done()
     if (jobs) selfTurn('GATE', { origin: noticeOf(jobs[0]) })
@@ -285,9 +286,10 @@ describe('retained Claude session: a background task that ends after the turn\'s
     expect(await held.snapshot()).toMatchObject({ status: 'running', terminal: false })
   }, 60_000)
 
-  it('keeps Claude\'s own turn in the run when the task ends while Claude answers a message', async () => {
+  // Claude 2.1.358 writes the end before the live set; the order is not promised, so the other one must do as well.
+  it.each(['gate', 'gate-set-first'])('keeps Claude\'s own turn in the run when the task ends while Claude answers a message: %s', async (message) => {
     const on = await session()
-    const held = await begin(on, 'gate')
+    const held = await begin(on, message)
     await until('the first answer', () => held.text().includes('GATED'))
     expect(await steer(on, held, 'race')).toMatchObject({ http: 200, status: 'accepted' })
     const ended = await held.settled()
@@ -307,10 +309,10 @@ describe('retained Claude session: a background task that ends after the turn\'s
     expect((await turn(on, 'next')).text).toBe('RAN next ')
   }, 60_000)
 
-  it('ends the turn at once when Claude stopped the task itself, since no turn of its own follows', async () => {
+  it.each(['stop', 'stop-set-first'])('ends the turn at once when Claude stopped the task itself, since no turn of its own follows: %s', async (message) => {
     const on = await session()
     const startedAt = Date.now()
-    expect(await turn(on, 'stop')).toEqual({ run: 'done', text: 'STOPPED' })
+    expect(await turn(on, message)).toEqual({ run: 'done', text: 'STOPPED' })
     expect(Date.now() - startedAt).toBeLessThan(8_000)
   }, 60_000)
 

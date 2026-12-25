@@ -396,19 +396,24 @@ export class ClaudeNativeSession implements NativeSession {
     const id = text(message.task_id)
     if (message.subtype === 'task_started' && id && message.is_backgrounded === true)
       this.heldTasks.set(id, { toolUseId: text(message.tool_use_id), taskType: text(message.task_type), runId: text(message.run_id), startedAt: Date.now() })
-    else if (message.subtype === 'task_notification' && id) this.taskEnded(id, text(message.status) ?? 'completed')
+    else if (message.subtype === 'task_notification' && id) this.taskEnded(id, text(message.status) ?? 'completed', text(message.run_id))
     else if (message.subtype === 'task_updated' && id) {
       const status = text(record(message.patch)?.status)
-      if (status !== null && TASK_END_STARTS_TURN.has(status)) this.taskEnded(id, status)
+      if (status !== null && TASK_END_STARTS_TURN.has(status)) this.taskEnded(id, status, text(message.run_id))
     } else if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
       const live = new Set(message.tasks.map((task) => record(task)?.task_id))
-      for (const held of this.heldTasks.keys()) if (!live.has(held)) this.heldTasks.delete(held)
+      // The set says that a task is over, not how; its own line, before or after, says whether Claude reads the end.
+      for (const held of this.heldTasks.keys()) if (!live.has(held)) this.taskEnded(held, 'completed')
     }
   }
 
-  private taskEnded(id: string, status: string): void {
-    const runId = this.heldTasks.get(id)?.runId
-    if (this.heldTasks.delete(id) && runId && TASK_END_STARTS_TURN.get(status) !== false) this.unreadEnds.add(runId)
+  private taskEnded(id: string, status: string, namedRunId: string | null = null): void {
+    const held = this.heldTasks.get(id)
+    this.heldTasks.delete(id)
+    const runId = held ? held.runId : namedRunId
+    if (!runId) return
+    if (TASK_END_STARTS_TURN.get(status) === false) this.unreadEnds.delete(runId)
+    else if (held) this.unreadEnds.add(runId)
   }
 
   /** Says that Claude is idle and the oldest background task keeps the turn open, now and until that changes. */
