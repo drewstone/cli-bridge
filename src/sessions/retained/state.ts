@@ -30,7 +30,7 @@ export class RetainedSessionState {
     private readonly store: SessionStore,
     private readonly runs: RunRegistry,
     /** Whether this backend's runner continues a session by id in a new process. */
-    private readonly resumesById: (backend: string) => boolean,
+    private readonly resumesById: (backend: string) => boolean = () => false,
   ) {}
 
   /**
