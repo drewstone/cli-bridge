@@ -64,12 +64,12 @@ import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRe
 import { assertWorkspacePlanSupported, HARNESS_LAUNCH_MATERIALIZE_OPTIONS, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { withResolvedResources } from '../profile-resources.js'
 import {
-  CLAUDE_NATIVE_IMPORT_VERSIONS,
+  CLAUDE_NATIVE_IMPORT_SINCE,
   ClaudeContextTransfer,
   claudeConfigDir,
-  qualifiedClaudeVersion,
   validateClaudeContextTransfer,
 } from './claude-context-transfer.js'
+import { nativeImportVersion } from './native-import-version.js'
 import type { PreparedContextTransfer } from './types.js'
 
 interface ClaudeStreamInit {
@@ -306,10 +306,8 @@ export class ClaudeBackend implements Backend {
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
     const health = await versionHealth(this.name, this.bin, this.spawner, this.anthropicBaseUrl ? `via ${this.anthropicBaseUrl}` : undefined, signal)
-    // The installed resume protocol was qualified at these versions. A different
-    // binary needs its own proof before advertisement.
     this.installedVersion = health.version
-    this.nativeImportProtocolQualified = health.state === 'ready' && qualifiedClaudeVersion(health.version) !== undefined
+    this.nativeImportProtocolQualified = health.state === 'ready' && nativeImportVersion(health.version, CLAUDE_NATIVE_IMPORT_SINCE) !== undefined
     return health
   }
 
@@ -334,11 +332,11 @@ export class ClaudeBackend implements Backend {
     signal: AbortSignal,
   ): Promise<PreparedContextTransfer> {
     this.validateContextTransfer(request)
-    const installed = qualifiedClaudeVersion(this.installedVersion)
+    const installed = nativeImportVersion(this.installedVersion, CLAUDE_NATIVE_IMPORT_SINCE)
     const configDir = claudeConfigDir()
     if (!this.contextTransferAvailable() || !installed || !configDir) {
       throw new BackendError(
-        `installed Claude Code native import protocol has not been qualified (installed: ${this.installedVersion ?? 'unknown'}; qualified: ${[...CLAUDE_NATIVE_IMPORT_VERSIONS].join(', ')})`,
+        `installed Claude Code cannot take imported history (installed: ${this.installedVersion ?? 'unknown'}; needs ${CLAUDE_NATIVE_IMPORT_SINCE} or a later release of that major version)`,
         'capability_denied',
       )
     }

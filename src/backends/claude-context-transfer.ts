@@ -7,9 +7,8 @@
  * `<config>/projects/<cwd with every non-alphanumeric turned into a dash>/<sessionId>.jsonl`.
  * A root user has `parentUuid` null and string content. The assistant's parent
  * is that user, and its content is text parts. A `last-prompt` record names
- * the leaf. Claude 2.1.346 resumes the same records (the same script with
- * CLAUDE_WANT_VERSION=2.1.346). Exact version qualification is owned by
- * tests/claude-context-transfer-real.test.ts.
+ * the leaf. tests/claude-context-transfer-real.test.ts proves an installed
+ * version (CLAUDE_BIN).
  */
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -23,23 +22,8 @@ import {
 } from '@tangle-network/agent-interface'
 import { BackendError, type PreparedContextTransfer, type ProfileMaterializationReceipt } from './types.js'
 
-/**
- * Claude Code versions whose hand-built JSONL resume passed
- * tests/claude-context-transfer-real.test.ts. Add a version only after that
- * test passes against it (`claude --version`, or CLAUDE_BIN).
- */
-export const CLAUDE_NATIVE_IMPORT_VERSIONS: ReadonlySet<string> = new Set(['2.1.334', '2.1.346'])
-
-export function qualifiedClaudeVersion(version: string | undefined): string | undefined {
-  if (!version) return undefined
-  for (const line of version.split(/\r?\n/u)) {
-    const trimmed = line.trim()
-    if (CLAUDE_NATIVE_IMPORT_VERSIONS.has(trimmed)) return trimmed
-    const first = trimmed.split(/\s+/u)[0]
-    if (first && CLAUDE_NATIVE_IMPORT_VERSIONS.has(first)) return first
-  }
-  return undefined
-}
+/** The oldest Claude Code whose hand-built JSONL resume passed tests/claude-context-transfer-real.test.ts. */
+export const CLAUDE_NATIVE_IMPORT_SINCE = '2.1.334'
 
 /** The directory `claude --resume` reads. The child and the importer share it. */
 export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
