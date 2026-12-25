@@ -318,6 +318,14 @@ export class RetainedTurnRunner {
         'active_run',
       )
     }
+    // Its runner is still registered because it was never proven gone, or its events were not all stored.
+    if (existingControl?.run.snapshot().status === 'unknown') {
+      throw new RetainedSessionError(
+        `native session ${JSON.stringify(id)} has a prior turn whose end was not proven; its continuation is unknown`,
+        409,
+        'unknown_session',
+      )
+    }
     const reopening = !existingControl && this.state.reopens(retained)
     if (!existingControl && !reopening && (retained.turns > 0 || retained.status === 'running' || retained.status === 'unknown')) {
       this.store.updateRetained(id, { status: 'unknown' })

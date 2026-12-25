@@ -2146,13 +2146,23 @@ describe('retained Agent Interface sessions', () => {
       const held = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-held', { message: 'hold' }) })
       expect(held.status, await held.clone().text()).toBe(202)
       await waitFor(() => native.held)
-      await fixture.app.request('/v1/runs/run-unkillable-held/cancel?wait_ms=1000', { method: 'POST' })
+      // `cancelled` is the caller's word that nothing of the run is left, on the first ask and on every later one.
+      const end = killable ? 'cancelled' : 'unknown'
+      for (const operation of ['unkillable-cancel', 'unkillable-cancel-again']) {
+        const cancel = await fixture.app.request('/v1/runs/run-unkillable-held/cancel?wait_ms=1000', {
+          method: 'POST', body: cancellationBody(fixture, 'unkillable', operation),
+        })
+        expect(await json(cancel)).toMatchObject({ effect: end })
+        expect(fixture.service.runSnapshot('run-unkillable-held')).toMatchObject({ status: end, terminal: true })
+      }
       await fixture.service.whenRecorded('unkillable')
 
       expect(native.isClosed()).toBe(killable)
       expect(fixture.store.getRetained('unkillable')!.status).not.toBe('idle')
       const next = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-next', { message: 'go on' }) })
-      expect(next.status, await next.clone().text()).toBe(409)
+      expect({ status: next.status, body: await json(next) }).toMatchObject({
+        status: 409, body: { error: { type: killable ? 'invalid_state' : 'unknown_session' } },
+      })
       expect(backend.natives).toHaveLength(1)
       expect(native.prompts).toEqual(['first'])
     } finally {
