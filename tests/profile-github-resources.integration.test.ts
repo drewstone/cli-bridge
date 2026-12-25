@@ -1,17 +1,29 @@
-import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
 
 /**
  * A profile that names its skill and a mounted file by GitHub reference runs on the Bridge's local claude-code
  * path. Before this, materialization refused it ("github refs need async pre-resolution") and no such profile
- * could start. The references are pinned to a public commit of this repository and fetched from GitHub for real.
+ * could start. A stand-in for GitHub answers the pinned addresses: the real one refused with 503 four times in a
+ * row on 25 Dec 2026 and held a release that had nothing to do with it.
  */
 const COMMIT = '0339d41af94006ceb268448e5710f34c7f4114df'
 const SKILL_SHA256 = '7c505520ad7cc77e78c79d0488f19302ee7738270ca378bb3b253ce092b34131'
 const LICENSE_SHA256 = '4abfe54224d08e40622887bcccca0ff3a648bed7e2f8879b3184876cfecbf29b'
+
+/** GitHub's answer for these files of this repository at COMMIT, and 404 for any other address. */
+const FILES = ['tests/fixtures/profile-authoring-SKILL.md', 'LICENSE']
+const real = globalThis.fetch
+const github404OrFile: typeof fetch = async (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : String(input))
+  if (url.hostname === '127.0.0.1') return await real(input, init)
+  const path = FILES.find((file) => url.href === `https://raw.githubusercontent.com/drewstone/cli-bridge/${COMMIT}/${file}`)
+  return path === undefined ? new Response('404: Not Found', { status: 404 }) : new Response(await readFile(path))
+}
+afterEach(() => { vi.unstubAllGlobals() })
 
 /** A stand-in `claude`: it records in its cwd that it started, then answers with the sha256 of each mounted file in its cwd. */
 const harness = String.raw`#!/usr/bin/env node
@@ -39,6 +51,7 @@ it.each([
   ['without an execution timeout', '0'],
   ['with an execution timeout', '600000'],
 ])('a profile with commit-pinned GitHub resources mounts their exact bytes, and an unreadable one fails before the harness starts, %s', async (_label, timeoutMs) => {
+  vi.stubGlobal('fetch', github404OrFile)
   const root = await mkdtemp(join(tmpdir(), 'profile-github-resources-'))
   const binary = join(root, 'claude')
   await writeFile(binary, harness)
