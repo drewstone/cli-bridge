@@ -110,7 +110,8 @@ export class RetainedSessionService {
     }
     this.lanes = new TurnLanes(maxDepth, timeoutMs)
 
-    this.state = new RetainedSessionState(this.store, this.runs)
+    const resumesById = (name: string): boolean => (this.registry.byName(name) as Partial<NativeSessionBackend> | null)?.nativeResume === true
+    this.state = new RetainedSessionState(this.store, this.runs, resumesById)
     this.interactions = new RetainedInteractions(this.store, this.runs)
     this.contextTransfers = new RetainedContextTransfers(
       this.store,

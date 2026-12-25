@@ -422,7 +422,7 @@ export class RetainedNativeContinuation {
         runId: continuationRunId(request.operationId),
       }, error)
     }
-    if (!this.runs.nativeSession(sessionId)) {
+    if (!this.runs.nativeSession(sessionId) && !this.state.reopens(retained)) {
       return this.unknownSession(request, 'native session was lost across bridge restart')
     }
     return null

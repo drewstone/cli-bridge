@@ -318,7 +318,8 @@ export class RetainedTurnRunner {
         'active_run',
       )
     }
-    if (!existingControl && (retained.turns > 0 || retained.status === 'running' || retained.status === 'unknown')) {
+    const reopening = !existingControl && this.state.reopens(retained)
+    if (!existingControl && !reopening && (retained.turns > 0 || retained.status === 'running' || retained.status === 'unknown')) {
       this.store.updateRetained(id, { status: 'unknown' })
       throw new RetainedSessionError(
         `native session ${JSON.stringify(id)} was lost across bridge restart; its continuation is unknown`,
@@ -525,6 +526,7 @@ export class RetainedTurnRunner {
             environmentId,
             run,
             native: settledNative,
+            resumesById: backend.nativeResume === true,
           }),
         )
         .catch((error) => {
@@ -554,6 +556,7 @@ export class RetainedTurnRunner {
         run,
         error,
         nativeOwnedByRun,
+        reopening,
         priorTurns: retained.turns,
         priorRunId: retained.runId,
       })
@@ -890,6 +893,8 @@ async function verifyLiveBoundary(
 ): Promise<void> {
   if (!control) {
     if (binding?.named) throw staleBoundaryExpectation(binding.durable)
+    // A session with no runner is reopened where its last run left it, which is the durable boundary.
+    if (binding) onBoundaryVerified?.(binding.durable)
     return
   }
   const inspected = await control.run.inspectNativeControl(control.session, async (native) => {

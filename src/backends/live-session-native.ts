@@ -353,6 +353,8 @@ export class LiveNativeSession implements NativeSession {
   private endedTurns = 0
   /** A turn was sent and the agent has not ended it, so what its session holds is not known. */
   private turnOpen = false
+  /** The agent said or did something in this session: its store then holds the turn that asked for it. */
+  private answered = false
   /** The newest native message id a turn reported (OpenCode's), its context boundary. */
   private nativeMessageId: string | null = null
   /** Claude's stream as the Bridge reads it beside the driver, which drops what Claude writes between turns. */
@@ -397,6 +399,7 @@ export class LiveNativeSession implements NativeSession {
   private get reportsSteers(): boolean { return this.launch.kind === 'opencode-http' }
   isClosed(): boolean { return this.life.closed }
   lastTurnEnded(): boolean { return this.revision() !== null }
+  hasHistory(): boolean { return this.answered && !!this.live?.nativeSessionId }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
 
@@ -506,6 +509,7 @@ export class LiveNativeSession implements NativeSession {
             continue
           }
           if (event.kind === 'stop') { stop = event; continue }
+          this.answered = true
           yield { type: LIVE_WIRE_EVENT, event }
         }
         this.turnOpen = false
