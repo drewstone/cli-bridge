@@ -14,6 +14,7 @@ function nativeReplaying(frames: Record<string, unknown>[]): LiveNativeSession {
   return Object.create(LiveNativeSession.prototype, {
     launch: { value: { kind: 'codex-app-server' } },
     captureTurn: { value: undefined },
+    madeByChild: { value: () => false },
     turn: { value: async function* () { yield* frames } },
   }) as LiveNativeSession
 }
@@ -30,7 +31,6 @@ async function turnEvents(frames: Record<string, unknown>[]): Promise<StreamEven
     interactions: {} as NativeTurnInput['interactions'],
     interactionPolicy: 'unattended-allow',
     answerInteraction: async () => {},
-    onProviderSessionId: () => {},
   } satisfies NativeTurnInput
   const events: StreamEvent[] = []
   for await (const { event } of canonicalTurn(input)) events.push(event)

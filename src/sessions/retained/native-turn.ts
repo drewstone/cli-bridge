@@ -31,10 +31,11 @@ import {
   type PiResponseIdentity,
   type PiUsageReceipt,
 } from '../../backends/pi.js'
+import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
 import type { Run } from '../../runs/registry.js'
 import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
-import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
+import { LIVE_CHILD_TASK, LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
@@ -63,8 +64,6 @@ export interface NativeTurnInput {
     request: InteractionRequest
     nativeId: string
   }, decision: 'allow' | 'deny') => Promise<void>
-  /** The provider disclosed its own session id; record it before continuing. */
-  onProviderSessionId: (providerSessionId: string) => void
 }
 
 type DeferAnswer = (answer: Promise<void>) => void
@@ -77,6 +76,9 @@ type DeferAnswer = (answer: Promise<void>) => void
 export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ event: StreamEvent }> {
   const { native, run, prompt, backendName } = input
   yield { event: { type: 'status', status: 'started' } }
+  // The runner's own name for this session, by which a person or another client can resume it.
+  const nativeSessionId = native instanceof LiveNativeSession ? native.providerSessionId() : null
+  if (nativeSessionId) yield { event: { type: 'session.updated', sessionId: boundedRuntimeId(nativeSessionId), time: { updated: Date.now() } } }
   const answers: Promise<void>[] = []
   const deferAnswer: DeferAnswer = answer => {
     // A response can fail while the stream is paused at a yield. Observe it now,
@@ -189,7 +191,8 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
  * starts when the other kind or a tool call comes between; a tool call is one tool part. The settle frame
- * carries the turn's usage. A steer's receipt stays raw.
+ * carries the turn's usage. A subagent's update is a `child-task` event; its own tool calls and a steer's receipt
+ * stay raw.
  */
 function liveStep(
   input: NativeTurnInput,
@@ -219,6 +222,11 @@ function liveStep(
       }
       return [...out, settledStatus(failure)]
     }
+    if (type === LIVE_CHILD_TASK) {
+      const { childId, parentChildId, sourceEventId, ...update } = frame.task as ChildTaskUpdate
+      return [{ ...update, childId: boundedRuntimeId(childId), ...(parentChildId ? { parentChildId: boundedRuntimeId(parentChildId) } : {}),
+        runner: input.backendName, sourceEventId: boundedRuntimeId(sourceEventId) }]
+    }
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}
     const kind = String(event.kind ?? '')
@@ -231,7 +239,7 @@ function liveStep(
     }
     if (kind === 'tool') {
       const id = stringValue(event.id)
-      if (!id) return null
+      if (!id || native.madeByChild(id)) return null
       open = null
       const known = tools.get(id) ?? { name: stringValue(event.name) ?? 'tool', args: {} }
       const args = recordValue(event.input) ?? known.args
