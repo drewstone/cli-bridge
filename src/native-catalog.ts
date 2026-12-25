@@ -13,6 +13,11 @@ import { openCodeDataHome } from './lib/opencode-native-auth.js'
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
 export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
 export type CodexCatalogReader = (options: { model: string; cwd: string; env: NodeJS.ProcessEnv; flags: readonly string[]; signal?: AbortSignal }) => Promise<NativeModelFacts>
+/**
+ * How long a turn waits for one read of the runner's own login. A read that runs out of time reads as no subscription, so a
+ * turn on a busy host was refused with 403 after 10 s (release check, load 80, 2026-12-25). Listings keep the shorter limit.
+ */
+const ADMIT_READ_MS = 30_000
 const probeTimeout = (error: unknown): error is BackendError => error instanceof BackendError && error.code === 'timeout' && error.providerDispatch === 'not_started'
 const unknown = (fix?: string): NativeModelFacts => ({ provider: null, status: 'unknown', authMode: 'unknown', source: 'native_status', ...(fix ? { fix } : {}) })
 /** `Name: message` for a probe failure and its causes; probe errors carry no native output. */
@@ -41,7 +46,8 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
             return probe()
           }
         }
-        return (await detectLocalSeats({ config, harnesses: [descriptor[1]], provider: row.provider ?? undefined, model: nativeModel(row.id), env: sourceEnv, flags: flags ?? (row.backend === 'claude-code' ? CLAUDE_SETTING_SOURCE_FLAGS : []), cwd, signal }))[0]!
+        return (await detectLocalSeats({ config, harnesses: [descriptor[1]], provider: row.provider ?? undefined, model: nativeModel(row.id), env: sourceEnv, flags: flags ?? (row.backend === 'claude-code' ? CLAUDE_SETTING_SOURCE_FLAGS : []), cwd, signal,
+          ...(purpose === 'admit' ? { timeoutMs: ADMIT_READ_MS } : {}) }))[0]!
       })().catch((error: unknown) => {
         signal?.throwIfAborted()
         if (purpose === 'admit' && row.backend === 'codex' && probeTimeout(error)) throw error
@@ -102,7 +108,7 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
           if (!hasNativeOpenCodeScopedConfig(invocation.env.OPENCODE_CONFIG_CONTENT, protectedProvider, model))
             return refuse(facts, 'OpenCode must pin both primary and auxiliary work to the exact admitted model.')
           const effective = await probeNativeStatus(config.opencodeBin, ['debug', 'config', '--pure'], {
-            cwd: invocation.cwd, env: { ...invocation.env, OPENCODE_DB: ':memory:' }, timeoutMs: 10_000, signal,
+            cwd: invocation.cwd, env: { ...invocation.env, OPENCODE_DB: ':memory:' }, timeoutMs: ADMIT_READ_MS, signal,
           })
           if (signal.aborted)
             throw new BackendError('The caller cancelled OpenCode route admission.', 'aborted', signal.reason, { providerDispatch: 'not_started' })
