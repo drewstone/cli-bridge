@@ -10,8 +10,6 @@ import type { NativeSession } from '../../backends/types.js'
 
 /** A runner that keeps dying is not helped by starting it again. */
 const MAX_RESTARTS = 3
-/** The turn can fail just before the process is seen to end. */
-const EXIT_WAIT_MS = 2_000
 
 export const RESTARTED_RUNNER_PROMPT = 'Your process stopped unexpectedly while you were working and has been started '
   + 'again. This conversation is complete up to that point, but your last step may have been cut off: check what it did '
@@ -33,19 +31,23 @@ export async function* turnAcrossRestarts(input: {
   for (let restarts = 0; ; restarts++) {
     // The runner answered, so its store holds the message this turn asked, and starting it again got further.
     let progressed = false
-    let failure: TurnEvent | null = null
+    let failure: Extract<StreamEvent, { type: 'status' }> | null = null
+    let thrown: { error: unknown } | null = null
     try {
       for await (const item of input.turn(runner, restarts > 0)) {
         const { event } = item
-        if (event.type === 'status' && event.status === 'failed') { failure = item; continue }
+        if (event.type === 'status' && event.status === 'failed') { failure = event; continue }
         if (event.type === 'status' && event.status === 'started' && restarts > 0) continue
         progressed ||= event.type === 'message.part.updated'
         yield item
       }
-      if (failure) yield failure
-      return
     } catch (error) {
-      if (progressed && restarts < MAX_RESTARTS && input.resumesById && await exited(runner, input.signal)) {
+      thrown = { error }
+    }
+    if (!thrown && !failure) return
+    if (await exited(runner, input.signal)) {
+      const resumable = input.resumesById && runner.hasHistory?.() === true
+      if (resumable && progressed && restarts < MAX_RESTARTS) {
         try {
           runner = await input.restart(runner)
           yield { event: { type: 'warning', code: 'runner_restarted',
@@ -55,20 +57,27 @@ export async function* turnAcrossRestarts(input: {
           console.error('[cli-bridge] a runner that stopped inside a turn could not be started again:', cause)
         }
       }
-      if (failure && !input.signal.aborted) yield failure
-      throw error
+      const reason = thrown?.error instanceof Error ? thrown.error.message : failure?.detail ?? 'no reason given'
+      const explained = resumable
+        ? `The agent stopped unexpectedly (${reason}). Its conversation is kept: send a message and it carries on. Its last step may not have finished.`
+        : runner.hasHistory?.() === false ? `The agent stopped before it did anything (${reason}). Send the message again.` : reason
+      if (failure) failure = { ...failure, detail: explained }
+      if (thrown?.error instanceof Error) thrown.error.message = explained
     }
+    if (failure && !input.signal.aborted) yield { event: failure }
+    if (thrown) throw thrown.error
+    return
   }
 }
 
-/** The process is gone, nobody asked it to stop, and its own store holds the session. */
+/** The process is gone and nobody asked it to stop. A turn can fail just before its process is seen to end. */
 async function exited(runner: NativeSession, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted || runner.hasHistory?.() !== true || runner.lastTurnEnded?.() === true) return false
-  if (!runner.isClosed()) {
+  if (!runner.isClosed() && !signal.aborted) {
     let timer: NodeJS.Timeout | undefined
     let unsubscribe = (): void => {}
     await new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, EXIT_WAIT_MS)
+      // A runner that ended the turn itself, as at a usage limit, normally lives on.
+      timer = setTimeout(resolve, runner.lastTurnEnded?.() === true ? 500 : 2_000)
       unsubscribe = runner.onClose(() => resolve())
     })
     clearTimeout(timer)

@@ -53,8 +53,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   setTimeout(() => {
     if (text === 'hold') return
     if (text === 'exit') return process.exit(1)
-    if (text === 'die' || heard.includes('die always')) {
+    if (text.startsWith('die') || heard.includes('die always')) {
       send({ method: 'item/agentMessage/delta', params: { threadId, turnId: turn.id, itemId: 'message-' + turns, delta: 'HALF ' + process.pid } })
+      if (text === 'die reporting it') send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { message: 'The CLI exited with code 137' } } } })
       return setTimeout(() => process.kill(process.pid, 'SIGKILL'), 50)
     }
     if (text === 'limit') return send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { message: ${JSON.stringify(LIMIT)} } } } })
@@ -244,38 +245,41 @@ const texts = (events: string): { id: string; text: string }[] => [...events.mat
   return event?.type === 'message.part.updated' && event.part?.type === 'text' ? [event.part] : []
 })
 
-it.each([{ name: 'the first turn', before: [] }, { name: 'a later turn', before: ['remember heron'] }])(
-  'finishes $name in a new process when the runner is killed while it answers', async ({ before }) => {
-    const id = `die-${before.length}`
-    await open(id)
-    for (const message of before) await turn(id, 'before', message)
-    expect((await post(id, 'killed', 'die')).status).toBe(202)
-    // Follow the live run until the runner has begun to answer.
-    const live = (await call(`/v1/runs/${id}-killed/events`)).body!.pipeThrough(new TextDecoderStream())
-    let seen = ''
-    for await (const chunk of live) if ((seen += chunk).includes('HALF')) break
-    // A message that arrives while the runner is starting again waits its turn; it does not lose the session.
-    await new Promise((resolve) => setTimeout(resolve, 150))
-    const early = await post(id, 'early', 'and this')
-    expect(early.status, await early.clone().text()).toBe(409)
-    expect(await early.text()).toContain('active_run')
+it.each([
+  { name: 'the first turn', message: 'die', before: [] },
+  { name: 'a later turn', message: 'die', before: ['remember heron'] },
+  { name: 'a turn whose failure was reported first', message: 'die reporting it', before: ['remember heron', 'and swan'] },
+])('finishes $name in a new process when the runner is killed while it answers', async ({ message: dying, before }) => {
+  const id = `die-${before.length}`
+  await open(id)
+  for (const message of before) await turn(id, `before-${message.length}`, message)
+  expect((await post(id, 'killed', dying)).status).toBe(202)
+  // Follow the live run until the runner has begun to answer.
+  const live = (await call(`/v1/runs/${id}-killed/events`)).body!.pipeThrough(new TextDecoderStream())
+  let seen = ''
+  for await (const chunk of live) if ((seen += chunk).includes('HALF')) break
+  // A message that arrives while the runner is starting again waits its turn; it does not lose the session.
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const early = await post(id, 'early', 'and this')
+  expect(early.status, await early.clone().text()).toBe(409)
+  expect(await early.text()).toContain('active_run')
 
-    const killed = await ended(`${id}-killed`)
-    expect(killed.status, killed.events).toBe('done')
-    expect(killed.events).toContain('runner_restarted')
-    const said = texts(killed.events)
-    const half = said.find(({ text }) => text.startsWith('HALF'))!
-    const rest = said.find(({ text }) => text.includes('HEARD'))!
-    expect(rest.text).toContain(`HEARD ${[...before, 'die', 'Your process stopped unexpectedly'].join(' | ')}`)
-    expect(rest.text).not.toContain(`PID ${half.text.slice(5)} `)
-    // The rest of the answer is its own part: it does not replace what the user already read.
-    expect(rest.id).not.toBe(half.id)
-    expect(await session(id)).toMatchObject({ status: 'idle', turns: before.length + 1, context_boundary: { runId: `${id}-killed` } })
+  const killed = await ended(`${id}-killed`)
+  expect(killed.status, killed.events).toBe('done')
+  expect(killed.events).toContain('runner_restarted')
+  const said = texts(killed.events)
+  const half = said.find(({ text }) => text.startsWith('HALF'))!
+  const rest = said.find(({ text }) => text.includes('HEARD'))!
+  expect(rest.text).toContain(`HEARD ${[...before, dying, 'Your process stopped unexpectedly'].join(' | ')}`)
+  expect(rest.text).not.toContain(`PID ${half.text.slice(5)} `)
+  // The rest of the answer is its own part: it does not replace what the user already read.
+  expect(rest.id).not.toBe(half.id)
+  expect(await session(id)).toMatchObject({ status: 'idle', turns: before.length + 1, context_boundary: { runId: `${id}-killed` } })
 
-    const next = await turn(id, 'next', 'what did I say?')
-    expect(next.status, next.events).toBe('done')
-    expect(runnerPid(next.events)).toBe(Number(/PID (\d+)/u.exec(rest.text)![1]))
-  }, 60_000)
+  const next = await turn(id, 'next', 'what did I say?')
+  expect(next.status, next.events).toBe('done')
+  expect(runnerPid(next.events)).toBe(Number(/PID (\d+)/u.exec(rest.text)![1]))
+}, 60_000)
 
 it('gives a turn up after three new processes died in it, and keeps the session', async () => {
   const id = 'die-always'
@@ -284,6 +288,7 @@ it('gives a turn up after three new processes died in it, and keeps the session'
   expect(failed.status, failed.events).toBe('error')
   expect(new Set(texts(failed.events).map(({ text }) => text)).size).toBe(4)
   expect(failed.events.match(/"status":"failed"/gu)).toHaveLength(1)
+  expect(failed.events).toContain('Its conversation is kept: send a message and it carries on.')
   expect(await session(id)).toMatchObject({ status: 'idle', turns: 1, context_boundary: { runId: `${id}-failed` } })
 }, 60_000)
 
