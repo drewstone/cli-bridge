@@ -266,12 +266,14 @@ it.each([
   const live = (await call(`/v1/runs/${id}-killed/events`)).body!.pipeThrough(new TextDecoderStream())
   let seen = ''
   for await (const chunk of live) if ((seen += chunk).includes('HALF')) break
-  // A message that arrives while the runner is starting again waits its turn; it does not lose the session.
-  await new Promise((resolve) => setTimeout(resolve, 150))
-  const early = await post(id, 'early', 'and this')
-  expect(early.status, await early.clone().text()).toBe(409)
-  expect(await early.text()).toContain('active_run')
+  // A message that arrives while the runner is starting again waits for it; it does not lose the session. Once the
+  // runner is back the message is refused as early, or runs after the turn when that ended first.
+  const early = post(id, 'early', 'and this')
+  expect(await Promise.race([early, new Promise((resolve) => setTimeout(resolve, 500, 'waiting'))])).toBe('waiting')
   await rm(keepStarting)
+  const answer = await early
+  const ranAfter = answer.status === 202
+  if (!ranAfter) expect([answer.status, await answer.text()]).toEqual([409, expect.stringContaining('active_run')])
 
   const killed = await ended(`${id}-killed`)
   expect(killed.status, killed.events).toBe('done')
@@ -283,7 +285,9 @@ it.each([
   expect(rest.text).not.toContain(`PID ${half.text.slice(5)} `)
   // The rest of the answer is its own part: it does not replace what the user already read.
   expect(rest.id).not.toBe(half.id)
-  expect(await session(id)).toMatchObject({ status: 'idle', turns: before.length + 1, context_boundary: { runId: `${id}-killed` } })
+  if (ranAfter) expect((await ended(`${id}-early`)).status).toBe('done')
+  expect(await session(id)).toMatchObject({ status: 'idle', turns: before.length + (ranAfter ? 2 : 1),
+    context_boundary: { runId: `${id}-${ranAfter ? 'early' : 'killed'}` } })
 
   const next = await turn(id, 'next', 'what did I say?')
   expect(next.status, next.events).toBe('done')
