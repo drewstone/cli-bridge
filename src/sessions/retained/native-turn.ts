@@ -258,7 +258,8 @@ function liveStep(
         const interaction = boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
         if (interaction) {
           const admitted = admitInteraction(input, interaction, deferAnswer)
-          const plan = form.kind === 'plan' ? durablePlanFromNative(recordValue(payload.plan) ?? null) : null
+          const plan = form.kind !== 'plan' ? null : durablePlanFromNative(recordValue(payload.plan) ?? {
+            id: boundedRuntimeId(`${run.id}:plan:${nativeId}`), revision: 1, body: form.body, submittedAt: new Date().toISOString() })
           return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
         }
       }

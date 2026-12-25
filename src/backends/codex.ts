@@ -129,6 +129,7 @@ export class CodexBackend implements NativeSessionBackend {
   /** An isolated session's CODEX_HOME, with its thread store, is stateDir/sha256(session id) (`nativeHome`). */
   readonly nativeStatePerSession = 'isolated'
   readonly nativeResume = true
+  readonly nativePlanMode = true
   readonly nativeImageInput = true
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
@@ -249,9 +250,8 @@ export class CodexBackend implements NativeSessionBackend {
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
     // The session's wire and interactions from the row; Codex lowers an agent profile itself (provisionProfileWorkspace).
-    // Permission alone: Codex asks a question only in plan mode, and plan turns (its row's plan cell, the `turn/start`
-    // collaboration mode) are not served on the shared driver yet, so a plan turn is refused (turn-options.ts).
-    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW, ['permission']), profile: genericCliBridgeCapabilities(this.name).profile }
+    // Codex asks a question only in plan mode, and its plan turn ends in a plan the session asks the caller to decide.
+    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW, ['permission', 'question', 'plan']), profile: genericCliBridgeCapabilities(this.name).profile }
   }
 
   /**
