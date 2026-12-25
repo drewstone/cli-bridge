@@ -84,6 +84,8 @@ A turn the runner ended with an error, such as a usage limit, leaves its process
 The run stays `error`, and the bridge records the boundary it observed for that run, so the next turn continues the session with its memory.
 When the runner exits or is stopped inside a turn, or the turn is cancelled, the bridge ends its process and records where the run left the session.
 Claude Code and Codex keep their own history on disk, so the next turn starts a new process that reopens the session by id, with its memory and with the interrupted turn as far as it got.
+When the runner dies inside a turn it had begun to answer, the bridge starts it again at once and asks it to check its last step and carry on (`src/sessions/retained/runner-restart.ts`).
+The run goes on under the same id, with a `runner_restarted` warning event, up to three times in one turn; a turn that still ends that way fails, and the next turn reopens the session where it was left.
 The cancelled run stays `cancelled`; its session is `idle`.
 The new process starts only once the old one and everything it started are proven gone, so one session never has two.
 The policy that answers its prompts is resolved again for each turn, so a session without `unattended-allow` does not gain it by being reopened.
