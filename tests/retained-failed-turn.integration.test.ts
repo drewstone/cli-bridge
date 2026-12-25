@@ -213,6 +213,16 @@ it.each([
   } },
   { how: 'is killed between turns', heard: ['remember heron'], lose: async (_id: string, pid: number) => { process.kill(pid, 'SIGKILL') } },
   { how: 'ends with its Bridge', heard: ['remember heron'], lose: async () => { await bridge.close(); await start() } },
+  { how: 'ends with its Bridge during a turn', heard: ['remember heron', 'hold'], lose: async (id: string) => {
+    expect((await post(id, 'held', 'hold')).status).toBe(202)
+    await vi.waitFor(async () => {
+      const [thread] = await threadFiles(id)
+      expect(thread && await readFile(thread, 'utf8')).toContain('"hold"')
+    }, { timeout: 10_000, interval: 25 })
+    await bridge.close().then(() => console.log('PROBE closed'), (error: unknown) => console.log('PROBE close failed', error))
+    await start()
+    console.log('PROBE session', JSON.stringify(await session(id)))
+  } },
   { how: 'is stopped by a cancel during a turn', heard: ['remember heron', 'hold'], lose: async (id: string) => await cancelHeld(id) },
 ])('reopens the same thread in a new process after the runner $how', async ({ how, heard, lose }) => {
   const id = `reopen-${how.replaceAll(' ', '-')}`
