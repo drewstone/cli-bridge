@@ -8,10 +8,10 @@
  * prior state only when nothing was started.
  */
 
-import type { NativeSession } from '../../backends/types.js'
+import { BackendError, type NativeSession } from '../../backends/types.js'
 import type { Run } from '../../runs/registry.js'
 import type { SessionStore } from '../store.js'
-import { endedTurnBoundary } from './context-boundary.js'
+import { endedTurnBoundary, exitedBoundary } from './context-boundary.js'
 import { RetainedSessionError } from './types.js'
 
 export async function commitCompletedTurn(input: {
@@ -24,6 +24,8 @@ export async function commitCompletedTurn(input: {
   environmentId: string
   run: Run
   native: NativeSession
+  /** The backend's runner continues a session by id in a new process. */
+  resumesById: boolean
 }): Promise<void> {
   const { store, sessionId, runId, requestDigest, run, native } = input
   const snapshot = run.snapshot()
@@ -47,6 +49,15 @@ export async function commitCompletedTurn(input: {
     continues ||= observed.runId === runId
     if (continues) boundary = observed
   }
+  // The runner exited or was stopped inside the turn. Once its process is gone, its own store holds the session as
+  // far as it got, and the next turn reopens it there (RetainedSessionState.reopens).
+  const reopens = !continues && snapshot.status === 'error' && input.resumesById && native.hasHistory?.() === true
+  if (reopens) {
+    await native.close()
+    continues = true
+    boundary = exitedBoundary({ runId, sessionId, provider: input.provider, environmentId: input.environmentId,
+      executionId: snapshot.executionId ?? runId, requestDigest: snapshot.requestDigest }, native.providerSessionId()!)
+  }
   // Boundary observation is asynchronous. Re-read immediately before
   // the synchronous SQLite update so a close that won during that wait
   // remains terminal instead of being resurrected as idle.
@@ -54,7 +65,7 @@ export async function commitCompletedTurn(input: {
   if (!latest || latest.runId !== runId) return
   store.updateRetained(sessionId, {
     status:
-      latest.status === 'running'
+      latest.status === 'running' || (reopens && latest.status === 'unknown')
         ? snapshot.status === 'cancelled'
           ? 'cancelled'
           : continues
@@ -84,6 +95,8 @@ export async function recoverFailedTurnAdmission(input: {
   error: unknown
   /** True once this run owned a native child, so a leftover process may exist. */
   nativeOwnedByRun: boolean
+  /** The turn was to reopen a session whose runner is gone; a runner that refuses its id has lost it for good. */
+  reopening: boolean
   priorTurns: number
   /**
    * The session's runId before this admission overwrote it. When nothing was
@@ -119,7 +132,7 @@ export async function recoverFailedTurnAdmission(input: {
             ? 'unknown'
             : snapshot.status === 'cancelled'
               ? 'cancelled'
-              : input.nativeOwnedByRun
+              : input.nativeOwnedByRun || (input.reopening && input.error instanceof BackendError && input.error.code === 'upstream')
                 ? 'unknown'
                 : input.priorTurns > 0
                   ? 'idle'
