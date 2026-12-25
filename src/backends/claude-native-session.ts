@@ -11,32 +11,40 @@ import {
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
 import { readFile } from 'node:fs/promises'
-import type { NativeSession, NativeTurnOptions } from './types.js'
-import { claudePermissionDecision } from './claude-interactions.js'
-import { BackendError } from './types.js'
+import type { InteractionPolicy, NativeSession, NativeTurnOptions } from './types.js'
+import { CLAUDE_QUESTION_TOOL, claudePermissionDecision } from './claude-interactions.js'
+import { BackendError, policyAllows } from './types.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made line ending a turn; Claude never prints this type. */
 export const CLAUDE_TURN_SETTLED = 'turn_settled'
 /**
- * Default longest time a turn stays open after Claude's `result` for the background tasks (`run_in_background`)
- * the turn started. When such a task ends Claude starts a turn on its own; held open, that turn is part of the
- * caller's turn instead of output nobody reads that moves the session past the boundary the caller recorded.
+ * Bridge-made line, `{ toolUseId, taskType, elapsedMs }`: Claude is idle and only the named background task keeps the
+ * turn open. Written when that begins and every `BACKGROUND_WAIT_EVERY_MS` while it lasts, so a caller can tell a
+ * turn that waits from a runner that stopped answering, and knows that a steer is read at once.
  */
-export const CLAUDE_BACKGROUND_HOLD_MS = 30 * 60_000
+export const CLAUDE_BACKGROUND_WAIT = 'background_wait'
+/** Braid asks about a stream after 45 s without an event. */
+const BACKGROUND_WAIT_EVERY_MS = 15_000
 /** After the last held task ends, how long Claude has to start its own turn before the held turn settles. */
 const SELF_START_GRACE_MS = 10_000
 const INTERRUPT_GRACE_MS = 1_000
 const CLOSE_GRACE_MS = 5_000
-/** Claude's answer to a permission request that arrives while no caller turn can carry it. */
+/** Claude's answer to a permission request that arrives while no caller turn can carry it and no policy allows it. */
 const OUTSIDE_TURN_DENIAL = 'No one can answer this permission request: the request arrived outside a turn, so it was denied.'
-const TERMINAL_TASK_STATUS = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled'])
+/** How a task ends, and whether Claude then starts a turn of its own to read that: not for one it stopped itself. */
+const TASK_END_STARTS_TURN: ReadonlyMap<string, boolean> = new Map([
+  ['completed', true], ['failed', true], ['killed', false], ['stopped', false], ['cancelled', false],
+])
 
 interface Waiter<T> {
   resolve: (value: T) => void
   reject: (error: Error) => void
 }
+
+/** `runId` is Claude's own id for the task, which its later lines about the ended task name (`origin.runId`). */
+interface HeldTask { toolUseId: string | null; taskType: string | null; runId: string | null; startedAt: number }
 
 export class ClaudeNativeSession implements NativeSession {
   private readonly life: NativeChild
@@ -62,14 +70,23 @@ export class ClaudeNativeSession implements NativeSession {
   private turnEnded = false
   /** Claude said something in this session: its transcript then holds the turn that asked for it. */
   private answered = false
-  /** Background tasks the active turn started that have not ended. */
-  private readonly heldTasks = new Set<string>()
-  /** Claude is idle after a `result` the turn did not settle on because `heldTasks` still run. */
+  /**
+   * Background tasks (`run_in_background`) the active turn started that have not ended, by `task_id`. When one ends
+   * Claude starts a turn on its own; held open, that turn is part of the caller's turn instead of output nobody
+   * reads that moves the session past the boundary the caller recorded.
+   */
+  private readonly heldTasks = new Map<string, HeldTask>()
+  /** `runId` of each held task that ended and that Claude has not read yet: it still starts a turn for each. */
+  private readonly unreadEnds = new Set<string>()
+  /** Claude is idle after a `result` the turn did not settle on because of `heldTasks` or `unreadEnds`. */
   private holding = false
-  /** The hold cap passed: the next idle point settles the turn whatever still runs. */
+  /** The operator's hold limit passed: the next idle point settles the turn whatever still runs. */
   private holdExpired = false
   private holdTimer: ReturnType<typeof setTimeout> | undefined
+  private waitTimer: ReturnType<typeof setTimeout> | undefined
   private graceTimer: ReturnType<typeof setTimeout> | undefined
+  /** Who answers a prompt outside a turn: the policy of the turn that ran last. */
+  private interactionPolicy: InteractionPolicy = 'interactive'
 
   constructor(
     spawned: Awaited<ReturnType<Spawner>>,
@@ -78,7 +95,8 @@ export class ClaudeNativeSession implements NativeSession {
     private readonly ackTimeoutMs: number,
     cleanup: () => void | Promise<void>,
     readonly outputSchemaDigest?: string,
-    private readonly backgroundHoldMs = CLAUDE_BACKGROUND_HOLD_MS,
+    /** The operator's longest hold for background tasks; absent, a turn stays open as long as they run. */
+    private readonly backgroundHoldMs?: number,
   ) {
     this.life = new NativeChild(spawned, {
       names: { process: 'claude', session: 'claude native session' },
@@ -113,6 +131,7 @@ export class ClaudeNativeSession implements NativeSession {
     this.turnCommands = commands
     this.turnSettling = false
     this.turnEnded = false
+    this.interactionPolicy = options.interactionPolicy ?? 'interactive'
     this.endHold()
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -139,10 +158,11 @@ export class ClaudeNativeSession implements NativeSession {
   /**
    * Resolves once Claude has queued the message. When Claude applies it, the
    * turn carries a raw `{ type: 'steer', operationId, state: 'applied' }`.
+   * A turn that just settled takes no more input: that refusal says nothing was sent.
    */
   async steer(prompt: string, operationId?: string): Promise<void> {
     if (this.life.closed || !this.turnCommands || this.turnSettling)
-      throw new BackendError('claude native session has no running turn to steer', 'upstream')
+      throw new BackendError('claude native session has no running turn to steer', 'upstream', undefined, { providerDispatch: 'not_started' })
     const uuid = randomUUID()
     if (operationId) this.steers.set(uuid, operationId)
     this.writeUser(uuid, prompt)
@@ -299,14 +319,18 @@ export class ClaudeNativeSession implements NativeSession {
       const id = record(message.response)?.request_id
       if (typeof id === 'string') this.settle(this.echoes, id, undefined)
     } else if (type === 'control_request' && requestId) {
+      const prompt = { tool: typeof request?.tool_name === 'string' ? request.tool_name : '', input: record(request?.input) ?? {} }
       if (request?.subtype === 'can_use_tool' && this.turnCommands && !this.turnSettling)
-        this.permissions.set(requestId, { tool: typeof request.tool_name === 'string' ? request.tool_name : '', input: record(request.input) ?? {} })
+        this.permissions.set(requestId, prompt)
       else if (request?.subtype === 'can_use_tool') {
         // Claude started a turn of its own (a background task ended after the caller's turn). No caller reads this
-        // request, and Claude would wait on it forever, so it is denied and Claude finishes that turn.
+        // request, and Claude would wait on it forever, so the policy answers it as it does inside a turn, and
+        // without one it is denied and Claude finishes that turn.
         try {
           this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
-            response: { behavior: 'deny', message: OUTSIDE_TURN_DENIAL } } })
+            response: policyAllows(this.interactionPolicy, prompt.tool === CLAUDE_QUESTION_TOOL ? 'question' : 'permission')
+              ? { behavior: 'allow', updatedInput: prompt.input }
+              : { behavior: 'deny', message: OUTSIDE_TURN_DENIAL } } })
         } catch {
           // A closed stdin already ends Claude.
         }
@@ -334,16 +358,19 @@ export class ClaudeNativeSession implements NativeSession {
     const mainMessage = type === 'assistant' && (message.parent_tool_use_id === null || message.parent_tool_use_id === undefined)
     if (mainMessage || (type === 'system' && message.subtype === 'init') || (type === 'command_lifecycle' && state === 'started')) {
       this.holding = false
+      clearTimeout(this.waitTimer)
       this.clearGrace()
     }
     if (type === 'result' && !this.hasUnstarted()) {
-      if (this.heldTasks.size === 0 || this.holdExpired) this.settleTurn()
+      if ((this.heldTasks.size === 0 && this.unreadEnds.size === 0) || this.holdExpired) this.settleTurn()
       else {
         this.holding = true
-        this.holdTimer ??= this.timer(this.backgroundHoldMs, () => {
-          this.holdExpired = true
-          if (this.holding && !this.hasUnstarted()) this.settleTurn()
-        })
+        this.reportWait()
+        if (this.backgroundHoldMs !== undefined)
+          this.holdTimer ??= this.timer(this.backgroundHoldMs, () => {
+            this.holdExpired = true
+            if (this.holding && !this.hasUnstarted()) this.settleTurn()
+          })
       }
     }
     if (this.holding && this.heldTasks.size === 0 && !this.graceTimer)
@@ -357,18 +384,40 @@ export class ClaudeNativeSession implements NativeSession {
    * Holds each background task the turn starts until Claude reports it ended. Claude 2.1.347 reports a background
    * shell or agent as `task_started` with `is_backgrounded`, its end as `task_updated`/`task_notification`, and the
    * live set as `background_tasks_changed`; then, idle, it starts a turn of its own with `system` `init`.
+   *
+   * Claude 2.1.358 starts one turn per ended task and names the task's `run_id` in that turn's `result`, or in the
+   * `user` line when it reads the end between two tool calls of a turn already running (`origin.runId`).
    */
   private trackBackgroundTask(message: Record<string, unknown>): void {
+    const origin = record(message.origin)
+    if (origin?.kind === 'task-notification' && typeof origin.runId === 'string') this.unreadEnds.delete(origin.runId)
     if (message.type !== 'system') return
-    const id = typeof message.task_id === 'string' ? message.task_id : null
-    if (message.subtype === 'task_started' && id && message.is_backgrounded === true) this.heldTasks.add(id)
-    else if (message.subtype === 'task_notification' && id) this.heldTasks.delete(id)
-    else if (message.subtype === 'task_updated' && id && TERMINAL_TASK_STATUS.has(String(record(message.patch)?.status)))
-      this.heldTasks.delete(id)
-    else if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
+    const text = (value: unknown): string | null => typeof value === 'string' && value ? value : null
+    const id = text(message.task_id)
+    if (message.subtype === 'task_started' && id && message.is_backgrounded === true)
+      this.heldTasks.set(id, { toolUseId: text(message.tool_use_id), taskType: text(message.task_type), runId: text(message.run_id), startedAt: Date.now() })
+    else if (message.subtype === 'task_notification' && id) this.taskEnded(id, text(message.status) ?? 'completed')
+    else if (message.subtype === 'task_updated' && id) {
+      const status = text(record(message.patch)?.status)
+      if (status !== null && TASK_END_STARTS_TURN.has(status)) this.taskEnded(id, status)
+    } else if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
       const live = new Set(message.tasks.map((task) => record(task)?.task_id))
-      for (const held of this.heldTasks) if (!live.has(held)) this.heldTasks.delete(held)
+      for (const held of this.heldTasks.keys()) if (!live.has(held)) this.heldTasks.delete(held)
     }
+  }
+
+  private taskEnded(id: string, status: string): void {
+    const runId = this.heldTasks.get(id)?.runId
+    if (this.heldTasks.delete(id) && runId && TASK_END_STARTS_TURN.get(status) !== false) this.unreadEnds.add(runId)
+  }
+
+  /** Says that Claude is idle and the oldest background task keeps the turn open, now and until that changes. */
+  private reportWait(): void {
+    clearTimeout(this.waitTimer)
+    const [task] = this.heldTasks.values()
+    if (!this.holding || !task) return
+    this.enqueue({ type: CLAUDE_BACKGROUND_WAIT, toolUseId: task.toolUseId, taskType: task.taskType, elapsedMs: Date.now() - task.startedAt })
+    this.waitTimer = this.timer(BACKGROUND_WAIT_EVERY_MS, () => this.reportWait())
   }
 
   private hasUnstarted(): boolean {
@@ -396,9 +445,11 @@ export class ClaudeNativeSession implements NativeSession {
 
   private endHold(): void {
     this.clearGrace()
+    clearTimeout(this.waitTimer)
     clearTimeout(this.holdTimer)
     this.holdTimer = undefined
     this.heldTasks.clear()
+    this.unreadEnds.clear()
     this.holding = false
     this.holdExpired = false
   }
