@@ -170,7 +170,10 @@ const server = http.createServer(async (req, res) => {
     const session = sessions.get(decodeURIComponent(match[1]))
     if (!session) return json(res, 404, { name: 'NotFoundError' })
     const rest = match[2] ?? ''
-    if (req.method === 'GET' && rest === '') return json(res, 200, { id: session.id })
+    if (req.method === 'GET' && rest === '') {
+      if (fs.existsSync(path.join(process.cwd(), 'session-read-unavailable'))) return json(res, 503, { error: 'unavailable' })
+      return json(res, 200, { id: session.id, permission: session.rules })
+    }
     if (req.method === 'GET' && rest === '/message') {
       const limit = Number(url.searchParams.get('limit') ?? session.messages.length)
       return json(res, 200, session.messages.slice(-limit).map((m) => ({ info: m.info, parts: m.parts })))

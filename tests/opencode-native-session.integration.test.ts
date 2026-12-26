@@ -222,6 +222,14 @@ for (const variant of [
     expect(planned.text).toBe('Yes')
   }, 60_000)
 
+  it('requires the native session policy before admitting a reviewed prompt', async () => {
+    const { id, cwd } = await session('interactive')
+    await writeFile(join(cwd, 'session-read-unavailable'), '')
+    const result = await settle(await turn(id, 'recall'))
+    expect(result.status).toBe('error')
+    expect((await fixtureLog(cwd)).some(entry => entry.path?.endsWith('/prompt_async'))).toBe(false)
+  }, 60_000)
+
   it('cancels a running turn and stops the server', async () => {
     const { id, cwd } = await session()
     const runId = await turn(id, 'wait 60')
