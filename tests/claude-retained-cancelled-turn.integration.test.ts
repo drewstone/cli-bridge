@@ -171,8 +171,8 @@ describe('retained Claude session: the turn after a cancelled one', () => {
     expect(log(on, 'starts.log')).toHaveLength(1)
   }, 60_000)
 
+  // The shared Claude driver refuses these under every policy; `unattended-allow` joins here with the driver that grants them.
   it.each([
-    { policy: 'unattended-allow', answer: 'allow' },
     { policy: 'unattended-deny', answer: 'deny' },
     { policy: null, answer: 'deny' },
   ])('answers a command of a turn Claude starts by itself in the reopened session with $answer under the session\'s policy $policy', async ({ policy, answer }) => {
