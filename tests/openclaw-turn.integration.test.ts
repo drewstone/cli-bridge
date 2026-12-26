@@ -146,7 +146,7 @@ describe('an OpenClaw turn through the Bridge', () => {
 
   it('merges native tool denials into a private config for the requesting turn', async () => {
     const cwd = await workspace('denials')
-    const turn = await chat(cwd, 'hello', { interaction_policy: 'unattended-allow', agent_profile: readOnly })
+    const turn = await chat(cwd, 'hello', { agent_profile: readOnly })
     expect(turn.status, JSON.stringify(turn.error)).toBe(200)
     const call = (await calls()).find((entry) => entry.workspace === cwd)!
     expect(call.config.tools.deny.toSorted()).toEqual(readOnlyTools)
