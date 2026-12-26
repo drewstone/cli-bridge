@@ -58,6 +58,7 @@ function chunk(delta: Record<string, unknown>, finishReason: string | null = nul
 /** Minimal stdio MCP server exposing one read-only callback tool. */
 const MCP_TRACE_SERVER = `
 import { createInterface } from 'node:readline'
+import { prepareOpencodeHome } from './opencode-prepared-config.js'
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
 createInterface({ input: process.stdin }).on('line', (line) => {
   let m; try { m = JSON.parse(line) } catch { return }
@@ -171,6 +172,7 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
   it.each(cases)('keeps $name profile prompts and tool scope across $mode turns', async ({ name, replace, append, mode }) => {
     const provider = `profile-${name}-${mode}`
     const key = providerConfig(provider, { enabled_providers: [provider], agent: { title: { disable: true } } })
+    await prepareOpencodeHome(BIN, process.env)
     const model = `opencode/${provider}/m`
     const cwd = mkdtempSync(join(scratch, 'retained-'))
     const bridge = await startServer({

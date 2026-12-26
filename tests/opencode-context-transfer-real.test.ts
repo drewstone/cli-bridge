@@ -24,6 +24,7 @@ import { RetainedSessionService, mountRetainedSessions } from '../src/sessions/r
 import { RunRegistry } from '../src/runs/registry.js'
 import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { ensurePrivateDataDirectory } from '../src/runtime/single-instance.js'
+import { prepareOpencodeHome } from './opencode-prepared-config.js'
 
 const frozenProfile: AgentProfile = {
   name: 'native-transfer-conformance', harness: 'opencode',
@@ -136,6 +137,7 @@ describe.skipIf(!enabled)('real OpenCode native context consumer', () => {
         OPENCODE_CONFIG_CONTENT: fixtureConfig(options.env?.OPENCODE_CONFIG_CONTENT, endpoint),
       },
     })
+    await prepareOpencodeHome(bin, { HOME: fixtureHome, XDG_CONFIG_HOME: join(fixtureHome, 'config') })
     const request = nativeRequest(workspace)
     expect(request.plan.kind).toBe('portable-context-transfer-plan')
     expect(JSON.stringify(request)).not.toContain(omittedMarker)

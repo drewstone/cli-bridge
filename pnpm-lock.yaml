@@ -249,6 +249,13 @@ importers:
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
+    optionalDependencies:
+      opencode-darwin-arm64:
+        specifier: 1.19.6
+        version: 1.19.6
+      opencode-linux-x64:
+        specifier: 1.19.6
+        version: 1.19.6
 
 packages:
 
@@ -1328,6 +1335,16 @@ packages:
 
   openapi3-ts@4.6.2:
     resolution: {integrity: sha512-gyyil3DweqhXiEhTqtAs9wwRLfWHmetwhI4kmM5Rn0d6gtmK863Ki7qqbQnp9+Wwlqoe3B1LFWj7kMp5ctE4rQ==}
+
+  opencode-darwin-arm64@1.19.6:
+    resolution: {integrity: sha512-GZjEsOTlr/e8fUF+lsFtTJGNIyHfUZcN9+iN6uXAbsH6t1PJABZrWE+5Lu2raX7g/EUXXCCB9NJ9L0AyMcWkKA==}
+    cpu: [arm64]
+    os: [darwin]
+
+  opencode-linux-x64@1.19.6:
+    resolution: {integrity: sha512-SUQS023u46+2+wMUej1Cm8VSFpHUd2c6cO4m2r7suRaCgrdIjR1iXr7ebl31xb/gHzaYS65xnj1fxRqHpzhU1A==}
+    cpu: [x64]
+    os: [linux]
 
   parseurl@1.3.3:
     resolution: {integrity: sha512-CiyeOxFT/JZyN5m0z9PfXw4SCBJ6Sygz1Dpl0wqjlhDEGGBP1GnsUVEL0p63hoG1fcj3fHynXi9NYO4nWOL+qQ==}
@@ -2503,6 +2520,12 @@ snapshots:
   openapi3-ts@4.6.2:
     dependencies:
       yaml: 2.9.1
+
+  opencode-darwin-arm64@1.19.6:
+    optional: true
+
+  opencode-linux-x64@1.19.6:
+    optional: true
 
   parseurl@1.3.3: {}
 

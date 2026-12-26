@@ -7,8 +7,8 @@
  * user's config directory was bound read-only. This test runs the real binary, real catalog and
  * real jail from a home that has a config directory and no credential.
  *
- * Skipped when the opencode binary or bwrap is unavailable, or when OpenCode confirms no model free now
- * (opencode-free-model.ts); the model is OpenCode's free tier.
+ * It calls OpenCode's live free tier, so it runs only by hand, with CLI_BRIDGE_LIVE_MODEL naming a model that is free
+ * now (`opencode models opencode`), as opencode/opencode/<id>. A release check calls no live model.
  */
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -22,11 +22,10 @@ import { hostRequestJail } from '../src/jail/host-request.js'
 import { createNativeCatalog } from '../src/native-catalog.js'
 import { scopedHostSpawner } from '../src/executors/scoped-host.js'
 import type { Spawner } from '../src/executors/types.js'
-import { liveOpenCodeFreeModel } from './opencode-free-model.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && existsSync('/usr/bin/bwrap') && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
-const MODEL = ENABLED ? await liveOpenCodeFreeModel(BIN) : undefined
+const MODEL = ENABLED ? process.env.CLI_BRIDGE_LIVE_MODEL : undefined
 const cleanups: string[] = []
 afterAll(async () => { for (const dir of cleanups) await rm(dir, { recursive: true, force: true }) })
 
