@@ -706,7 +706,11 @@ and implies `ready=1`; setting `BRIDGE_HEALTH_CACHE_MS=0` disables caching.
 Defaults live in [src/routes/health.ts](src/routes/health.ts).
 
 Both forms report per backend — ready / unavailable / error with detail, or
-`unknown` in liveness only.
+`unknown` in liveness only. A runner that is signed out is an `error`: Claude
+Code and Codex are asked for their login with each readiness read, and any
+runner whose last turn was refused as signed out stays one until a turn works.
+Liveness stays 200 for a signed-out runner; `?ready=1` answers 503 when no
+other is ready.
 
 When host admission is configured, the report carries an `admission` object.
 Read `active` against `live` first:
@@ -1185,9 +1189,8 @@ run and request identity; ordinary completion payloads do not expose host paths.
 New host Codex sessions retain native rollouts and indexes under `BRIDGE_DATA_DIR/codex/<session-id-sha256>`, including sessions created without MCP.
 The existing session execution lease serializes turns using that home.
 The Codex backend serializes selected account preparation and refresh on one bridge process; access-only jailed turns can run concurrently.
-Unconfined ChatGPT turns hold that account lease until their native turn ends because the CLI may refresh during inference.
-A retained session's runner stays alive between turns, so an unconfined retained session holds the lease until it closes and a second one waits for it.
-A `host_configuration: "user"` session takes no lease: it runs on your own Codex home like one more of your terminals, so several run side by side, the way several terminals on one sign-in do.
+An unconfined ChatGPT turn that would outlast the account's access token has it refreshed in that queue first; the turns themselves, and sessions left open, run side by side.
+A `host_configuration: "user"` session skips the queue: it runs on your own Codex home like one more of your terminals.
 Host turns link `auth.json` to that home, so Codex writes a refreshed token to the persistent account file.
 ChatGPT subscription turns in an enforced `fs-jail` receive only their selected account's access credential.
 This subscription isolation requires Linux read confinement using bubblewrap or explicitly selected Landlock with its host prerequisites; the bridge rejects macOS jailed subscription turns.

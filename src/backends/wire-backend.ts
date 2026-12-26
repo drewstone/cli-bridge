@@ -325,6 +325,7 @@ export class WireBackend implements NativeSessionBackend {
       cwd,
       mcpServers: mcp.inline,
       resumeSessionId: session?.internalId || null,
+      resumeMayBeUnsaved: session?.metadata?.first_turn_unfinished === true,
       ...(calls.length > 0 ? { calls } : {}),
       ...(opening.setup ? { setup: opening.setup } : {}),
       ...(opening.controls.length > 0 ? { controls: opening.controls } : {}),

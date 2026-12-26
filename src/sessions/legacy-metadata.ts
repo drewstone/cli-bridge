@@ -49,6 +49,8 @@ export function sanitizeLegacySessionMetadata(value: unknown): Record<string, un
   if (model.success && !containsSecretShapedValue(model.data)) metadata.model = model.data
   const profileDigest = legacyProfileDigestMetadata.safeParse(source.profile_digest)
   if (profileDigest.success) metadata.profile_digest = profileDigest.data
+  // No turn of the session has finished yet: an agent stopped in its first one may not have saved the session it named.
+  if (source.first_turn_unfinished === true) metadata.first_turn_unfinished = true
   const nativeHistory = nativeRedactionHistorySchema.safeParse(source.native_redaction_history)
   if (nativeHistory.success) metadata.native_redaction_history = nativeHistory.data
   for (const key of ['agent_profile', 'agent_profile_binding', 'profile_materialization', 'effective_native_store'] as const) {
