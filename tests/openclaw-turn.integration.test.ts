@@ -164,10 +164,11 @@ describe('an OpenClaw turn through the Bridge', () => {
       expect(begun.status, JSON.stringify(begun.body)).toBeLessThan(300)
       return String(begun.body.run.id)
     }
-    const created = await post('/v1/sessions', { id, model: 'openclaw', cwd, interaction_policy: 'unattended-allow' })
+    const created = await post('/v1/sessions', { id, model: 'openclaw/probe/session-model', cwd, interaction_policy: 'unattended-allow' })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     expect(await runText(await turn(1, 'native first'))).toBe('echo native first')
     expect(await runText(await turn(2, 'repeat'))).toBe('echo native first')
+    expect(JSON.parse(await readFile(operatorConfig, 'utf8'))).toEqual(operator)
 
     const running = await turn(3, 'hold')
     const status = await fetch(`${bridge.url}/v1/runs/${encodeURIComponent(running)}`)
@@ -182,7 +183,8 @@ describe('an OpenClaw turn through the Bridge', () => {
     const gateway = mine.find((call) => call.argv[0] === 'gateway')!
     // The session's own loopback Gateway, with a token, on its own state; the operator's settings stay.
     expect(gateway.config.gateway).toMatchObject({ mode: 'local', bind: 'loopback', auth: { mode: 'token' } })
-    expect(gateway.config.agents).toEqual(operator.agents)
+    expect(gateway.config.agents).toEqual({ ...operator.agents, defaults: { ...operator.agents.defaults,
+      model: { ...operator.agents.defaults.model, primary: 'probe/session-model' } } })
     const agents = mine.filter((call) => call.argv[0] === 'agent')
     expect(agents.map((call) => call.argv.includes('--local'))).toEqual([false, false, false, false])
     expect(new Set(agents.map((call) => call.argv[call.argv.indexOf('--session-id') + 1])).size).toBe(1)
