@@ -33,7 +33,6 @@ import {
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
 import { droidRequest, type DroidDialog } from './droid-interactions.js'
-import { DROID_DISABLED_WRITE_TOOLS, DROID_READ_ONLY_TOOLS, droidHoldsReadOnlyTools } from './droid-permissions.js'
 import type { McpServerSpec, NativeSession, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
@@ -65,7 +64,6 @@ export function droidMcpServers(specs: Record<string, McpServerSpec> | null): Ar
 export interface DroidNativeSessionOptions {
   capabilities: AgentEnvironmentCapabilities
   callerInteractions: boolean
-  readOnly: boolean
   cwd: string
   /** The model Droid's settings name (`custom:<id>` for a custom model), or null for Droid's own default. */
   modelId: string | null
@@ -134,24 +132,20 @@ export class DroidNativeSession implements NativeSession {
     if (resumeSessionId) {
       const loaded = record(await this.call('droid.load_session', { sessionId: resumeSessionId, mcpServers }, 'session load', requestTimeoutMs, signal))
       this.sessionId = resumeSessionId
-      this.checkHeldSettings(record(loaded?.settings))
       if (modelId && record(loaded?.settings)?.modelId !== modelId) {
         await this.call('droid.update_session_settings', { modelId }, 'model selection', requestTimeoutMs, signal)
       }
-      if (this.options.readOnly) await this.verifyReadOnly(signal)
       return
     }
     const created = record(await this.call('droid.initialize_session', {
-      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: this.options.callerInteractions || this.options.readOnly ? 'off' : 'high',
+      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: this.options.callerInteractions ? 'off' : 'high',
       ...(modelId ? { modelId } : {}),
-      ...(this.options.readOnly ? { disabledToolIds: DROID_DISABLED_WRITE_TOOLS, restrictToolIds: DROID_READ_ONLY_TOOLS } : {}),
     }, 'session creation', requestTimeoutMs, signal))
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || !DROID_SESSION_ID.test(sessionId)) {
       throw new BackendError('droid created a session without a usable id', 'upstream')
     }
     this.sessionId = sessionId
-    this.checkHeldSettings(record(created?.settings))
     const selected = record(created?.settings)?.modelId
     if (modelId && selected !== modelId) {
       const notice = (Array.isArray(record(created?.session)?.messages) ? record(created?.session)?.messages as unknown[] : [])
@@ -161,33 +155,7 @@ export class DroidNativeSession implements NativeSession {
         + `${notice ? ` (${notice.slice(0, 200)})` : ''}. Name the model in Droid's settings (customModels) `
         + 'and request factory-droids/<its id>', 'not_configured')
     }
-    if (this.options.readOnly) await this.verifyReadOnly(signal)
     await this.call('droid.rename_session', { title: 'cli-bridge' }, 'session naming', requestTimeoutMs, signal)
-  }
-
-  private checkHeldSettings(settings: Record<string, unknown> | undefined): void {
-    if (this.options.readOnly && !droidHoldsReadOnlyTools(settings)) {
-      throw new BackendError('Droid did not confirm the requested read-only profile permissions', 'capability_denied')
-    }
-  }
-
-  /** list_tools with no preview overrides reports the tools actually available at each depth. */
-  private async verifyReadOnly(signal?: AbortSignal): Promise<void> {
-    for (const depth of [0, 1]) {
-      const result = record(await this.call('droid.list_tools', { depth }, 'profile permission check',
-        this.options.requestTimeoutMs, signal).catch((error: unknown) => {
-        signal?.throwIfAborted()
-        throw new BackendError('Droid could not verify the requested profile permissions against its tool catalog', 'capability_denied', error)
-      }))
-      const tools = Array.isArray(result?.tools) ? result.tools.map(record) : []
-      if (!tools.some(tool => tool?.currentlyAllowed === true && tool.llmId === 'Read')
-        || tools.some(tool => !tool || typeof tool.currentlyAllowed !== 'boolean'
-          || (tool.currentlyAllowed && (!DROID_READ_ONLY_TOOLS.includes(String(tool.llmId))
-            || (tool.source !== undefined && tool.source !== 'native')
-            || !['read', 'other'].includes(String(tool.category)))))) {
-        throw new BackendError('Droid could not confirm the requested read-only profile permissions', 'capability_denied')
-      }
-    }
   }
 
   async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
@@ -205,7 +173,6 @@ export class DroidNativeSession implements NativeSession {
           interactionMode: options?.permissionMode === 'plan' ? 'spec' : 'auto', autonomyLevel: 'off',
         }, 'turn permission settings', this.options.requestTimeoutMs, signal)
       }
-      if (this.options.readOnly) await this.verifyReadOnly(signal)
       signal.throwIfAborted()
       this.send('droid.add_user_message', { text: prompt }).reply.catch((error: unknown) => {
         state.failure ??= error instanceof Error ? error.message : String(error)
@@ -424,10 +391,6 @@ export class DroidNativeSession implements NativeSession {
     const sessionId = params?.sessionId ?? note.sessionId
     if (sessionId !== undefined && sessionId !== this.sessionId) return
     const type = String(note.type ?? '')
-    if (type === 'settings_updated' && this.sessionId && this.options.readOnly && !droidHoldsReadOnlyTools(record(note.settings))) {
-      this.life.end(new BackendError('Droid changed the read-only profile permissions', 'capability_denied'))
-      return
-    }
     if (!state || state.settled) return
     if (type === 'settings_updated' && this.options.callerInteractions) {
       const level = record(note.settings)?.autonomyLevel

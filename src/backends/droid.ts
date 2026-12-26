@@ -26,7 +26,6 @@ import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveMcpServers } from './profile-mcp.js'
 import { resolveAgentProfile } from './profile-support.js'
 import { assertProfilePermissions } from './profile-permissions.js'
-import { droidProfilePermissionRejection } from './droid-permissions.js'
 
 /** Bound on every session request; a turn itself has none. */
 const REQUEST_TIMEOUT_CAP_MS = 60_000
@@ -45,7 +44,6 @@ export class DroidBackend implements NativeSessionBackend {
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   readonly nativePlanMode = true
-  readonly profilePermissionRejection = droidProfilePermissionRejection
   private readonly alias = 'droid'
   private readonly spawner: Spawner
 
@@ -127,15 +125,12 @@ export class DroidBackend implements NativeSessionBackend {
 
   /** A retained process lets the caller answer each turn. A one-shot chat owns its unattended process. */
   private async open(req: ChatRequest, session: SessionRecord | null, retained: boolean, signal?: AbortSignal): Promise<DroidNativeSession> {
-    const profile = resolveAgentProfile(req, session)
-    const path = retained ? 'retained' : 'chat'
-    assertProfilePermissions(this, profile, path)
-    const readOnly = profile !== null && droidProfilePermissionRejection(profile, path) === undefined
+    assertProfilePermissions(this, resolveAgentProfile(req, session), retained ? 'retained' : 'chat')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? process.cwd())!
     const mcpServers = droidMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
     const spawned = await this.spawner(this.opts.bin,
       ['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc',
-        ...(!retained && !readOnly ? ['--skip-permissions-unsafe'] : []), '--cwd', cwd], {
+        ...(retained ? [] : ['--skip-permissions-unsafe']), '--cwd', cwd], {
         ...(retained && signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env: process.env, envPassthroughKeys: ['FACTORY_HOME_OVERRIDE'],
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
@@ -151,7 +146,6 @@ export class DroidBackend implements NativeSessionBackend {
     const native = new DroidNativeSession(spawned, {
       capabilities: droidNativeCapabilities(),
       callerInteractions: retained,
-      readOnly,
       cwd,
       modelId: this.modelOf(req.model),
       mcpServers,

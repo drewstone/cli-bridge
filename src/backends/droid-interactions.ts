@@ -13,7 +13,7 @@ function record(value: unknown): Fields | undefined {
 }
 
 function records(value: unknown): Fields[] {
-  return Array.isArray(value) ? value.flatMap(item => record(item) ?? []) : []
+  return Array.isArray(value) ? value.map(record).filter((item): item is Fields => item !== undefined) : []
 }
 
 function questionDialog(params: Fields): DroidDialog | undefined {
