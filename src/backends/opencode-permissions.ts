@@ -25,20 +25,32 @@ export function opencodeProfileDenies(profile: AgentProfile | null): OpenCodeDen
   return Array.from(tools, permission => ({ permission, pattern: '*', action: 'deny' }))
 }
 
-/** Verify the effect rules OpenCode reports after merging its configuration and each native agent's rules. */
-export function opencodeReviewsEffects(agents: unknown, denies: readonly OpenCodeDenyRule[]): boolean {
-  if (!Array.isArray(agents) || agents.length === 0) return false
-  return agents.every(agent => Array.isArray(agent?.permission) && ['edit', 'bash', 'task'].every(tool => {
-    if (denies.some(rule => rule.permission === tool)) return true
-    for (const rule of agent.permission.toReversed()) {
-      if (!rule || typeof rule.permission !== 'string' || typeof rule.pattern !== 'string') return false
+type NativeRule = { permission: string; pattern: string; action: 'allow' | 'ask' | 'deny' }
+
+function isRuleset(value: unknown): value is NativeRule[] {
+  return Array.isArray(value) && value.every(rule => rule && typeof rule.permission === 'string' &&
+    typeof rule.pattern === 'string' && ['allow', 'ask', 'deny'].includes(rule.action))
+}
+
+function reviewed(rules: NativeRule[]): boolean {
+  const lastFirst = rules.toReversed()
+  return ['edit', 'bash', 'task'].every(tool => {
+    for (const rule of lastFirst) {
       const exact = rule.permission === tool || rule.permission === '*'
       if (!exact && !/[*?]/u.test(rule.permission)) continue
-      if (rule.action !== 'ask' && rule.action !== 'deny') return false
+      if (rule.action === 'allow') return false
       if (exact && rule.pattern === '*') return true
     }
     return false
-  }))
+  })
+}
+
+/** Session rules follow agent rules. A newly delegated session inherits the parent's denials. */
+export function opencodeReviewsEffects(agents: unknown, sessionRules: unknown = []): boolean {
+  if (!Array.isArray(agents) || agents.length === 0 || !isRuleset(sessionRules)) return false
+  const inherited = sessionRules.filter(rule => rule.action === 'deny' || rule.permission === 'external_directory')
+  return agents.every(agent => isRuleset(agent?.permission) && reviewed([...agent.permission, ...sessionRules])
+    && (inherited.length === sessionRules.length || reviewed([...agent.permission, ...inherited])))
 }
 
 export function opencodePermissionRejection(profile: AgentProfile, path: ProfilePermissionPath, version?: string): string | undefined {

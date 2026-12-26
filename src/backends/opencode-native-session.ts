@@ -258,8 +258,15 @@ export class OpencodeNativeSession implements NativeSession {
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       if (!this.options.stateless && toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow') {
-        const agents = await this.call('GET', '/agent')
-        if (agents.status !== 200 || !opencodeReviewsEffects(parseJson(agents.text), this.options.denies)) {
+        const [agents, session] = await Promise.all([
+          this.call('GET', '/agent'),
+          this.call('GET', `/session/${encodeURIComponent(this.sessionID)}`),
+        ])
+        const info = record(parseJson(session.text))
+        if (session.status !== 200 || !info || info.id !== this.sessionID) {
+          throw new BackendError('OpenCode could not confirm the permission policy of this native session', 'capability_denied')
+        }
+        if (agents.status !== 200 || !opencodeReviewsEffects(parseJson(agents.text), info.permission)) {
           throw new BackendError('OpenCode cannot apply the requested review policy to every agent in this session', 'capability_denied')
         }
       }
