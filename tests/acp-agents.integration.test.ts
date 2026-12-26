@@ -74,6 +74,22 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
+    if (text === 'inspect profile') {
+      let rules = ''
+      if (flavor === 'grok' && process.env.GROK_HOME) {
+        const config = path.join(process.env.GROK_HOME, 'config.toml')
+        if (fs.existsSync(config)) rules = fs.readFileSync(config, 'utf8')
+        const deny = /\[permission\][^[]*?deny\s*=\s*\[([^\]]*)\]/su.exec(rules)?.[1] || ''
+        return answer(message.id, params.sessionId, JSON.stringify({ edit: deny.includes('"Edit"'), shell: deny.includes('"Bash"') }))
+      }
+      if (flavor === 'hermes' && process.env.HERMES_HOME) {
+        const config = path.join(process.env.HERMES_HOME, 'config.yaml')
+        if (fs.existsSync(config)) rules = fs.readFileSync(config, 'utf8')
+        return answer(message.id, params.sessionId, JSON.stringify({ edit: process.env.HERMES_WRITE_SAFE_ROOT === '/dev/null',
+          shell: rules.includes('disabled_toolsets') && rules.includes('terminal') && rules.includes('code_execution') }))
+      }
+      return answer(message.id, params.sessionId, JSON.stringify({ edit: false, shell: false }))
+    }
     if (flavor === 'grok' && text === 'needs permission' && !unattended)
       return send({ id: 499, method: 'session/request_permission', params: { sessionId: params.sessionId,
         toolCall: { kind: 'other', title: 'fixture' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
@@ -106,7 +122,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     root = await realpath(await mkdtemp(join(tmpdir(), 'acp-agents-')))
     await mkdir(join(root, 'bin'))
     const bins: Record<string, string> = {}
-    for (const flavor of ['copilot', 'qwen', 'grok', 'dsh']) {
+    for (const flavor of ['copilot', 'qwen', 'grok', 'hermes', 'dsh']) {
       bins[flavor] = join(root, 'bin', `${flavor}.cjs`)
       await writeFile(bins[flavor]!, `#!${process.execPath}\n${agent(flavor)}`, { mode: 0o700 })
     }
@@ -114,8 +130,8 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     process.env.COPILOT_PROVIDER_BASE_URL = COPILOT_ROUTE
     process.env.GROK_MODELS_BASE_URL = GROK_ROUTE
     process.env.DSH_HOME = join(root, 'dsh-home')
-    const config = loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'github-copilot,qwen-code,grok,deepseek-harness',
-      COPILOT_BIN: bins.copilot, QWEN_BIN: bins.qwen, GROK_BIN: bins.grok, DSH_BIN: bins.dsh, BRIDGE_TRACE: 'off', BRIDGE_JAIL_MODE: 'off' })
+    const config = loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'github-copilot,qwen-code,grok,hermes,deepseek-harness',
+      COPILOT_BIN: bins.copilot, QWEN_BIN: bins.qwen, GROK_BIN: bins.grok, HERMES_BIN: bins.hermes, DSH_BIN: bins.dsh, BRIDGE_TRACE: 'off', BRIDGE_JAIL_MODE: 'off' })
     bridge = await startServer({ config: { ...config, port: 0 }, cwd: root, quiet: true, handleSignals: false })
   })
   afterAll(async () => {
@@ -150,9 +166,9 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     .filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text' && typeof event.delta === 'string')
     .map((event) => event.delta).join('')
   const profile = { name: 'conformance', mcp: { conformance: { transport: 'stdio', command: process.execPath, args: [{ kind: 'public', value: '/nonexistent/mcp.cjs' }] } } }
-  const retained = async (model: string, name: string) => {
+  const retained = async (model: string, name: string, agent_profile?: unknown) => {
     const cwd = await workspace(name), id = `${name}-${randomBytes(3).toString('hex')}`
-    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow' })
+    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow', agent_profile })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     let n = 0
     const turn = async (message: string) => {
@@ -218,6 +234,21 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     }
     expect((await calls(cwd)).filter((call) => call.method === 'launch').every((call) =>
       !call.args?.includes('--always-approve'))).toBe(true)
+  }, 40_000)
+
+  it.each(['grok', 'hermes'])('opens one-shot and retained %s turns with the profile’s native shell and edit restrictions', async (model) => {
+    const reader = { name: 'reader', permissions: { edit: 'deny', write: 'deny', bash: 'deny' } }
+    const response = await post('/v1/chat/completions', { model, cwd: await workspace(model), stream: false,
+      messages: [{ role: 'user', content: 'inspect profile' }], agent_profile: reader })
+    expect(response.status, JSON.stringify(response.body)).toBe(200)
+    const expected = 'echo ' + JSON.stringify({ edit: true, shell: true })
+    expect(response.body.choices[0].message.content).toBe(expected)
+    const session = await retained(model, `${model}-reader`, reader)
+    try {
+      expect(textOf(await runEvents(await session.turn('inspect profile')))).toBe(expected)
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
   }, 40_000)
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {
