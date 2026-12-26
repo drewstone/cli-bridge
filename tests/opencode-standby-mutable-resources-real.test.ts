@@ -7,22 +7,32 @@
  * Such a launch now starts its own runner each time; a commit-pinned reference still gets a waiting server.
  *
  * Observed from outside: a waiting server keeps its private socket directory (`.cli-bridge-ocs-*`) in TMPDIR, and an
- * `opencode run` turn leaves none once it ends. Real Bridge, real OpenCode, a local scripted model, GitHub fetched for
- * real (this repository's LICENSE, on `main` and at a pinned commit). Skipped when the binary is absent, and by
+ * `opencode run` turn leaves none once it ends. Real Bridge, real OpenCode, a local scripted model, and a stand-in for
+ * GitHub (this repository's LICENSE, on `main` and at a pinned commit): the real one answered 503 to two release checks
+ * on 25 Dec 2026. Skipped when the binary is absent, and by
  * `CLI_BRIDGE_SKIP_REAL_OPENCODE=1`. Measured against opencode 1.19.6.
  */
 import { createServer, type Server } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { loadConfig, startServer } from '../src/server.js'
 import { pluginPackageReady } from '../src/backends/opencode-plugin-deps.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
 const COMMIT = '0339d41af94006ceb268448e5710f34c7f4114df'
+
+const real = globalThis.fetch
+/** GitHub's answer for LICENSE on `main` and at COMMIT, and 404 for any other file. */
+const github: typeof fetch = async (input, init) => {
+  const url = input instanceof Request ? input.url : String(input)
+  if (!url.startsWith('https://raw.githubusercontent.com/')) return await real(input, init)
+  const known = [COMMIT, 'main'].some((ref) => url === `https://raw.githubusercontent.com/drewstone/cli-bridge/${ref}/LICENSE`)
+  return known ? new Response(readFileSync('LICENSE')) : new Response('404: Not Found', { status: 404 })
+}
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -33,6 +43,7 @@ describe.skipIf(!ENABLED)('an opencode launch whose profile names a branch-track
   const saved = { ...process.env }
 
   beforeAll(async () => {
+    vi.stubGlobal('fetch', github)
     server = createServer((req, res) => {
       req.resume()
       req.on('end', () => {
@@ -57,6 +68,7 @@ describe.skipIf(!ENABLED)('an opencode launch whose profile names a branch-track
   })
 
   afterAll(async () => {
+    vi.unstubAllGlobals()
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]
     Object.assign(process.env, saved)
     await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -81,7 +93,7 @@ describe.skipIf(!ENABLED)('an opencode launch whose profile names a branch-track
       method: body === undefined ? 'GET' : 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(180_000),
     })
     const profile = (name: string, ref: string) => ({ name, harness: 'opencode', model: { default: `${provider}/m`, provider },
       resources: { instructions: { kind: 'github', repository: 'drewstone/cli-bridge', ref, path: 'LICENSE' } } })

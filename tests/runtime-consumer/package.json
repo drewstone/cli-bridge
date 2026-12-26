@@ -14,5 +14,9 @@
     "@tangle-network/agent-runtime": "10.0.1",
     "@tangle-network/sandbox": "1.0.393",
     "tsx": "^4.23.15"
+  },
+  "optionalDependencies": {
+    "opencode-darwin-arm64": "1.19.6",
+    "opencode-linux-x64": "1.19.6"
   }
 }

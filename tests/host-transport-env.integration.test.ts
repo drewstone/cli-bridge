@@ -107,7 +107,8 @@ describe.skipIf(!opensslAvailable)('a harness started by the Bridge reaches the 
     vi.stubEnv('HTTPS_PROXY', PROXY)
     const seen = await turn('jailed', true)
     expect(seen.proxy).toBeNull()
-    expect(seen.ca).toBeNull()
+    // Not null: a Tangle box's own Node names the box's certificate where nobody named one.
+    expect(seen.ca).not.toBe(ca)
     expect(seen.body).toMatch(/^fetch failed/u)
   })
 })

@@ -180,6 +180,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
 
   async function turn(request: ChatRequest, session: SessionRecord | null = null): Promise<{ deltas: ChatDelta[]; elapsedMs: number }> {
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 60_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
     const started = Date.now()
     const deltas: ChatDelta[] = []
@@ -462,6 +463,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
       metadata: {},
     }
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 60_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const deltas: ChatDelta[] = []
     for await (const delta of backend.chat({
       mode: 'byob',
