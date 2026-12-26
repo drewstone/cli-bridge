@@ -237,6 +237,7 @@ export class RetainedSessionService {
     const { backend, capabilities } = await readyNativeBackend({
       registry: this.registry,
       model: selectedModel,
+      profile,
       healthProbeTimeoutMs: this.healthProbeTimeoutMs,
       signal,
     })

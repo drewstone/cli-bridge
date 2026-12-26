@@ -134,6 +134,7 @@ export function opencodeModelSpec(fullModel: string): string | null {
 
 export class OpencodeBackend implements NativeSessionBackend {
   readonly name = 'opencode'
+  readonly nativeProfilePermissions = this.name
   // The retained endpoint checks for this hook to advertise zero-tool support.
   readonly textOnlyTurnRejection: NonNullable<NativeSessionBackend['textOnlyTurnRejection']> = () => undefined
   readonly nativeModes = ['byob'] as const

@@ -12,6 +12,7 @@ import {
   type AgentEnvironmentCapabilities,
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
+import { profilePermissionRefusal } from '../../backends/profile-permissions.js'
 import type { BackendRegistry } from '../../backends/registry.js'
 import type { Backend, NativeSessionBackend } from '../../backends/types.js'
 import { boundedProbe } from '../../backends/health.js'
@@ -50,10 +51,13 @@ export function admittedTurnInteractions(
 export async function readyNativeBackend(input: {
   registry: BackendRegistry
   model: string
+  profile?: unknown
   healthProbeTimeoutMs: number
   signal?: AbortSignal
 }): Promise<{ backend: NativeSessionBackend; capabilities: AgentEnvironmentCapabilities }> {
   const backend = resolveBackend(input.registry, input.model)
+  const refusal = profilePermissionRefusal(backend, input.profile)
+  if (refusal) throw new RetainedSessionError(refusal, 501, 'capability_denied')
   if (!isNativeBackend(backend)) {
     throw new RetainedSessionError(
       `backend ${JSON.stringify(backend.name)} does not prove native retained-session support`,
@@ -75,10 +79,13 @@ export async function readyNativeBackend(input: {
 export async function readyBackendCapabilities(input: {
   registry: BackendRegistry
   model: string
+  profile?: unknown
   healthProbeTimeoutMs: number
   signal?: AbortSignal
 }): Promise<{ backend: Backend; capabilities: AgentEnvironmentCapabilities }> {
   const backend = resolveBackend(input.registry, input.model)
+  const refusal = profilePermissionRefusal(backend, input.profile)
+  if (refusal) throw new RetainedSessionError(refusal, 501, 'capability_denied')
   await assertReady(backend, input.healthProbeTimeoutMs, input.signal)
   return isNativeBackend(backend)
     ? { backend, capabilities: validatedNativeCapabilities(backend) }
@@ -101,7 +108,7 @@ export function genericCliBridgeCapabilities(backendName?: string, nativeContext
       systemPrompt: { replace: true, append: true },
       instructions: true,
       tools: true,
-      permissions: true,
+      permissions: false,
       mcp: true,
       subagents: true,
       resources: {
@@ -209,6 +216,7 @@ function validatedNativeCapabilities(backend: NativeSessionBackend): AgentEnviro
   const { contextTransfer: _reported, ...native } = nativeCapabilities(backend)
   const validated = AgentEnvironmentCapabilitiesSchema.safeParse({
     ...native,
+    profile: { ...native.profile, permissions: Boolean(backend.nativeProfilePermissions) && native.profile.permissions },
     ...contextTransferCapability(supportsContextTransfer(backend)),
   })
   if (!validated.success) {

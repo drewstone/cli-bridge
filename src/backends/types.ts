@@ -699,6 +699,7 @@ export interface BackendHealth {
 }
 
 export interface Backend {
+  readonly nativeProfilePermissions?: Parameters<typeof import('@tangle-network/agent-profile-materialize').materializeProfile>[1] | undefined
   readonly name: string
   /** Operator-selected fallback used only when `execution.timeoutMs` is absent. Zero/absent means no deadline. */
   readonly defaultExecutionTimeoutMs?: number

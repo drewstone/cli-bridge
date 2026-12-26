@@ -29,6 +29,7 @@ const COMMANDS_SLOT_WAIT_MS = 5_000
  * One-shot `byob` keeps skipping prompts.
  */
 export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionBackend {
+  get nativeProfilePermissions(): 'claude-code' | undefined { return this.name === 'claude-code' ? this.name : undefined }
   readonly nativeModes = ['byob'] as const
   readonly userHostConfiguration = true
   readonly nativeImageInput = true
@@ -45,6 +46,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
     const generic = genericCliBridgeCapabilities(this.name)
     return {
       ...generic,
+      profile: { ...generic.profile, permissions: Boolean(this.nativeProfilePermissions) },
       sessions: { continue: true, list: true, messages: true },
       nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
       structuredOutput: { jsonSchema: true },

@@ -96,6 +96,7 @@ export class CodexBackend implements NativeSessionBackend {
   readonly nativeImageInput = true
   readonly nativePlanMode = true
   readonly name = 'codex'
+  readonly nativeProfilePermissions = this.name
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
   // Both Codex transports surface model changes. A retained server can also confirm a match.

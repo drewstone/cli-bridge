@@ -1,3 +1,4 @@
+import { profilePermissionRefusal } from '../backends/profile-permissions.js'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import type { DurableRunWriter } from '../sessions/durable-writer.js'
 import { legacyRequestMetadata } from '../sessions/legacy-metadata.js'
@@ -661,6 +662,8 @@ export function mountChatCompletions(
         },
       }, 404)
     }
+    const permissionRefusal = profilePermissionRefusal(backend, effectiveProfile, effectiveExecution?.kind === 'sandbox')
+    if (permissionRefusal) return errorResponse(c, new BackendError(permissionRefusal, 'capability_denied', undefined, { providerDispatch: 'not_started' }))
     // Refuse unsupported native or delegated controls before claiming a session identity.
     if (tool_choice === 'none' && (!backend.textOnlyToolChoice || effectiveExecution?.kind === 'sandbox')) {
       const sandboxGap = Boolean(backend.textOnlyToolChoice) && effectiveExecution?.kind === 'sandbox'

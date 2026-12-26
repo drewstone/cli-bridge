@@ -17,6 +17,7 @@ import {
   type AgentProfile,
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
+import { profilePermissionRefusal } from '../../backends/profile-permissions.js'
 import type { BackendRegistry } from '../../backends/registry.js'
 import type { ChatRequest, NativeSession } from '../../backends/types.js'
 import { RunAdmissionClosedError, RunIdentityConflictError, type Run, type RunRegistry } from '../../runs/registry.js'
@@ -235,6 +236,8 @@ export class RetainedTurnRunner {
       )
     }
     const backend = this.registry.byName(retained.backend)
+    const refusal = backend && profilePermissionRefusal(backend, config.profile)
+    if (refusal) throw new RetainedSessionError(refusal, 501, 'capability_denied')
     if (input.tool_choice) {
       if (!backend?.textOnlyTurnRejection || !isNativeBackend(backend)) {
         throw new RetainedSessionError('the selected native backend cannot enforce a text-only turn', 400, 'capability_denied')

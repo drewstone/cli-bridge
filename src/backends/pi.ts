@@ -334,6 +334,7 @@ export function resolvePiMcpAdapterInstallPath(): string | null {
 
 export class PiBackend implements NativeSessionBackend {
   readonly name = 'pi'
+  readonly nativeProfilePermissions = this.name
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   private readonly spawner: Spawner

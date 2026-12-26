@@ -260,6 +260,7 @@ export class RetainedContextTransfers {
       const ready = await readyBackendCapabilities({
         registry: this.registry,
         model: contextTransferRoute(request),
+        profile: request.profile,
         healthProbeTimeoutMs: this.healthProbeTimeoutMs,
         signal,
       })

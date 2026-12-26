@@ -255,6 +255,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities('opencode')
   return {
     ...generic,
+    profile: { ...generic.profile, permissions: true },
     structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
