@@ -699,6 +699,8 @@ export interface BackendHealth {
 }
 
 export interface Backend {
+  /** The host one-shot adapter applies an explicit unattended policy at its native tool boundary. */
+  readonly oneShotUnattendedPolicy?: boolean
   readonly name: string
   /** Operator-selected fallback used only when `execution.timeoutMs` is absent. Zero/absent means no deadline. */
   readonly defaultExecutionTimeoutMs?: number

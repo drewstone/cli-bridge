@@ -91,7 +91,9 @@ async function call(bridge: BridgeServer, path: string, body?: unknown, signal?:
 type Turn = { status: number; text: string; finish?: string; usage?: Record<string, unknown>; error?: unknown }
 async function chat(bridge: BridgeServer, model: string, cwd: string, prompt: string, extra: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Turn> {
   const response = await call(bridge, '/v1/chat/completions', {
-    model, cwd, stream: false, messages: [{ role: 'user', content: prompt }], ...extra,
+    model, cwd, stream: false, messages: [{ role: 'user', content: prompt }],
+    interaction_policy: 'unattended-allow',
+    ...extra,
   }, signal)
   const body = await response.json().catch(() => ({})) as Record<string, any>
   const choice = body.choices?.[0]

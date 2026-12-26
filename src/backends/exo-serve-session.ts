@@ -74,6 +74,7 @@ interface TurnState {
   /** The current turn ended while a steer was being submitted. */
   currentEnded: boolean
   failures: Map<string, string>
+  pendingTools: Set<string>
   usage: ExoUsage
   settled: boolean
   whenSettled: Promise<void>
@@ -147,7 +148,7 @@ export class ExoServeSession implements NativeSession {
     let onSettled = (): void => {}
     const whenSettled = new Promise<void>((resolve) => { onSettled = resolve })
     const state: TurnState = { current: null, superseded: new Set(), steers: new Map(), posting: 0, early: [], currentEnded: false,
-      failures: new Map(), usage: { input: 0, cacheRead: 0, output: 0, calls: 0 }, settled: false, whenSettled, onSettled }
+      failures: new Map(), pendingTools: new Set(), usage: { input: 0, cacheRead: 0, output: 0, calls: 0 }, settled: false, whenSettled, onSettled }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -267,6 +268,7 @@ export class ExoServeSession implements NativeSession {
       state.superseded.add(state.current)
       if (state.currentEnded) this.enqueue({ type: EXO_TURN_SUPERSEDED, turnId: state.current })
     }
+    state.pendingTools.clear()
     state.current = turnId
     state.currentEnded = false
     for (const event of state.early.splice(0)) this.observe(event)
@@ -283,7 +285,8 @@ export class ExoServeSession implements NativeSession {
     if (state.settled) return
     state.settled = true
     state.onSettled()
-    const failure = state.failures.get(state.current ?? '') ?? state.failures.get('') ?? null
+    const failure = state.failures.get(state.current ?? '') ?? state.failures.get('') ??
+      (state.pendingTools.size ? 'Exo ended the turn before returning a result for a requested tool.' : null)
     if (failure === null) this.completedTurns += 1
     for (const operationId of state.steers.values()) this.enqueue({ type: 'steer', ...(operationId ? { operationId } : {}), state: 'dropped' })
     if (this.turnState === state) {
@@ -315,7 +318,23 @@ export class ExoServeSession implements NativeSession {
       state.steers.delete(turnId)
       this.enqueue({ type: 'steer', ...(operationId ? { operationId } : {}), state: 'applied' })
     }
+    if (type === 'custom' && data.event_type === 'agent_runtime.approval_requested') {
+      state.failures.set(turnId, 'Exo requested permission for a tool and this turn cannot answer the approval.')
+      void this.call('POST', `${this.threadPath()}/turn/${turnId}/cancel`, {}, 'cancel unanswered approval', undefined, INTERRUPT_GRACE_MS).catch(() => {})
+      this.settle(state)
+      return
+    }
+    if (type === 'tool_requested' && typeof data.tool_call_id === 'string') state.pendingTools.add(data.tool_call_id)
+    if (type === 'tool_result' && typeof data.tool_call_id === 'string') state.pendingTools.delete(data.tool_call_id)
     if (type === 'messages') {
+      for (const message of Array.isArray(data.messages) ? data.messages : []) {
+        const entry = record(message)
+        if (entry?.role !== 'assistant' || !Array.isArray(entry.content)) continue
+        for (const part of entry.content) {
+          const item = record(part)
+          if (item?.type === 'tool_call' && typeof item.tool_call_id === 'string') state.pendingTools.add(item.tool_call_id)
+        }
+      }
       const usage = record(data.usage)
       if (usage) {
         state.usage.calls += 1

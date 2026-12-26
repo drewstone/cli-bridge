@@ -677,7 +677,8 @@ export function mountChatCompletions(
       return invalidRequest(c, message)
     }
     const oneShotInteractionError = oneShotInteractionCapabilityError(
-      backend.name,
+      backend,
+      effectiveExecution?.kind !== 'sandbox',
       parsed.data.interactions,
       parsed.data.interaction_policy,
     )
@@ -1734,17 +1735,19 @@ function errorResponse(c: Context, err: unknown): Response {
  * setup can be created.
  */
 function oneShotInteractionCapabilityError(
-  backendName: string,
+  backend: Backend,
+  hostExecution: boolean,
   interactions: ChatRequest['interactions'] | undefined,
   policy: ChatRequest['interaction_policy'] | undefined,
 ): BackendError | null {
   const requestedKinds = Object.keys(interactions ?? {})
-  if (requestedKinds.length === 0 && policy === undefined) return null
+  if (requestedKinds.length === 0 && (policy === undefined ||
+    (hostExecution && (policy === 'unattended-allow' || (backend.oneShotUnattendedPolicy && policy === 'unattended-deny'))))) return null
   const detail = requestedKinds.length > 0
     ? `requested interaction kinds: ${requestedKinds.join(', ')}`
     : `interaction policy: ${policy}`
   return new BackendError(
-    `backend ${JSON.stringify(backendName)} does not support one-shot interactions (${detail}); `
+    `backend ${JSON.stringify(backend.name)} does not support one-shot interactions (${detail}); `
     + 'use a retained native session',
     'capability_denied',
     undefined,

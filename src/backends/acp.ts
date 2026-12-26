@@ -129,6 +129,7 @@ function renderPrompt(messages: ChatMessage[]): string {
 }
 
 export class AcpBackend implements NativeSessionBackend {
+  readonly oneShotUnattendedPolicy = true
   readonly name: string
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
@@ -299,7 +300,9 @@ export class AcpBackend implements NativeSessionBackend {
     const mcp = this.mcpLaunch(req, session)
     const mcpServers = mcp.inline
 
-    const spawned = await this.spawner(this.bin, [...this.unattendedArgs, ...mcp.args], {
+    const allowTools = req.interaction_policy === 'unattended-allow'
+    const args = allowTools ? this.unattendedArgs : this.acpArgs
+    const spawned = await this.spawner(this.bin, [...args, ...mcp.args], {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd,
       env,
@@ -369,7 +372,9 @@ export class AcpBackend implements NativeSessionBackend {
             // no NativeSession handle or canonical response binding. Selecting an
             // option here would fabricate user approval and bypass the retained
             // interaction contract. Refuse the request and stop the turn.
-            const message = `${this.name} ACP permission requests require a retained native session; cli-bridge cannot answer this request safely`
+            const message = allowTools
+              ? `${this.name} requested permission despite its unattended setting. Use a retained native session to answer.`
+              : `${this.name} requested permission. Unattended tools were not authorized; use an interactive retained native session to answer.`
             if (!driverError) {
               driverError = new BackendError(message, 'capability_denied')
               rpc.respondError(m.id, -32001, message)
@@ -396,7 +401,10 @@ export class AcpBackend implements NativeSessionBackend {
         const init = (await request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } })) as {
           agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { resume?: unknown } }
         }
-        const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers, setup)
+        const oneShotSetup = this.name === 'grok'
+          ? { ...setup, config: setup?.config ?? [], meta: { ...setup?.meta, yoloMode: allowTools } }
+          : setup
+        const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers, oneShotSetup)
         acpSessionId = sessionId
         cancel = () => rpc.notify('session/cancel', { sessionId })
         if (signal.aborted) throw new BackendError(`${this.name} acp turn was cancelled`, 'aborted')
@@ -465,7 +473,7 @@ export class AcpBackend implements NativeSessionBackend {
     let sessionId: string
     let opened: unknown
     if (previous && (capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)) {
-      opened = await request(capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load', { sessionId: previous, cwd, mcpServers })
+      opened = await request(capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load', { sessionId: previous, cwd, mcpServers, ...(setup?.meta?.yoloMode === undefined ? {} : { _meta: { yoloMode: setup.meta.yoloMode } }) })
       sessionId = previous
     } else {
       const created = (await request('session/new', { cwd, mcpServers, ...(setup?.meta ? { _meta: setup.meta } : {}) })) as { sessionId?: unknown }

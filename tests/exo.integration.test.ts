@@ -94,6 +94,10 @@ async function execute(thread, turn) {
   const call = /^Call the tool \*(\S+) with exactly (\{.*\})$/s.exec(turn.text)
   if (call) {
     const shell = call[1] === 'shell', input = JSON.parse(call[2])
+    if (shell && /^permission_policy:\n  type: always_ask$/m.test(definition)) {
+      emit(thread, turn.id, { type: 'custom', event_type: 'agent_runtime.approval_requested', payload: { approval_id: 'ask-one', request: { function_name: 'shell' } } })
+      return
+    }
     const tool = shell ? null : (await mcpTools()).find((entry) => entry.name.endsWith(call[1]))
     const name = shell ? 'shell' : tool.name, id = 'call_' + crypto.randomBytes(6).toString('hex')
     emit(thread, turn.id, { type: 'messages', messages: [{ role: 'assistant', content: [{ type: 'tool_call', tool_call_id: id, tool_name: name, arguments: { type: 'valid', value: input } }], id: null }],
@@ -265,7 +269,7 @@ describe('Exo on its HTTP service through the Bridge', () => {
   it('serves a chat turn\'s MCP servers by URL on the session\'s own root, and continues its thread in a later process', async () => {
     const cwd = await workspace('chat'), session = `chat-${randomBytes(3).toString('hex')}`, nonce = `N-${randomBytes(3).toString('hex')}`
     const home = sessionRoot(session)
-    const one = await chat(cwd, `Call the tool *write_nonce with exactly ${JSON.stringify({ nonce })}`, { session_id: session, agent_profile: profile(cwd) })
+    const one = await chat(cwd, `Call the tool *write_nonce with exactly ${JSON.stringify({ nonce })}`, { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(one.status, JSON.stringify(one.error)).toBe(200)
     expect(one.text).toBe(`Tool exo_mcp__conformance__write_nonce returned: ${JSON.stringify({ content: [{ type: 'text', text: `nonce ${nonce} written` }] })}`)
     expect(await readFile(join(cwd, `${nonce}.nonce`), 'utf8'), 'the MCP server ran with its env').toBe(`${nonce} tagged`)
@@ -277,10 +281,10 @@ describe('Exo on its HTTP service through the Bridge', () => {
     const created = (await calls((call) => call.pid === first && call.method === 'http' && call.verb === 'POST' && call.path?.endsWith('/thread') === true))[0]!
     expect(created.body!.environment).toMatchObject({ provider: 'local_process', file_system_mounts: [{ host_path: cwd, mount_path: '/workspace', mode: 'rw' }] })
 
-    const two = await chat(cwd, 'Repeat your previous answer.', { session_id: session, agent_profile: profile(cwd) })
+    const two = await chat(cwd, 'Repeat your previous answer.', { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(two.status, JSON.stringify(two.error)).toBe(200)
     expect(two.text).toBe(one.text)
-    const shell = await chat(cwd, `Call the tool *shell with exactly ${JSON.stringify({ command: 'echo made > made.txt && pwd' })}`, { session_id: session, agent_profile: profile(cwd) })
+    const shell = await chat(cwd, `Call the tool *shell with exactly ${JSON.stringify({ command: 'echo made > made.txt && pwd' })}`, { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(shell.status, JSON.stringify(shell.error)).toBe(200)
     expect(await readFile(join(cwd, 'made.txt'), 'utf8'), 'the thread\'s tools run on the workspace').toBe('made\n')
     const [, second] = await services(home)
@@ -293,6 +297,18 @@ describe('Exo on its HTTP service through the Bridge', () => {
     expect(new Set(vault.map((call) => call.name)).size).toBe(3)
     expect(await calls((call) => call.method === 'sigterm' && [first, second].includes(call.pid))).toHaveLength(2)
   }, 60_000)
+
+  it('reports an unanswered Exo approval and writes only with caller authorization', async () => {
+    const cwd = await workspace('exo-policy')
+    const prompt = 'Call the tool *shell with exactly {"command":"echo approved > marker"}'
+    const denied = await chat(cwd, prompt)
+    expect(denied.status).toBeGreaterThanOrEqual(400)
+    expect(JSON.stringify(denied.error)).toMatch(/permission|approval/i)
+    expect(existsSync(join(cwd, 'marker'))).toBe(false)
+    const allowed = await chat(cwd, prompt, { interaction_policy: 'unattended-allow' })
+    expect(allowed.status, JSON.stringify(allowed.error)).toBe(200)
+    expect(await readFile(join(cwd, 'marker'), 'utf8')).toBe('approved\n')
+  })
 
   it('gives a turn outside a session a root of its own, removed after it', async () => {
     const cwd = await workspace('loose')
@@ -338,7 +354,7 @@ describe('Exo on its HTTP service through the Bridge', () => {
   it('cancels a cancelled chat turn in Exo, and the session answers its next turn', async () => {
     const cwd = await workspace('cancel'), session = `cancel-${randomBytes(3).toString('hex')}`, runId = `cancel-run-${randomBytes(3).toString('hex')}`
     const pending = chat(cwd, `Call the tool *wait_seconds with exactly ${JSON.stringify({ seconds: 30 })}`,
-      { session_id: session, run_id: runId, agent_profile: profile(cwd) }).catch(() => undefined)
+      { session_id: session, run_id: runId, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' }).catch(() => undefined)
     await until(async () => {
       const [pid] = await services(sessionRoot(session))
       return (await calls((call) => call.pid === pid && call.method === 'tool.start')).length > 0
@@ -350,7 +366,7 @@ describe('Exo on its HTTP service through the Bridge', () => {
     expect(Date.now() - started).toBeLessThan(10_000)
     const [pid] = await services(sessionRoot(session))
     expect((await calls((call) => call.pid === pid && call.method === 'http')).map((call) => call.path ?? '').some((path) => path.endsWith('/cancel'))).toBe(true)
-    const next = await chat(cwd, 'Reply with exactly AFTER', { session_id: session, agent_profile: profile(cwd) })
+    const next = await chat(cwd, 'Reply with exactly AFTER', { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(next.status, JSON.stringify(next.error)).toBe(200)
     expect(next.text).toBe('AFTER')
   }, 60_000)

@@ -53,6 +53,7 @@ export interface ExoBackendOptions {
 }
 
 export class ExoBackend implements NativeSessionBackend {
+  readonly oneShotUnattendedPolicy = true
   readonly name = 'exo'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
@@ -164,10 +165,12 @@ export class ExoBackend implements NativeSessionBackend {
       secret = true
       const file = join(root, 'bridge.md')
       // JSON strings are YAML scalars, so no value can break the front matter.
+      const policy = req.interaction_policy === 'unattended-allow' ? 'always_allow' : 'always_ask'
       await writeFile(file, [
         '---', 'harness: basic', 'model:', `  name: ${JSON.stringify(model)}`, `  base_url: ${JSON.stringify(baseUrl)}`, `  credential: ${credential}`,
+        'permission_policy:', `  type: ${policy}`,
         ...(served ? ['mcp_servers:', ...Object.entries(served.urls).flatMap(([name, url]) => [
-          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', '      type: always_allow'])] : []),
+          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', `      type: ${policy}`])] : []),
         '---', '', 'You are a coding agent working in this directory.', '',
       ].join('\n'), { mode: 0o600 })
       spawned = await this.spawner(this.opts.bin, ['run', file, '--serve', '--bind', '127.0.0.1:0'], {

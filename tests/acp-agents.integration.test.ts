@@ -31,6 +31,7 @@ log({ method: 'launch', args: process.argv.slice(2), blocking: process.env.QWEN_
   mcpConfig: mcpFile ? JSON.parse(fs.readFileSync(mcpFile, 'utf8')) : null })
 const say = (sessionId, text, extra = {}) => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
+let yolo = false
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
 const queued = []
 const answer = (id, sessionId, text) => {
@@ -60,6 +61,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line), params = message.params || {}
   log({ method: message.method, params })
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  if (['session/new', 'session/load', 'session/resume'].includes(message.method)) yolo = params._meta?.yoloMode === true
   if (message.method === 'session/new') return send({ id: message.id, result: { sessionId: flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) } })
   if (message.method === 'session/load') return send({ id: message.id, result: {} })
   if (message.method === 'session/cancel') {
@@ -71,6 +73,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
+    if (flavor === 'grok' && text === 'write the marker') {
+      if (!yolo) return send({ id: 'ask-one', method: 'session/request_permission', params: { sessionId: params.sessionId, options: [] } })
+      fs.writeFileSync(path.join(process.cwd(), 'marker'), 'approved')
+    }
     if (held !== null) {
       // Grok queues a second prompt behind the running one; Copilot and Qwen end the running one and answer it.
       if (flavor === 'grok') return void queued.push({ id: message.id, sessionId: params.sessionId, text })
@@ -169,7 +175,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     for (const row of rows) {
       const cwd = await workspace(row.flavor)
       const response = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: row.model, cwd, stream: false, messages: [{ role: 'user', content: 'hi' }], agent_profile: { ...profile, harness: row.model } }),
+        body: JSON.stringify({ model: row.model, cwd, stream: false, interaction_policy: 'unattended-allow', messages: [{ role: 'user', content: 'hi' }], agent_profile: { ...profile, harness: row.model } }),
         signal: AbortSignal.timeout(15_000) })
       const body = await response.json() as { choices?: Array<{ message: { content: string } }>; usage?: Record<string, unknown>; error?: unknown }
       expect(response.status, JSON.stringify(body.error)).toBe(200)
@@ -195,6 +201,18 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       expect(launch.telemetry).toBe(row.flavor === 'dsh' ? 'DISABLED' : null)
     }
   }, 60_000)
+
+  it('requires caller authorization before Grok writes in a one-shot turn', async () => {
+    const cwd = await workspace('grok-policy')
+    const input = { model: 'grok', cwd, messages: [{ role: 'user', content: 'write the marker' }] }
+    const refused = await post('/v1/chat/completions', input)
+    expect(refused.status).toBeGreaterThanOrEqual(400)
+    expect(refused.body.error.message).toMatch(/unattended tools were not authorized/i)
+    expect(existsSync(join(cwd, 'marker'))).toBe(false)
+    const allowed = await post('/v1/chat/completions', { ...input, interaction_policy: 'unattended-allow' })
+    expect(allowed.status, JSON.stringify(allowed.body.error)).toBe(200)
+    expect(await readFile(join(cwd, 'marker'), 'utf8')).toBe('approved')
+  })
 
   it('names an unavailable route before starting a session', async () => {
     const response = await fetch(`${bridge.url}/v1/capabilities?model=goose%2Fdefault`)
