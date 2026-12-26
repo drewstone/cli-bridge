@@ -21,6 +21,7 @@ import { BackendRegistry } from '../src/backends/registry.js'
 import {
   DEFAULT_PI_TURN_ATTEMPTS,
   PiBackend,
+  piEnforcingJail,
   piFailureKind,
   piMcpAdapterAvailable,
   piResponseIdentityFromEvent,
@@ -35,6 +36,8 @@ import { SessionStore } from '../src/sessions/store.js'
 import { authSourcesFor } from '../src/jail/auth-preserve.js'
 import { profileExecutionIdentity } from '../src/backends/profile-support.js'
 import { testPiInferenceTransport } from './pi-inference-fixture.js'
+
+const enforcingJail = await piEnforcingJail('bwrap') ? 'bwrap' : await piEnforcingJail('landlock') ? 'landlock' : undefined
 
 class FakeChild extends EventEmitter {
   stdout = new PassThrough()
@@ -1889,6 +1892,89 @@ describe('PiBackend', () => {
     } finally {
       await closeTestServer(upstream)
     }
+  })
+
+  describe('calls Pi makes to summarise a long history', () => {
+    const usage = { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } }
+    const turn = { type: 'turn_end', message: { usage } }
+    const summary = (text: string) => ({ type: 'compaction_end', reason: 'threshold', result: { summary: text, usage }, aborted: false, willRetry: false })
+    const failed = (label: string) => ({ type: 'compaction_end', reason: 'threshold', aborted: false, willRetry: false,
+      errorMessage: `Auto-compaction failed: ${label} failed: 400 refused` })
+    const retry = { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 1, errorMessage: '503' }
+    const split = '## Goal\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request'
+
+    /** A Pi that sends `calls` model requests through its scoped transport, prints `events` and exits `code`. */
+    const run = async (calls: number, events: unknown[], code = 0, host = false) => {
+      const upstream = createServer((request, response) => { request.resume().on('end', () => response.end('{}')) })
+      await listenTestServer(upstream)
+      const spawner: Spawner = async (_bin, _args, opts): Promise<SpawnResult> => {
+        const child = new FakeChild()
+        void (async () => {
+          const config = JSON.parse(readFileSync(join(opts.env!.PI_CODING_AGENT_DIR!, 'models.json'), 'utf8'))
+          const provider = Object.values(config.providers as Record<string, { baseUrl: string; apiKey: string }>)[0]!
+          for (let call = 0; call < calls; call += 1) {
+            await (await fetch(`${provider.baseUrl}/chat/completions`, { method: 'POST',
+              headers: { authorization: `Bearer ${provider.apiKey}` }, body: JSON.stringify({ model: 'summary-check' }) })).text()
+          }
+          for (const event of events) child.stdout.write(`${JSON.stringify(event)}\n`)
+          child.stdout.end()
+          child.stderr.end(code === 0 ? '' : 'TypeError: pi crashed')
+          setTimeout(() => { child.exitCode = code; child.emit('close', code) }, 5)
+        })()
+        return { child: child as never, release() {}, spawnError: () => null }
+      }
+      spawner.executionEnvironment = host ? 'host' : 'test-double'
+      const cwd = mkdtempSync(join(tmpdir(), 'pi-summary-'))
+      try {
+        const deltas: ChatDelta[] = []
+        const failure = await (async () => {
+          for await (const delta of newTestPiBackend({ bin: 'pi', timeoutMs: 5_000, spawner, maxTurnAttempts: 1,
+            transportResolver: testPiInferenceTransport({ upstreamBaseUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1` }),
+          }).chat({ model: 'pi/test/summary-check', cwd, messages: [{ role: 'user', content: 'go' }],
+            agent_profile: { harness: 'pi', model: { provider: 'test', default: 'summary-check' } },
+            ...(host ? { jailSpec: { root: join(cwd, '.home'), projectDir: cwd, readConfine: true, backend: enforcingJail! } } : {}),
+          }, null, new AbortController().signal)) deltas.push(delta)
+        })().catch((error: Error) => error)
+        return { failure, deltas, observation: deltas.findLast((delta) => delta.profile_materialization)?.profile_materialization?.inference?.observation }
+      } finally {
+        rmSync(cwd, { recursive: true, force: true })
+        await closeTestServer(upstream)
+      }
+    }
+
+    it.each([
+      ['a summary', 2, [turn, summary('## Goal')], 2, true],
+      ['a summary of a split turn: two calls, one usage', 3, [turn, summary(split)], 2, true],
+      ['a split turn with no history before it: one call', 2, [turn, summary(split.replace('## Goal', 'No prior history.'))], 2, true],
+      ['a summary that failed once, then succeeded', 3, [turn, retry, summary('## Goal')], 2, false],
+      ['a summary that failed', 2, [turn, failed('Summarization')], 1, false],
+      ['a split-turn summary that failed at its second call', 3, [turn, failed('Turn prefix summarization')], 1, false],
+    ])('accounts for %s', async (_name, calls, events, receipts, costComplete) => {
+      const { failure, deltas, observation } = await run(calls, events)
+      expect(failure).toBeUndefined()
+      expect(observation).toMatchObject({ generationRequests: calls, usageReceipts: receipts, accountingMatched: true,
+        usage: { inputTokens: 10 * receipts, outputTokens: 2 * receipts } })
+      expect(deltas.filter((delta) => delta.usage?.input_tokens !== undefined)).toHaveLength(receipts)
+      // A failed call's tokens are lost, so the turn has no complete cost.
+      expect(deltas.some((delta) => delta.usage?.estimated_cost !== undefined)).toBe(costComplete)
+      expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+    })
+
+    it.each([
+      ['beside a summary', 3, [turn, summary('## Goal')]],
+      ['beside a split-turn summary', 4, [turn, summary(split)]],
+      ['beside a failed summary', 3, [turn, failed('Summarization')]],
+      ['whose summary reports no usage', 2, [turn, { type: 'compaction_end', result: { summary: '## Goal' } }]],
+    ])('still flags a call Pi did not report, %s', async (_name, calls, events) => {
+      expect((await run(calls, events)).observation).toMatchObject({ accountingMatched: false })
+    })
+
+    it.skipIf(!enforcingJail)('names the exit of a Pi that crashed mid-answer, and still refuses an unreported call', async () => {
+      const crashed = await run(1, [], 7, true)
+      expect(crashed.failure).toMatchObject({ message: 'pi exit 7: TypeError: pi crashed' })
+      expect(crashed.observation).toMatchObject({ generationRequests: 1, usageReceipts: 0, accountingMatched: false })
+      expect((await run(2, [turn], 0, true)).failure).toMatchObject({ message: expect.stringContaining('did not match its recorded usage') })
+    })
   })
 
   it('preserves completed model-call usage when the outer run is cancelled', async () => {

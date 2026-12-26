@@ -695,9 +695,19 @@ export class PiBackend implements NativeSessionBackend {
         total: 0,
         complete: true,
       }
+      // Summary calls Pi reports without a receipt of their own: one whose usage is added into another's, and
+      // ones that failed, whose usage is lost.
+      let mergedSummaryCalls = 0
+      let failedSummaryCalls = 0
       let observedUsage: CollectedUsage | undefined
       const piToolCalls = new PiToolCallTracker()
       let responseIdentity: PiResponseIdentity | undefined
+      const recordReceipt = (receipt: PiUsageReceipt): ChatDelta => {
+        recordPiUsageCost(usageCost, receipt)
+        const usage = piTokenUsage(receipt)
+        observedUsage = addUsage(observedUsage, usage)
+        return { ...piResponseIdentityDelta(responseIdentity), usage }
+      }
       let reasoningBuffer = ''
       let reasoningBufferedAt = 0
       const takeReasoning = (): ChatDelta | null => {
@@ -790,10 +800,7 @@ export class PiBackend implements NativeSessionBackend {
           const receipts = piUsageReceiptsFromEvent(ev)
           if (receipts.length > 0) sawTurnUsage = true
           for (const receipt of receipts) {
-            recordPiUsageCost(usageCost, receipt)
-            const usage = piTokenUsage(receipt)
-            observedUsage = addUsage(observedUsage, usage)
-            yield { ...piResponseIdentityDelta(responseIdentity), usage }
+            yield recordReceipt(receipt)
           }
           continue
         }
@@ -804,11 +811,28 @@ export class PiBackend implements NativeSessionBackend {
         if (type === 'agent_end') {
           if (!sawTurnUsage) {
             for (const receipt of piUsageReceiptsFromEvent(ev)) {
-              recordPiUsageCost(usageCost, receipt)
-              const usage = piTokenUsage(receipt)
-              observedUsage = addUsage(observedUsage, usage)
-              yield { ...piResponseIdentityDelta(responseIdentity), usage }
+              yield recordReceipt(receipt)
             }
+          }
+          continue
+        }
+
+        // Pi summarises a long history with its own model calls. A summary that splits a turn takes two (history,
+        // then the turn's start) and reports one usage for both.
+        if (type === 'summarization_retry_scheduled') {
+          failedSummaryCalls += 1
+          continue
+        }
+        if (type === 'compaction_end') {
+          const result = record(ev.result)
+          if (!result) {
+            failedSummaryCalls += /turn prefix summarization/iu.test(String(ev.errorMessage)) ? 2 : 1
+            continue
+          }
+          const summary = String(result.summary)
+          for (const receipt of piUsageReceiptsFromEvent(result)) {
+            if (summary.includes('**Turn Context (split turn):**') && !summary.startsWith('No prior history.')) mergedSummaryCalls += 1
+            yield recordReceipt(receipt)
           }
           continue
         }
@@ -885,7 +909,9 @@ export class PiBackend implements NativeSessionBackend {
       // surfaced, retryable anomaly, not a mismatch: folding it into the
       // refusal killed eleven cells on 2026-08-23, every one with the stated
       // identity holding exactly (#200).
-      const generationIdentity = inferenceTraffic.generationRequests === usageCost.receipts
+      const withoutReceipt = inferenceTraffic.generationRequests - usageCost.receipts
+      const generationIdentity = withoutReceipt >= 0 && withoutReceipt <= mergedSummaryCalls + failedSummaryCalls
+      if (withoutReceipt > mergedSummaryCalls) usageCost.complete = false
       const accountingMatched = generationIdentity
         && inferenceTraffic.rejectedRequests === 0
         && inferenceTraffic.inFlightRequests === 0
@@ -930,7 +956,9 @@ export class PiBackend implements NativeSessionBackend {
           profile_materialization: structuredClone(materialization),
         }
       }
-      if (this.spawner.executionEnvironment === 'host' && !accountingMatched && !typedPreProviderFailure) {
+      // A Pi that crashed mid-answer leaves a call without a receipt; its exit is the failure, reported below.
+      const crashed = exitCode !== 0 && !signal.aborted
+      if (this.spawner.executionEnvironment === 'host' && !accountingMatched && !typedPreProviderFailure && !crashed) {
         // Name the condition that actually failed. The old single message
         // claimed a usage mismatch even when its own numbers showed the
         // identity holding, sending readers hunting for an accounting bug
