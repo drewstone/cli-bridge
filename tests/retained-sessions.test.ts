@@ -1551,6 +1551,8 @@ describe('retained Agent Interface sessions', () => {
       held = false
       stuck = false
       hasHistory(): boolean { return true }
+      // The first turn ends and leaves the runner open; without this the Bridge closes it before the held one.
+      lastTurnEnded(): boolean { return !this.held }
       override async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
         if (prompt !== 'hold') return yield* super.turn(prompt, signal)
         this.held = true
