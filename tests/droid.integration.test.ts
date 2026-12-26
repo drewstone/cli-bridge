@@ -13,6 +13,9 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
+import { canonicalCandidateDigest, interactionResponseCommandDigest } from '@tangle-network/agent-interface'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
@@ -29,6 +32,12 @@ const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', fa
 const answer = (id, result) => send({ type: 'response', id, result })
 const refuse = (id, code, message) => send({ type: 'response', id, error: { code, message } })
 const id = () => require('node:crypto').randomUUID()
+const pending = new Map()
+const ask = (method, params) => new Promise((resolve) => {
+  const requestId = id()
+  pending.set(requestId, resolve)
+  send({ type: 'request', method, id: requestId, params: { sessionId: session.id, ...params } })
+})
 const models = JSON.parse(fs.readFileSync(path.join(factory, 'settings.json'), 'utf8')).customModels.map((entry) => entry.id)
 log({ method: 'spawn', args })
 let session = null, turn = null
@@ -76,7 +85,19 @@ async function run(requestId, text) {
   }
   const call = /^Call the tool (\S+) with exactly (.+)$/su.exec(text)
   const name = call && [...tools.keys()].find((tool) => tool === call[1] || (call[1].startsWith('*') && tool.endsWith('___' + call[1].slice(1))))
-  if (name) {
+  if (text === 'Review the note') {
+    if (args.includes('--skip-permissions-unsafe') || session.autonomyLevel !== 'off') say('session is not configured to ask')
+    else {
+      const options = [{ value: 'proceed_once' }, { value: 'cancel' }]
+      const question = await ask('droid.ask_user', { questions: [{ index: 0, question: 'What should the note say?' }] })
+      const plan = await ask('droid.request_permission', { options, toolUses: [{ confirmationType: 'exit_spec_mode', details: { plan: 'Save the note.' } }] })
+      const permit = await ask('droid.request_permission', { options, toolUses: [{ toolUse: { name: 'Create' }, details: { filePath: 'note.txt' } }] })
+      if (plan.selectedOption === 'proceed_once' && permit.selectedOption === 'proceed_once') {
+        fs.writeFileSync(path.join(process.cwd(), 'note.txt'), question.answers?.[0]?.answer || 'default note')
+        say('Saved')
+      } else say('Declined')
+    }
+  } else if (name) {
     turn.usage.inputTokens += 10
     turn.usage.outputTokens += 2
     const toolUseId = 'call_' + id().slice(0, 8), input = JSON.parse(call[2])
@@ -112,6 +133,11 @@ async function run(requestId, text) {
 }
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const frame = JSON.parse(line)
+  if (frame.type === 'response') {
+    pending.get(frame.id)?.(frame.result || {})
+    pending.delete(frame.id)
+    return
+  }
   log({ method: frame.method, params: frame.params, versions: [frame.factoryApiVersion, frame.factoryProtocolVersion] })
   if (frame.type !== 'request' || typeof frame.id !== 'string' || !frame.factoryApiVersion || !frame.factoryProtocolVersion)
     return send({ type: 'response', id: null, error: { code: -32700, message: 'Invalid JSON-RPC message' } })
@@ -119,7 +145,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (frame.method === 'droid.initialize_session') {
     if (!params.machineId || !params.cwd) return refuse(frame.id, -32602, 'params.machineId: Required; params.cwd: Required')
     const modelId = params.modelId && models.includes(params.modelId) ? params.modelId : 'fixture-default'
-    session = { id: id(), modelId, titled: false, messages: [] }
+    session = { id: id(), modelId, autonomyLevel: params.autonomyLevel, titled: false, messages: [] }
     await startMcp(params.mcpServers)
     save()
     const notices = params.modelId && modelId !== params.modelId ? [{ id: id(), role: 'system', systemNotice: true,
@@ -138,6 +164,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (frame.method === 'droid.update_session_settings') {
     if (params.modelId && !models.includes(params.modelId)) return refuse(frame.id, -32602, 'Unknown model: ' + params.modelId)
     session.modelId = params.modelId || session.modelId
+    if (params.autonomyLevel) session.autonomyLevel = params.autonomyLevel
     return answer(frame.id, {})
   }
   if (frame.method === 'droid.add_user_message') {
@@ -214,13 +241,14 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
       body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
     return { status: response.status, body: await response.json() as Record<string, any> }
   }
-  const runText = async (runId: string) => {
+  const runText = async (runId: string, onInteraction?: (request: Record<string, any>) => Promise<void>) => {
     const response = await fetch(`${bridge.url}/v1/runs/${encodeURIComponent(runId)}/events`, { signal: AbortSignal.timeout(20_000) })
     let text = ''
-    for (const line of (await response.text()).split('\n')) {
+    for await (const line of createInterface({ input: Readable.fromWeb(response.body!) })) {
       if (!line.startsWith('data:')) continue
       const event = JSON.parse(line.slice(5)) as Record<string, any>
       const inner = event.event ?? event
+      if (inner.type === 'interaction') await onInteraction?.(inner.request)
       if (inner.type === 'message.part.updated' && inner.part?.type === 'text' && typeof inner.delta === 'string') text += inner.delta
     }
     return text
@@ -275,6 +303,38 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
     expect(result.status).toBeGreaterThanOrEqual(400)
     expect(result.error?.message).toMatch(/permission/i)
     if (existsSync(join(root, 'bin', 'state', 'calls.jsonl'))) expect(await processes(cwd)).toEqual([])
+  }, 30_000)
+
+  it.each(['approved', 'declined', 'unattended'] as const)('delivers the %s note decision', async (choice) => {
+    const id = `note-${choice}`, cwd = await workspace(id), runId = `${id}-run`
+    const created = await post('/v1/sessions', { id, model: 'factory-droids/custom:fixture', cwd,
+      interaction_policy: choice === 'unattended' ? 'unattended-allow' : 'interactive' })
+    expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
+    try {
+      const turn = await post(`/v1/sessions/${id}/turns`, { message: 'Review the note', turn_id: id, execution_id: `${id}-exec`, run_id: runId,
+        interactions: { permission: true, plan: true, question: true } })
+      expect(turn.status, JSON.stringify(turn.body)).toBeLessThan(300)
+      const seen: string[] = []
+      const reply = await runText(runId, async (request) => {
+        seen.push(request.kind)
+        expect(choice).not.toBe('unattended')
+        const field = request.answerSpec.fields[0].name
+        const data = { [field]: request.kind === 'question' ? 'meeting note' : [request.kind === 'plan' ? 'approve' : choice === 'approved' ? 'allow_once' : 'deny'] }
+        const response = { id: String(request.id), outcome: 'accepted' as const, data }
+        const binding = { ...request.binding, requestDigest: request.requestDigest }
+        const answer = await post(`/v1/runs/${runId}/interactions/${encodeURIComponent(request.id)}/respond`, {
+          binding, response, operationId: canonicalCandidateDigest(binding), commandDigest: interactionResponseCommandDigest({ binding, response }),
+        })
+        expect(answer.status, JSON.stringify(answer.body)).toBeLessThan(300)
+      })
+      expect(seen).toEqual(choice === 'unattended' ? [] : ['question', 'plan', 'permission'])
+      expect(reply).toBe(choice === 'declined' ? 'Declined' : 'Saved')
+      const note = join(cwd, 'note.txt')
+      if (choice === 'declined') expect(existsSync(note)).toBe(false)
+      else expect(await readFile(note, 'utf8')).toBe(choice === 'unattended' ? 'default note' : 'meeting note')
+    } finally {
+      await post(`/v1/sessions/${id}/close`, {})
+    }
   }, 30_000)
 
   it('retains one Droid process across turns and steers a running turn with a queued message', async () => {
