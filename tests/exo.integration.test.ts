@@ -99,9 +99,11 @@ async function execute(thread, turn) {
     const shell = call[1] === 'shell', input = JSON.parse(call[2])
     const tool = shell ? null : (await mcpTools()).find((entry) => entry.name.endsWith(call[1]))
     const name = shell ? 'shell' : tool.name, id = 'call_' + crypto.randomBytes(6).toString('hex')
+    if (input.nonce === 'unfinished') say(thread, turn, 'Starting the tool.')
     emit(thread, turn.id, { type: 'messages', messages: [{ role: 'assistant', content: [{ type: 'tool_call', tool_call_id: id, tool_name: name, arguments: { type: 'valid', value: input } }], id: null }],
       response_id: crypto.randomUUID(), usage: usage() })
     emit(thread, turn.id, { type: 'tool_requested', tool_call_id: id, response_id: null, request: { function_name: name, arguments: input } })
+    if (input.nonce === 'unfinished') return
     const endsWhileAsking = input.nonce === 'unanswered'
     if (endsWhileAsking || (shell ? /^permission_policy:\n  type: always_ask$/m.test(definition) : tool.ask)) {
       turn.approvalId = crypto.randomUUID()
@@ -339,6 +341,14 @@ describe('Exo on its HTTP service through the Bridge', () => {
     const result = await chat(await workspace('empty'), 'Finish without an assistant message')
     expect(result.status).toBeGreaterThanOrEqual(400)
     expect(result.error?.message).toMatch(/assistant|output/i)
+  })
+
+  it('preserves earlier output and reports a tool call that ended before its result', async () => {
+    const cwd = await workspace('unfinished')
+    const result = await chat(cwd, 'Call the tool *write_nonce with exactly {"nonce":"unfinished"}', { agent_profile: profile(cwd) })
+    expect(result.text).toBe('Starting the tool.')
+    expect(result.finish).toBe('error')
+    expect(result.error?.message).toMatch(/tool result/i)
   })
 
   it('serves a chat turn\'s MCP servers by URL on the session\'s own root, and continues its thread in a later process', async () => {
