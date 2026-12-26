@@ -70,7 +70,8 @@ const wait = setInterval(() => { if (!require('node:fs').existsSync(${JSON.strin
     expect(hostExecutorSnapshot()).toMatchObject({ in_flight: 0, probes_in_flight: 1 })
     const started = performance.now()
     expect((await health.get()).health.cached).toBe(true)
-    expect(performance.now() - started).toBeLessThanOrEqual(50)
+    // Waiting for the held probe would take until its 2 s timeout.
+    expect(performance.now() - started).toBeLessThan(1_000)
     const beforeForced = health.forces()
     const forceA = health.get('?force=1'), forceB = health.get('?force=1')
     await until(() => health.forces() === beforeForced + 2)

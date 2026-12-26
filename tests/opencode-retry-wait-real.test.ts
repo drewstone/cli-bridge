@@ -68,6 +68,7 @@ describe.skipIf(!ENABLED)('a real opencode turn refused with a long retry-after'
   it('ends the turn coded upstream_unavailable with the reset time, well inside the wait', async () => {
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 300_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const req: ChatRequest = {
       cwd,
       session_id: 'retry-wait-real',

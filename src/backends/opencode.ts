@@ -18,7 +18,7 @@
  */
 
 import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeSession, NativeSessionBackend } from './types.js'
-import { versionHealth } from './health.js'
+import { boundedProbe, resolveRetainedHealthProbeTimeoutMs, versionHealth } from './health.js'
 import { BackendError, JSON_MODE_DIRECTIVE, terminalOutcome, wantsJsonObject } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
@@ -531,7 +531,13 @@ export class OpencodeBackend implements NativeSessionBackend {
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
-      // The version the health probe read; before any probe it is unknown, and OpenCode installs as it always has.
+      // Without a version nothing is prepared, and OpenCode's own installer ran for a minute in every turn's private config
+      // directory for as long as no client asked for health or the models (Sandbox gate, 26 Dec: 14 s without a profile,
+      // 70 to 136 s with one). Only the real host runner, as in `health`.
+      // A probe that fails or runs out of time leaves the version unknown: this turn goes on, and the next one asks again.
+      if (this.installedVersion === undefined && this.spawner === scopedHostSpawner) {
+        await boundedProbe(this, resolveRetainedHealthProbeTimeoutMs(), signal)
+      }
       await prepareOpencodePluginPackage(this.installedVersion, codingPlan?.env ?? childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],

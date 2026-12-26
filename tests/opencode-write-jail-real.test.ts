@@ -8,25 +8,24 @@
  * the project layer disabled; this test proves the composed behavior on the
  * real binary under the real jail, which no other test covers.
  *
- * Skipped when the opencode binary, the jail (bwrap), or the free live model
- * route is unavailable; the model route is the free tier, so no paid run.
+ * The model is a local script. Skipped when the opencode binary or the jail
+ * (bwrap) is unavailable.
  */
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { jailFloor } from '../src/jail/resolve-spec.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
-import { liveOpenCodeFreeModel } from './opencode-free-model.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const BWRAP = '/usr/bin/bwrap'
 const ENABLED = existsSync(BIN)
   && existsSync(BWRAP)
   && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
-// The free live model route is the one OpenCode confirms free now; none confirmed skips the test.
-const MODEL = ENABLED ? await liveOpenCodeFreeModel(BIN) : undefined
 
 const workspaces: string[] = []
 afterAll(() => {
@@ -34,11 +33,24 @@ afterAll(() => {
 })
 
 describe('opencode profile instructions under the write jail', () => {
-  it.skipIf(!MODEL)('completes a turn without touching the read-only project tree', async () => {
+  it.skipIf(!ENABLED)('completes a turn without touching the read-only project tree', async () => {
     // Prove the jail is actually armed for this run; an unjailed pass would
     // prove nothing about #145.
     const saved = process.env.BRIDGE_JAIL_MODE
+    const savedConfig = process.env.OPENCODE_CONFIG_CONTENT
     process.env.BRIDGE_JAIL_MODE = 'write-jail'
+    const frame = (delta: Record<string, unknown>, finish: string | null) => `data: ${JSON.stringify({ id: 'c',
+      object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+    const model = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(`${frame({ role: 'assistant', content: 'ok' }, null)}${frame({}, 'stop')}data: [DONE]\n\n`)
+      })
+    })
+    await new Promise<void>((resolve) => model.listen(0, '127.0.0.1', resolve))
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ provider: { scripted: { npm: '@ai-sdk/openai-compatible', name: 'scripted',
+      options: { baseURL: `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1`, apiKey: 'local' }, models: { m: { name: 'm', tool_call: true } } } } })
     try {
       expect(jailFloor()).toBe('write-jail')
 
@@ -50,7 +62,7 @@ describe('opencode profile instructions under the write jail', () => {
         cwd,
         session_id: 'write-jail-instructions',
         mode: 'byob',
-        model: MODEL!,
+        model: 'opencode/scripted/m',
         messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
         agent_profile: {
           name: 'narrow',
@@ -71,6 +83,10 @@ describe('opencode profile instructions under the write jail', () => {
     } finally {
       if (saved === undefined) delete process.env.BRIDGE_JAIL_MODE
       else process.env.BRIDGE_JAIL_MODE = saved
+      if (savedConfig === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+      else process.env.OPENCODE_CONFIG_CONTENT = savedConfig
+      model.closeAllConnections()
+      await new Promise<void>((resolve) => model.close(() => resolve()))
     }
   }, 180_000)
 })
