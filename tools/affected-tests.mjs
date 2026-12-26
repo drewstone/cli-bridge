@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The test files the commits GATE_BASE..HEAD reach, this BEELINK_GATE_SHARD's share of them, and with --run their run.
 // tangle-tools deploy/deploy-check runs `GATE_BASE=<proven base> pnpm run test:affected` in three Beelink gate shards
-// before a cli-bridge deploy rolls. Every range includes trace contract conformance.
+// before a cli-bridge deploy rolls. Every range includes trace contract conformance and the list of agents whose real
+// program answers.
 //
 // Each changed file reaches the test files that vitest's own module graph (the walk `vitest related` does) finds
 // importing it, directly or through other modules. A module that names a reached file in a relative tsImport() or
@@ -26,6 +27,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { constants } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { createVitest } from 'vitest/node'
+import { realAgentEnv } from '../tests/real-agents/programs.ts'
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).split('\n').filter(Boolean)
 const names = new Map(git('ls-files', '--', '*.ts', '*.mjs', '*.js').map((file) => [file, [...readFileSync(file, 'utf8')
@@ -50,11 +52,11 @@ for (const path of all ? [] : git('diff', '--name-only', '--no-renames', `${base
   if ((all = !found.length && !/\.md$|^docs\//u.test(path))) break
 }
 await vitest.close()
-// Conformance is mandatory even for an empty diff. Add the file once before assigning shards,
+// These are mandatory even for an empty diff. Add each file once before assigning shards,
 // including when the import graph or a full run already selected it.
-const trace = 'tests/trace-emitter.test.ts'
+const always = ['tests/trace-emitter.test.ts', 'tests/real-agents.test.ts']
 const affected = (all ? tests : [...reaching].sort()).filter((file) => !readFileSync(file, 'utf8').includes('deploy-check: full run only'))
-const selected = [...new Set([...affected, trace])]
+const selected = [...new Set([...affected, ...always])]
 const [index, count] = (process.env.BEELINK_GATE_SHARD || '1/1').split('/').map(Number)
 const grants = 'tests/fs-jail-profile-git.integration.test.ts'
 const share = selected.map((file) => [statSync(file).size, file]).sort(([a], [b]) => b - a)
@@ -70,7 +72,7 @@ if (process.argv.includes('--run')) {
   for (const [command, ...args] of [guest && ['bash', 'tools/check-git-grants.sh', grants],
     index === 1 && selected.length && ['tsc', '--noEmit'], unit.length && ['vitest', 'run', ...unit],
     node.length && ['node', '--test', ...node]].filter(Boolean)) {
-    const { status, signal } = spawnSync(command, args, { stdio: 'inherit' })
+    const { status, signal } = spawnSync(command, args, { stdio: 'inherit', env: { ...process.env, ...realAgentEnv() } })
     if (status !== 0) {
       exit ||= signal ? 128 + constants.signals[signal] : 1
       failed.push(signal ? 'a killed step' : command)

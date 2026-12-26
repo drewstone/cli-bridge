@@ -13,7 +13,7 @@ import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { RunRegistry } from '../src/runs/registry.js'
 import { SessionStore } from '../src/sessions/store.js'
 
-const bin = process.env.CLI_BRIDGE_REAL_KIMI_BIN
+const bin = process.env.KIMI_BIN
 
 it.skipIf(!bin)('enforces the local Kimi tool choice at the provider and preserves ordinary coding', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'bridge-kimi-wire-'))
