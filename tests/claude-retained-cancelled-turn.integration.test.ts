@@ -38,6 +38,9 @@ let line = 0
 const id = (prefix) => prefix + '-' + process.pid + '-' + (++line)
 const say = (content) => emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: null, message: { id: id('m'), model: 'claude-sonnet', content } })
 const finish = (text) => {
+  // Claude streams its text as deltas (--include-partial-messages); the shared driver reads the text from them.
+  emit({ type: 'stream_event', session_id: session, parent_tool_use_id: null,
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
   say([{ type: 'text', text }])
   emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false, usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0 })
 }
