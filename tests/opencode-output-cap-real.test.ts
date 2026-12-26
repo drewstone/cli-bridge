@@ -52,7 +52,6 @@ import { RunRegistry } from '../src/runs/registry.js'
 import { continueInterruptedRuns } from '../src/runs/continue-interrupted.js'
 import { hostSpawner } from '../src/executors/host.js'
 import { drainOrphanScope } from '../src/executors/scoped-host.js'
-import { prepareOpencodeHome } from './opencode-prepared-config.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -146,8 +145,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`
-    await prepareOpencodeHome(BIN, { XDG_CONFIG_HOME: join(scratch, 'config') })
-  }, 180_000)
+  })
 
   afterAll(async () => {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]
@@ -182,6 +180,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
 
   async function turn(request: ChatRequest, session: SessionRecord | null = null): Promise<{ deltas: ChatDelta[]; elapsedMs: number }> {
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 60_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
     const started = Date.now()
     const deltas: ChatDelta[] = []
@@ -464,6 +463,7 @@ describe.skipIf(!ENABLED)('a real capped opencode turn', () => {
       metadata: {},
     }
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 60_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const deltas: ChatDelta[] = []
     for await (const delta of backend.chat({
       mode: 'byob',

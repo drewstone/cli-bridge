@@ -146,6 +146,8 @@ export class OpencodeBackend implements NativeSessionBackend {
   readonly textOnlyToolChoice = true
   private readonly spawner: Spawner
   private installedVersion: string | undefined
+  /** The version probe a first turn made because no client had asked for health or the models. */
+  private firstProbe: Promise<unknown> | undefined
   private readonly plugins = new OpencodePluginWarmup()
   private nativeImportProtocolQualified = false
   /** Servers started for the next stateless turn of a launch already seen (opencode-standby.ts). */
@@ -531,7 +533,10 @@ export class OpencodeBackend implements NativeSessionBackend {
       await admitNativeSubscription(req, { env: childEnv, args, envPassthroughKeys, flags: provisioned.flags,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       codingPlan = await openCodeCodingPlanLaunch(req, model, childEnv)
-      // The version the health probe read; before any probe it is unknown, and OpenCode installs as it always has.
+      // Without a version nothing is prepared, and OpenCode's own installer ran for a minute in every turn's private config
+      // directory for as long as no client asked for health or the models (Sandbox gate, 26 Dec: 14 s without a profile,
+      // 70 to 136 s with one). Only the real host runner, as in `health`.
+      if (this.installedVersion === undefined && this.spawner === scopedHostSpawner) await (this.firstProbe ??= this.health().catch(() => undefined))
       await prepareOpencodePluginPackage(this.installedVersion, codingPlan?.env ?? childEnv)
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],

@@ -24,7 +24,6 @@ import { RetainedSessionService, mountRetainedSessions } from '../src/sessions/r
 import { RunRegistry } from '../src/runs/registry.js'
 import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { ensurePrivateDataDirectory } from '../src/runtime/single-instance.js'
-import { prepareOpencodeHome } from './opencode-prepared-config.js'
 
 const frozenProfile: AgentProfile = {
   name: 'native-transfer-conformance', harness: 'opencode',
@@ -86,6 +85,7 @@ describe.skipIf(!enabled)('real OpenCode native context consumer', () => {
     mkdirSync(workspace, { mode: 0o700 })
     mkdirSync(fixtureHome, { mode: 0o700 })
     vi.stubEnv('HOME', fixtureHome)
+    vi.stubEnv('XDG_CONFIG_HOME', join(fixtureHome, 'config'))
     vi.stubEnv('BRIDGE_JAIL_MODE', 'off')
     vi.stubEnv('WORKER_FS_JAIL', '')
     const modelRequests: Array<Record<string, unknown>> = []
@@ -137,7 +137,6 @@ describe.skipIf(!enabled)('real OpenCode native context consumer', () => {
         OPENCODE_CONFIG_CONTENT: fixtureConfig(options.env?.OPENCODE_CONFIG_CONTENT, endpoint),
       },
     })
-    await prepareOpencodeHome(bin, { HOME: fixtureHome, XDG_CONFIG_HOME: join(fixtureHome, 'config') })
     const request = nativeRequest(workspace)
     expect(request.plan.kind).toBe('portable-context-transfer-plan')
     expect(JSON.stringify(request)).not.toContain(omittedMarker)
@@ -145,11 +144,11 @@ describe.skipIf(!enabled)('real OpenCode native context consumer', () => {
     let store: SessionStore | undefined
     let service: RetainedSessionService | undefined
     let runs: RunRegistry | undefined
+    let backend: OpencodeBackend
     const startReceiver = (): Hono => {
       store = new SessionStore(join(directory, 'store'))
-      const registry = new BackendRegistry().register(new OpencodeBackend({
-        bin, timeoutMs: 90_000, stateDir: join(directory, 'native'), spawner,
-      }))
+      backend = new OpencodeBackend({ bin, timeoutMs: 90_000, stateDir: join(directory, 'native'), spawner })
+      const registry = new BackendRegistry().register(backend)
       runs = new RunRegistry({ replayRetentionMs: 60_000, identityRetentionMs: 60_000 })
       service = new RetainedSessionService({ store, registry, runs, healthProbeTimeoutMs: 15_000 })
       const app = new Hono()
@@ -179,6 +178,7 @@ describe.skipIf(!enabled)('real OpenCode native context consumer', () => {
       expect(receipt.status).toBe('replayed')
       expect(receipt.omittedMessageIds).toEqual(['source-omitted'])
       expect(modelRequests).toHaveLength(0)
+      await backend!.health() // a restarted Bridge reads the version again, which lets it prepare the plugin package
       const result = await restarted.request('/v1/chat/completions', {
         method: 'POST', headers, body: JSON.stringify({
           model: 'opencode/fixture/echo', agent_profile: frozenProfile, context_transfer: request,

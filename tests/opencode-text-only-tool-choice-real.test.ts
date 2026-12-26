@@ -32,7 +32,6 @@ import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { prepareOpencodeHome } from './opencode-prepared-config.js'
 import { loadConfig, startServer } from '../src/server.js'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { startScopedInferenceProxy } from '../src/backends/pi-inference-transport.js'
@@ -172,7 +171,6 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
   it.each(cases)('keeps $name profile prompts and tool scope across $mode turns', async ({ name, replace, append, mode }) => {
     const provider = `profile-${name}-${mode}`
     const key = providerConfig(provider, { enabled_providers: [provider], agent: { title: { disable: true } } })
-    await prepareOpencodeHome(BIN, process.env)
     const model = `opencode/${provider}/m`
     const cwd = mkdtempSync(join(scratch, 'retained-'))
     const bridge = await startServer({
