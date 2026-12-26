@@ -698,6 +698,8 @@ export interface BackendHealth {
   version?: string
 }
 
+export type ProfilePermissionPath = 'retained' | 'chat' | 'context-transfer' | 'resume'
+
 export interface Backend {
   readonly name: string
   /** Operator-selected fallback used only when `execution.timeoutMs` is absent. Zero/absent means no deadline. */
@@ -710,6 +712,7 @@ export interface Backend {
   readonly toolCallSpans?: boolean
   /** Both retained turns and ordinary completions enforce a no-tools request. */
   textOnlyTurnRejection?(profile?: AgentProfile | null): string | undefined
+  profilePermissionRejection?(profile: AgentProfile, path: ProfilePermissionPath): string | undefined
   /**
    * The stream yields provider_models when the provider reports serving a different model than requested.
    * Served as `modelReroutes` on `/v1/capabilities` only when the caller asks with `?include=modelReroutes`:

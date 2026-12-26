@@ -9,7 +9,9 @@ import type { SpawnResult } from '../executors/types.js'
 import type { BridgeMode } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { contentToText } from './content.js'
-import { terminalOutcome, type ChatDelta, type ChatRequest } from './types.js'
+import { assertProfilePermissions } from './profile-permissions.js'
+import { resolveAgentProfile } from './profile-support.js'
+import { terminalOutcome, type Backend, type ChatDelta, type ChatRequest } from './types.js'
 
 /** What one runner process showed before it ended, for deciding a continuation. */
 export interface RunnerWatch {
@@ -44,6 +46,7 @@ export interface RunnerInterruption {
 /** A backend that runs one native runner process per call and resumes `session.internalId` natively. */
 export interface NativeResumeBackend {
   readonly name: string
+  profilePermissionRejection?: Backend['profilePermissionRejection']
   runRunner(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal, watch: RunnerWatch): AsyncIterable<ChatDelta>
 }
 
@@ -119,6 +122,7 @@ export async function* continueTurn(
     return
   }
   const tools = [...interruption.openTools].map(([id, name]) => ({ id, name }))
+  assertProfilePermissions(backend, resolveAgentProfile(req, session), 'resume')
   yield { continuation: {
     reason: interruption.reason,
     previous_pid: interruption.pid,

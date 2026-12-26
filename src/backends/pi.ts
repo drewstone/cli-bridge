@@ -28,6 +28,7 @@ import {
   resolveAgentProfile,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
+import { materializedProfilePermissions } from './profile-permissions.js'
 import { contentToText, toolResult } from './content.js'
 import { traceContextToChildEnv } from '../trace/ids.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
@@ -333,6 +334,7 @@ export function resolvePiMcpAdapterInstallPath(): string | null {
 }
 
 export class PiBackend implements NativeSessionBackend {
+  readonly profilePermissionRejection = materializedProfilePermissions('pi')
   readonly name = 'pi'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
