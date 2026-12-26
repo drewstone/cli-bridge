@@ -475,10 +475,6 @@ export class Run {
   private async commitTerminal(status: Exclude<RunStatus, 'running'>): Promise<void> {
     this.log.seal()
     await this.log.flush()
-    // `cancelled` says that nothing of the run is left, and a caller may start its next work on that word. When the
-    // runner could not be proven gone, the run's end is unknown.
-    const gone = status !== 'cancelled' || !this.nativeCancellationRequest
-      || await this.nativeCancellationRequest.then(() => true, () => false)
     if (this.isTerminal() || this.disposed) return
     try {
       this.cancelOutstandingInteractions(status === 'cancelled' ? 'run cancelled' : 'run ended')
@@ -488,7 +484,7 @@ export class Run {
     if (this.lifetimeTimer) clearTimeout(this.lifetimeTimer)
     this.lifetimeTimer = null
     const endedAt = Date.now()
-    let outcome: Exclude<RunStatus, 'running'> = this.canonical.durabilityUnknown() || !gone
+    let outcome: Exclude<RunStatus, 'running'> = this.canonical.durabilityUnknown()
       ? 'unknown'
       : this.failureError instanceof RunLifetimeExceededError ? 'error' : status
     const terminalSnapshot = (): RunSnapshot => ({

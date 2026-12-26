@@ -49,17 +49,12 @@ export async function commitCompletedTurn(input: {
     continues ||= observed.runId === runId
     if (continues) boundary = observed
   }
-  // The runner exited or was stopped inside the turn, by itself or by a cancel. Once its process is gone, its own store
-  // holds the session as far as it got, and the next turn reopens it there (RetainedSessionState.reopens), after it
-  // waited for the proof that nothing of the old process runs (RetainedTurnRunner.beginTurnNow). A cancelled run said
-  // that already, so a close that cannot prove it fails here, and the session is unknown.
-  // A cancelled runner that had only just reopened the session, and said nothing yet, still left the earlier turns.
-  const answered = native.hasHistory?.() === true || (snapshot.status === 'cancelled' && current.turns > 0)
-  const stopped = snapshot.status === 'error' || snapshot.status === 'cancelled'
-  const reopens = !continues && stopped && input.resumesById && answered
+  // The runner exited or was stopped inside the turn. Its own store holds the session as far as it got, and the next
+  // turn reopens it there (RetainedSessionState.reopens), after it waited for the proof that nothing of the old process
+  // runs (RetainedTurnRunner.beginTurnNow).
+  const reopens = !continues && snapshot.status === 'error' && input.resumesById && native.hasHistory?.() === true
   if (reopens) {
     await native.close().catch((error) => {
-      if (snapshot.status !== 'error') throw error
       console.error(`[cli-bridge] the stopped runner of retained session ${JSON.stringify(sessionId)} is not proven gone:`, error)
     })
     continues = true
@@ -73,12 +68,11 @@ export async function commitCompletedTurn(input: {
   if (!latest || latest.runId !== runId) return
   store.updateRetained(sessionId, {
     status:
-      // The cancel's own answer may have marked the session before its process was proven gone.
-      latest.status === 'running' || (reopens && (latest.status === 'unknown' || latest.status === 'cancelled'))
-        ? continues
-          ? 'idle'
-          : snapshot.status === 'cancelled'
-            ? 'cancelled'
+      latest.status === 'running' || (reopens && latest.status === 'unknown')
+        ? snapshot.status === 'cancelled'
+          ? 'cancelled'
+          : continues
+            ? 'idle'
             : 'unknown'
         : latest.status,
     turns: continues ? latest.turns + 1 : latest.turns,
