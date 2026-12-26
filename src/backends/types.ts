@@ -732,6 +732,8 @@ export interface Backend {
    */
   readonly textOnlyToolChoice?: boolean | ((request: ChatRequest, session: SessionRecord | null) => void)
 
+  /** The harness can bind an explicit unattended policy to a one-shot launch. */
+  readonly oneShotUnattendedPolicy?: boolean
   /** Does this backend want to handle requests for `model`? */
   matches(model: string): boolean
 

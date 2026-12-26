@@ -681,6 +681,7 @@ export function mountChatCompletions(
       backend.name,
       parsed.data.interactions,
       parsed.data.interaction_policy,
+      backend.oneShotUnattendedPolicy === true && effectiveExecution?.kind !== 'sandbox' && mode === 'byob',
     )
     if (oneShotInteractionError) return errorResponse(c, oneShotInteractionError)
     if (protectedCredentialHeader !== undefined || protectedBaseUrlHeader !== undefined) {
@@ -731,6 +732,7 @@ export function mountChatCompletions(
         execution_id: exactCoordinates.value.executionId,
       } : {}),
       mode,
+      ...(parsed.data.interaction_policy ? { interaction_policy: parsed.data.interaction_policy } : {}),
       ...(response_format ? { responseFormat: normalizeResponseFormat(response_format) } : {}),
       // `'auto'` is the native default on every harness; translating it to
       // no field keeps an ordinary request byte-identical to one that never
@@ -1740,9 +1742,10 @@ function oneShotInteractionCapabilityError(
   backendName: string,
   interactions: ChatRequest['interactions'] | undefined,
   policy: ChatRequest['interaction_policy'] | undefined,
+  nativeUnattended: boolean,
 ): BackendError | null {
   const requestedKinds = Object.keys(interactions ?? {})
-  if (requestedKinds.length === 0 && policy === undefined) return null
+  if (requestedKinds.length === 0 && (policy === undefined || (nativeUnattended && policy !== 'interactive'))) return null
   const detail = requestedKinds.length > 0
     ? `requested interaction kinds: ${requestedKinds.join(', ')}`
     : `interaction policy: ${policy}`

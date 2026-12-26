@@ -79,7 +79,7 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
     credentials: cursorEnvironment,
     // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
     aliases: ['cursor'],
-    session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
+    session: { models: true, unattended: 'yoloMode', prompt: { replace: 'systemPromptOverride', append: 'rules' } },
     steer: 'interrupt',
   },
 }

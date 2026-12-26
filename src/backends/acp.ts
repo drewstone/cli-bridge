@@ -130,6 +130,7 @@ function renderPrompt(messages: ChatMessage[]): string {
 
 export class AcpBackend implements NativeSessionBackend {
   readonly name: string
+  readonly oneShotUnattendedPolicy: boolean
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   private readonly alias: string
@@ -160,6 +161,7 @@ export class AcpBackend implements NativeSessionBackend {
     this.envPassthroughKeys = [...(opts.envPassthroughKeys ?? []), ...Object.keys(this.env)]
     this.credentials = opts.credentials ?? null
     this.controls = opts.session ?? {}
+    this.oneShotUnattendedPolicy = !!this.controls.unattended
     this.mcpConfigArgs = opts.mcpConfigArgs ?? null
     this.cumulativeUsage = opts.cumulativeUsage ?? false
     this.usageSource = opts.usageSource ?? null
@@ -195,7 +197,7 @@ export class AcpBackend implements NativeSessionBackend {
    * `session/new` `_meta`, then its model and reasoning effort as config options. Refused before any spawn
    * when the agent has no control for one of them.
    */
-  private sessionSetup(req: ChatRequest, session: SessionRecord | null): AcpSessionSetup | undefined {
+  private sessionSetup(req: ChatRequest, session: SessionRecord | null, unattended = false): AcpSessionSetup | undefined {
     const model = this.sessionModel(req.model)
     // Only an agent with session model control takes an effort; the others run their configured one, as before.
     const effort = this.controls.models ? resolveRequestedReasoningEffort(req, session) : null
@@ -209,7 +211,11 @@ export class AcpBackend implements NativeSessionBackend {
       ...(model ? [{ configId: 'model', value: model }] : []),
       ...(effort ? [{ configId: 'reasoning_effort', value: effort }] : []),
     ]
-    return Object.keys(meta).length > 0 || config.length > 0 ? { ...(Object.keys(meta).length > 0 ? { meta } : {}), config } : undefined
+    const permissionMeta = this.controls.unattended ? { [this.controls.unattended]: unattended } : undefined
+    if (permissionMeta) Object.assign(meta, permissionMeta)
+    return Object.keys(meta).length || config.length ? {
+      ...(Object.keys(meta).length ? { meta } : {}), ...(permissionMeta ? { permissionMeta } : {}), config,
+    } : undefined
   }
 
   /**
@@ -291,7 +297,8 @@ export class AcpBackend implements NativeSessionBackend {
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     const promptText = renderPrompt(resolvePromptMessages(req, session, this.name))
-    const setup = this.sessionSetup(req, session)
+    const unattended = req.interaction_policy === 'unattended-allow'
+    const setup = this.sessionSetup(req, session, unattended)
     const env = await this.environment()
     // Profile MCP, or body/header MCP when no profile is present. Schema verified live against
     // `hermes acp`: remote is `{type, name, url, headers:[{name,value}]}`, stdio is
@@ -299,7 +306,8 @@ export class AcpBackend implements NativeSessionBackend {
     const mcp = this.mcpLaunch(req, session)
     const mcpServers = mcp.inline
 
-    const spawned = await this.spawner(this.bin, [...this.unattendedArgs, ...mcp.args], {
+    const args = this.oneShotUnattendedPolicy && !unattended ? this.acpArgs : this.unattendedArgs
+    const spawned = await this.spawner(this.bin, [...args, ...mcp.args], {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd,
       env,
@@ -369,10 +377,15 @@ export class AcpBackend implements NativeSessionBackend {
             // no NativeSession handle or canonical response binding. Selecting an
             // option here would fabricate user approval and bypass the retained
             // interaction contract. Refuse the request and stop the turn.
-            const message = `${this.name} ACP permission requests require a retained native session; cli-bridge cannot answer this request safely`
+            const message = this.oneShotUnattendedPolicy
+              ? req.interaction_policy === 'unattended-allow'
+                ? `${this.name} requested permission in unattended mode; a retained session is required to answer`
+                : `${this.name} unattended permission was not authorized for this one-shot turn`
+              : `${this.name} ACP permission requests require a retained native session; cli-bridge cannot answer this request safely`
             if (!driverError) {
               driverError = new BackendError(message, 'capability_denied')
               rpc.respondError(m.id, -32001, message)
+              wake?.()
               void terminateSpawned(spawned)
             }
           } else if (m.method && m.id !== undefined) {
@@ -413,7 +426,7 @@ export class AcpBackend implements NativeSessionBackend {
       // The agent stays up after a refused step (a server waits for its next request), so a
       // failure must wake the pump itself; otherwise the turn waits for an exit that never comes.
       driver.catch((e: Error) => {
-        driverError = e instanceof BackendError ? e : new BackendError(`${this.name} acp: ${e.message}`, 'upstream')
+        driverError ??= e instanceof BackendError ? e : new BackendError(`${this.name} acp: ${e.message}`, 'upstream')
         wake?.()
       })
 
@@ -465,7 +478,7 @@ export class AcpBackend implements NativeSessionBackend {
     let sessionId: string
     let opened: unknown
     if (previous && (capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)) {
-      opened = await request(capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load', { sessionId: previous, cwd, mcpServers })
+      opened = await request(capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load', { sessionId: previous, cwd, mcpServers, ...(setup?.permissionMeta ? { _meta: setup.permissionMeta } : {}) })
       sessionId = previous
     } else {
       const created = (await request('session/new', { cwd, mcpServers, ...(setup?.meta ? { _meta: setup.meta } : {}) })) as { sessionId?: unknown }

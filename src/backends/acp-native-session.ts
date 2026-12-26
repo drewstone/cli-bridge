@@ -125,6 +125,8 @@ function acpUsageCounts(value: unknown): AcpUsage | undefined {
  * append to the agent's system prompt (Grok, acp-agents.ts).
  */
 export interface AcpSessionControls {
+  /** Boolean session metadata that selects the harness's unattended permission mode. */
+  unattended?: string
   models?: boolean
   prompt?: { replace?: string; append?: string }
 }
@@ -132,6 +134,7 @@ export interface AcpSessionControls {
 /** What a turn's session opens with: `_meta` for `session/new`, then each config option, in order. */
 export interface AcpSessionSetup {
   meta?: Record<string, unknown>
+  permissionMeta?: Record<string, boolean>
   config: Array<{ configId: string; value: string }>
 }
 
@@ -275,7 +278,7 @@ export class AcpNativeSession implements NativeSession {
     let sessionId: string
     if (resumeSessionId && (capabilities?.sessionCapabilities?.resume || capabilities?.loadSession)) {
       const method = capabilities.sessionCapabilities?.resume ? 'session/resume' : 'session/load'
-      opened = await this.call(method, { sessionId: resumeSessionId, cwd, mcpServers }, 'session resume', this.options.requestTimeoutMs, signal)
+      opened = await this.call(method, { sessionId: resumeSessionId, cwd, mcpServers, ...(setup?.permissionMeta ? { _meta: setup.permissionMeta } : {}) }, 'session resume', this.options.requestTimeoutMs, signal)
       sessionId = resumeSessionId
     } else {
       const created = await this.call('session/new', { cwd, mcpServers, ...(setup?.meta ? { _meta: setup.meta } : {}) },

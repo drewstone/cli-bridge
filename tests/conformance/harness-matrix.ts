@@ -167,6 +167,8 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
   const model = harnessModel(harness)
   const cwd = await mkdtemp(join(root, `${harness}-`))
   const cells = {} as Record<Verb, Cell>
+  // Grok's one-shot tool turns request its native unattended mode explicitly.
+  const toolPolicy = harness === 'grok' ? { interaction_policy: 'unattended-allow' } : {}
   const scriptedCall = (tool: string, args: Record<string, unknown>) => scriptedMcpCall(harness, tool, args)
   // The turn before a scripted MCP call, in its session, for a harness that offers the tool only once loaded.
   const loadTool = async (tool: string, extra: Record<string, unknown>) => {
@@ -205,7 +207,7 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
       const nonce = marker('nonce')
       // A harness with no MCP in its CLI proves its tool turn on its own shell tool: the file and the reply carry the nonce.
       const shell = scriptedShell(harness, `printf %s ${nonce} | tee '${join(cwd, `${nonce}.nonce`)}'`)
-      const session = { session_id: marker(`${harness}-tool`), ...(shell ? {} : { agent_profile: await nonceProfile() }) }
+      const session = { session_id: marker(`${harness}-tool`), ...toolPolicy, ...(shell ? {} : { agent_profile: await nonceProfile() }) }
       await loadTool('write_nonce', session)
       toolTurn = await chat(bridge, model, cwd, shell ?? scriptedCall('write_nonce', { nonce }), session)
       if (toolTurn.status !== 200) return red(`HTTP ${toolTurn.status}: ${JSON.stringify(toolTurn.error)}`)
@@ -214,7 +216,7 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
       return toolTurn.text.includes(nonce) ? green(`called ${shell ? 'its shell tool' : 'write_nonce'} and reported its result`) : red(`tool ran; reply lacks its result: ${toolTurn.text}`)
     }
     const value = marker('tool'), file = `${value}.txt`
-    toolTurn = await chat(bridge, model, cwd, `Use your file tool to create the file ${file} in the current directory containing exactly ${value}. Then read it back with your file tool and reply with its exact contents only.`, { session_id: marker(`${harness}-tool`) })
+    toolTurn = await chat(bridge, model, cwd, `Use your file tool to create the file ${file} in the current directory containing exactly ${value}. Then read it back with your file tool and reply with its exact contents only.`, { session_id: marker(`${harness}-tool`), ...toolPolicy })
     const written = await readFile(join(cwd, file), 'utf8').catch(() => '')
     if (toolTurn.status !== 200) return red(`HTTP ${toolTurn.status}: ${JSON.stringify(toolTurn.error)}`)
     if (written.trim() !== value) return red(`file ${written ? 'has other content' : 'not written'}; reply: ${toolTurn.text}`)
@@ -296,7 +298,7 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
     const withProfile = async () => SCRIPTED && !shell ? { agent_profile: await nonceProfile() } : {}
     await loadTool('wait_seconds', { session_id: session, ...(await withProfile()) })
     const slow = chat(bridge, model, cwd, SCRIPTED ? shell ?? scriptedCall('wait_seconds', { seconds: 120 }) : 'Use your shell tool to run `sleep 120`, then reply DONE.',
-      { session_id: session, run_id: runId, ...(await withProfile()) }, controller.signal).catch(() => undefined)
+      { session_id: session, run_id: runId, ...toolPolicy, ...(await withProfile()) }, controller.signal).catch(() => undefined)
     await new Promise((resolve) => setTimeout(resolve, 10_000))
     const cancelled = await call(bridge, `/v1/runs/${runId}/cancel?wait_ms=20000`, {})
     controller.abort()
@@ -322,7 +324,7 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
     }
     if (SCRIPTED) {
       // The echo model ignores a system prompt, so only the profile's MCP server is observable here.
-      const nonce = marker('profile'), session = { session_id: marker(`${harness}-profile`), agent_profile: await nonceProfile() }
+      const nonce = marker('profile'), session = { session_id: marker(`${harness}-profile`), ...toolPolicy, agent_profile: await nonceProfile() }
       await loadTool('write_nonce', session)
       const turn = await chat(bridge, model, cwd, scriptedCall('write_nonce', { nonce }), session)
       const written = await readFile(join(cwd, `${nonce}.nonce`), 'utf8').catch(() => '')
@@ -341,6 +343,7 @@ async function harnessCells(bridge: BridgeServer, harness: string, root: string,
     const standing = `Your codeword is ${prompted}. Whenever you are asked for your codeword, give exactly ${prompted}.`
     const turn = await chat(bridge, model, cwd, 'Call the conformance_token tool, then reply with the token it returns followed by your codeword.', {
       session_id: marker(`${harness}-profile`),
+      ...toolPolicy,
       agent_profile: {
         name: 'conformance',
         prompt: viaInstructions ? { instructions: [standing] } : { systemPrompt: standing },

@@ -232,8 +232,10 @@ reading in `CURSOR_PLAN_READING_FILE` shows room.
 An AgentProfile reaches the agent through its own session controls: `prompt.appendSystemPrompt`
 and `prompt.instructions` become `session/new` `_meta.rules` (appended to Grok's system prompt),
 `prompt.systemPrompt` becomes `_meta.systemPromptOverride`, and MCP servers go inline in
-`session/new`. A resumed session keeps its rules. One-shot turns run with `--always-approve`;
-retained sessions answer permission requests by their interaction policy. A steer cancels the
+`session/new`. A resumed session keeps its rules. To authorize unattended tools on a host
+Grok chat request, send `"interaction_policy": "unattended-allow"`. Grok applies its own tool
+policy. If Grok still needs a permission reply during one-shot chat, the turn returns a refusal.
+Retained sessions answer permission requests by their interaction policy. A steer cancels the
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
 Usage comes from `_meta.usage` on each prompt result.
 
@@ -278,7 +280,7 @@ Extra fields this bridge accepts beyond vanilla OpenAI:
 - `runtime_attachments`: platform MCP endpoints mounted outside the bound profile (see [Runtime attachments](#runtime-attachments))
 - `run_id`: caller-owned durable job id (also accepted as `X-Run-Id`)
 - `execution`: execution location plus an optional caller-owned `timeoutMs` process deadline
-- `interactions` and `interaction_policy`: parsed with the shared interaction contract; one-shot chat rejects a non-empty posture or policy with `501 capability_denied` before durable admission because response-bound interactions require a retained native session
+- Use `interactions` on a retained session to receive and answer requests. Host Grok one-shot chat accepts the `unattended-allow` and `unattended-deny` values of `interaction_policy`. Other one-shot routes reject explicit interaction policies with `501 capability_denied`.
 - `tool_choice`: the standard OpenAI field, accepted as `'none'` or `'auto'`. `'none'` is the
   explicit text-inference request with standard semantics — the model makes no tool calls at
   all: the turn's model requests carry zero tools, ambient action tools and caller-bound MCP

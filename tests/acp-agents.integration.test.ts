@@ -74,23 +74,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
-    if (text === 'inspect profile') {
-      let rules = ''
-      if (flavor === 'grok' && process.env.GROK_HOME) {
-        const config = path.join(process.env.GROK_HOME, 'config.toml')
-        if (fs.existsSync(config)) rules = fs.readFileSync(config, 'utf8')
-        const deny = /\[permission\][^[]*?deny\s*=\s*\[([^\]]*)\]/su.exec(rules)?.[1] || ''
-        return answer(message.id, params.sessionId, JSON.stringify({ edit: deny.includes('"Edit"'), shell: deny.includes('"Bash"') }))
-      }
-      if (flavor === 'hermes' && process.env.HERMES_HOME) {
-        const config = path.join(process.env.HERMES_HOME, 'config.yaml')
-        if (fs.existsSync(config)) rules = fs.readFileSync(config, 'utf8')
-        return answer(message.id, params.sessionId, JSON.stringify({ edit: process.env.HERMES_WRITE_SAFE_ROOT === '/dev/null',
-          shell: rules.includes('disabled_toolsets') && rules.includes('terminal') && rules.includes('code_execution') }))
-      }
-      return answer(message.id, params.sessionId, JSON.stringify({ edit: false, shell: false }))
-    }
-    if (flavor === 'grok' && text === 'needs permission' && !unattended)
+    if (flavor === 'grok' && (text === 'needs permission' && !unattended || text === 'always ask'))
       return send({ id: 499, method: 'session/request_permission', params: { sessionId: params.sessionId,
         toolCall: { kind: 'other', title: 'fixture' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
     if (held !== null) {
@@ -120,7 +104,8 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
   const saved = { copilot: process.env.COPILOT_PROVIDER_BASE_URL, grok: process.env.GROK_MODELS_BASE_URL, dsh: process.env.DSH_HOME }
   beforeAll(async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'acp-agents-')))
-    await mkdir(join(root, 'bin'))
+    await mkdir(join(root, 'bin', 'state'), { recursive: true })
+    await writeFile(join(root, 'bin', 'state', 'calls.jsonl'), '')
     const bins: Record<string, string> = {}
     for (const flavor of ['copilot', 'qwen', 'grok', 'hermes', 'dsh']) {
       bins[flavor] = join(root, 'bin', `${flavor}.cjs`)
@@ -148,7 +133,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     await mkdir(cwd)
     return cwd
   }
-  const calls = async (cwd: string) => (await readFile(join(root, 'bin', 'state', 'calls.jsonl'), 'utf8')).trim().split('\n')
+  const calls = async (cwd: string) => (await readFile(join(root, 'bin', 'state', 'calls.jsonl'), 'utf8')).trim().split('\n').filter(Boolean)
     .map((line) => JSON.parse(line) as Call).filter((call) => call.cwd === cwd)
   const post = async (path: string, body: unknown) => {
     const response = await fetch(`${bridge.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -220,8 +205,8 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
 
   it('applies Grok unattended permission to the requested one-shot turn, including continuation', async () => {
     const cwd = await workspace('grok-one-shot'), session_id = `grok-${randomBytes(3).toString('hex')}`
-    const chat = (interaction_policy?: string) => post('/v1/chat/completions', { model: 'grok', session_id, cwd,
-      stream: false, messages: [{ role: 'user', content: 'needs permission' }], interaction_policy })
+    const chat = (interaction_policy?: string, content = 'needs permission') => post('/v1/chat/completions', { model: 'grok', session_id, cwd,
+      stream: false, messages: [{ role: 'user', content }], interaction_policy })
     for (let turn = 0; turn < 2; turn++) {
       const result = await chat('unattended-allow')
       expect(result.status, JSON.stringify(result.body)).toBe(200)
@@ -232,24 +217,31 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       expect(result.status).toBe(501)
       expect(result.body.error).toMatchObject({ type: 'capability_denied', message: expect.stringMatching(/unattended.*(denied|not authorized|not allowed)/i) })
     }
-    expect((await calls(cwd)).filter((call) => call.method === 'launch').every((call) =>
-      !call.args?.includes('--always-approve'))).toBe(true)
+    const unexpected = await chat('unattended-allow', 'always ask')
+    expect(unexpected.status).toBe(501)
+    expect(unexpected.body.error).toMatchObject({ type: 'capability_denied', message: expect.stringContaining('retained session') })
+    const log = await calls(cwd)
+    expect(log.filter((call) => call.method === 'launch').map((call) => call.args?.includes('--always-approve')))
+      .toEqual([true, true, false, false, true])
+    expect(log.filter((call) => ['session/new', 'session/load'].includes(call.method)).map((call) => call.params?._meta?.yoloMode))
+      .toEqual([true, true, false, false, true])
   }, 40_000)
 
-  it.each(['grok', 'hermes'])('opens one-shot and retained %s turns with the profile’s native shell and edit restrictions', async (model) => {
-    const reader = { name: 'reader', permissions: { edit: 'deny', write: 'deny', bash: 'deny' } }
-    const response = await post('/v1/chat/completions', { model, cwd: await workspace(model), stream: false,
-      messages: [{ role: 'user', content: 'inspect profile' }], agent_profile: reader })
-    expect(response.status, JSON.stringify(response.body)).toBe(200)
-    const expected = 'echo ' + JSON.stringify({ edit: true, shell: true })
-    expect(response.body.choices[0].message.content).toBe(expected)
-    const session = await retained(model, `${model}-reader`, reader)
-    try {
-      expect(textOf(await runEvents(await session.turn('inspect profile')))).toBe(expected)
-    } finally {
-      await post(`/v1/sessions/${session.id}/close`, {})
+  it.each(['grok', 'hermes'])('refuses restricted %s profiles before chat or retained launch', async (model) => {
+    const rules = { edit: 'deny', write: 'deny', bash: 'deny' }
+    const profiles = [{ name: 'reader', permissions: rules }, { name: 'delegated',
+      subagents: { worker: { description: 'Checks the result', prompt: 'Check the result.', permissions: rules } } }]
+    for (const agent_profile of profiles) {
+      const cwd = await workspace(model)
+      const chat = await post('/v1/chat/completions', { model, cwd, stream: false, messages: [{ role: 'user', content: 'hi' }],
+        ...(model === 'grok' ? { interaction_policy: 'unattended-allow' } : {}), agent_profile })
+      expect(chat.status, JSON.stringify(chat.body)).toBe(501)
+      expect(chat.body.error).toMatchObject({ type: 'capability_denied', provider_dispatch: 'not_started' })
+      const native = await post('/v1/sessions', { id: `reader-${randomBytes(3).toString('hex')}`, model, cwd, agent_profile })
+      expect(native.status, JSON.stringify(native.body)).toBe(501)
+      expect(await calls(cwd)).toEqual([])
     }
-  }, 40_000)
+  })
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {
     const session = await retained('github-copilot', 'copilot-usage')
