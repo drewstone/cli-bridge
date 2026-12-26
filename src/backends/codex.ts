@@ -22,6 +22,7 @@ import {
   resolveAgentProfile,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
+import { materializedProfilePermissions } from './profile-permissions.js'
 import {
   codexMcpThreadConfig,
   materializeMcpServersForCodex,
@@ -91,6 +92,7 @@ export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown>
 }
 
 export class CodexBackend implements NativeSessionBackend {
+  readonly profilePermissionRejection = materializedProfilePermissions('codex')
   readonly userHostConfiguration = true
   readonly nativeResume = true
   readonly nativeImageInput = true

@@ -18,6 +18,7 @@ import {
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../../backends/registry.js'
+import { assertProfilePermissions } from '../../backends/profile-permissions.js'
 import type { ChatRequest, NativeSession } from '../../backends/types.js'
 import { RunAdmissionClosedError, RunIdentityConflictError, type Run, type RunRegistry } from '../../runs/registry.js'
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
@@ -346,6 +347,8 @@ export class RetainedTurnRunner {
       )
     }
     const existingNative = existingControl?.session ?? null
+    assertProfilePermissions(backend, config.profile as AgentProfile | undefined,
+      retained.internalId && !existingNative ? 'resume' : 'retained')
     // The session's runner ended, but a command it had started can outlive it, as on a host that is out of memory.
     const leftSomething = reopening && activeRun ? await activeRun.lostRunnerLeftSomething().catch((cause) => {
       console.error(`[cli-bridge] no new runner starts for retained session ${JSON.stringify(id)}:`, cause)
@@ -550,6 +553,7 @@ export class RetainedTurnRunner {
           const release = run.reserveNativeControlAttachment()
           try {
             const nativeSessionId = dead.providerSessionId()
+            assertProfilePermissions(backend, request.agent_profile, 'resume')
             await this.admitSubscription?.(request, backend.name, run.signal)
             runner = await startRunner({ ...this.state.require(id), internalId: nativeSessionId })
             // Losing the runner marked the session unknown; a close or another run in between wins.

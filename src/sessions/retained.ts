@@ -15,6 +15,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { Backend, NativeRunnerCommand, NativeSessionBackend } from '../backends/types.js'
 import type { BackendRegistry } from '../backends/registry.js'
+import { assertProfilePermissions } from '../backends/profile-permissions.js'
 import { boundedProbe, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import {
   type RetainedSessionRecord,
@@ -240,6 +241,7 @@ export class RetainedSessionService {
       healthProbeTimeoutMs: this.healthProbeTimeoutMs,
       signal,
     })
+    assertProfilePermissions(backend, profile, providerOptions?.nativeSessionId === undefined ? 'retained' : 'resume')
     if (providerOptions?.outputSchema !== undefined) {
       if (!agentOutputSchema.safeParse(providerOptions.outputSchema).success) {
         throw new RetainedSessionError(

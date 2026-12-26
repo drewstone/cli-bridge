@@ -36,6 +36,7 @@ import {
   provisionProfileWorkspace,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
+import { materializedProfilePermissions } from './profile-permissions.js'
 import {
   buildMcpAllowList,
   writeMcpConfigFile,
@@ -252,6 +253,7 @@ export interface ClaudeBackendOptions {
 }
 
 export class ClaudeBackend implements Backend {
+  readonly profilePermissionRejection = materializedProfilePermissions('claude-code')
   readonly name: string
   readonly defaultExecutionTimeoutMs: number
   protected readonly bin: string
