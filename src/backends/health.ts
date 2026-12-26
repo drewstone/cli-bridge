@@ -112,11 +112,13 @@ export function noteLoginStatus(backend: Backend, detail: string | null): void {
 }
 
 /**
- * Whether a turn ran on the one login this host holds for its runner. OpenCode, Pi and others hold a key per provider, so
- * one refused key does not sign them out; a turn in a sandbox, or on the caller's own key or endpoint, never used the login.
+ * Whether a turn ran on the one login this host holds for its runner. OpenCode, Pi and others hold a key per provider, and
+ * Grok also runs Cursor's account, so one refused key does not sign them out; a turn in a sandbox, or on the caller's own
+ * key or endpoint, never used the login.
  */
+const ONE_LOGIN: ReadonlySet<string> = new Set(['claude-code', 'codex', 'github-copilot', 'qwen-code'])
 function usesHostLogin(backend: Backend, req: ChatRequest): boolean {
-  return (backend.name === 'claude-code' || backend.name === 'codex') && req.execution?.kind !== 'sandbox' && !req.protectedModelCredential
+  return ONE_LOGIN.has(backend.name) && req.execution?.kind !== 'sandbox' && !req.protectedModelCredential
     && !Object.keys(req.env ?? {}).some((name) => /_(?:BASE_URL|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|OAUTH_TOKEN)$/.test(name))
 }
 
