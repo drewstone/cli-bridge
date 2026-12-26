@@ -306,6 +306,7 @@ async function exactCancellation(
   const cancelRequested = runs.cancel(runId)
   const snapshot = await terminalSnapshot(run, waitMs.value)
   setRunHeaders(c, snapshot)
+  console.error('DBG route', runId, cancelRequested, snapshot.status, snapshot.terminal)
   if (snapshot.status === 'unknown') {
     const unknown = cancellationAcknowledgement({
       operationId: request.operationId,
