@@ -281,6 +281,18 @@ describe('CodexBackend turn outcome after an `error` event', () => {
       .toMatchObject({ finish_reason: 'error', error: { message: 'codex: You have hit your usage limit.' } })
   })
 
+  it.each([['alone', []], ['before a turn.failed with the same words', [{ type: 'turn.failed', error: { message: 'Selected model is at capacity.' } }]]])(
+    'keeps the code of a refusal that Codex reports %s', async (_when, rest) => {
+      const refusal = { type: 'error', message: 'Selected model is at capacity.', codex_error_info: 'server_overloaded' }
+      expect((await run([THREAD, refusal, ...rest], 1)).at(-1))
+        .toMatchObject({ finish_reason: 'error', error: { type: 'server_overloaded', message: `codex: ${refusal.message}` } })
+    })
+
+  it('fails a turn whose error comes after the answer', async () => {
+    expect((await run([THREAD, MESSAGE_ITEM, TURN_DONE, { type: 'error', message: 'late failure' }])).at(-1))
+      .toMatchObject({ finish_reason: 'error', error: { message: 'codex: late failure' } })
+  })
+
   it('fails a turn that ended without completing', async () => {
     expect((await run([THREAD, RETRIED])).at(-1)).toMatchObject({ finish_reason: 'error', error: { message: `codex: ${RETRIED.message}` } })
   })

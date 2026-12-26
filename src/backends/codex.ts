@@ -422,11 +422,13 @@ export class CodexBackend implements NativeSessionBackend {
           continue
         }
 
-        // Codex prints `error` for a dropped stream it is about to retry too, so only `turn.failed`, the exit
-        // status and a missing `turn.completed` decide that the turn failed.
+        // Codex prints `error` for a dropped stream it is about to retry too, so only `turn.failed`, an error after
+        // `turn.completed`, the exit status and a missing `turn.completed` decide that the turn failed.
         if (type === 'error' || type === 'turn.failed') {
-          turnFailed ||= type === 'turn.failed'
-          sawError = codexFailureReason(asRecord(ev.error) ?? ev)
+          turnFailed ||= type === 'turn.failed' || sawTerminal
+          const reason = codexFailureReason(asRecord(ev.error) ?? ev)
+          // `turn.failed` repeats the words of the `error` before it, without the code.
+          if (reason.type !== 'upstream' || reason.message !== sawError?.message) sawError = reason
           continue
         }
 
@@ -505,7 +507,8 @@ export class CodexBackend implements NativeSessionBackend {
         yield { finish_reason: 'error', internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      if (sawError && (turnFailed || (!sawTerminal && closed.code === 0))) {
+      // Codex exits 1 for a turn the provider refused; any other status is Codex itself dying.
+      if (sawError && (turnFailed || closed.code === 1 || (!sawTerminal && closed.code === 0))) {
         // Ended through the delta envelope, not a throw: `BackendError.code` is the
         // bridge's own closed taxonomy and cannot carry a provider discriminant, while
         // the terminal error delta reaches the caller with it. The route answers both
