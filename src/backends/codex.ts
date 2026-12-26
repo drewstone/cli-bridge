@@ -392,6 +392,7 @@ export class CodexBackend implements NativeSessionBackend {
         throw new BackendError('codex subprocess has no stdout pipe', 'upstream')
       }
       let sawError: BackendFailureReason | null = null
+      let turnFailed = false
       let sawTerminal = false
       let usage: ChatDelta['usage']
       const servedModels = new Set<string>()
@@ -419,8 +420,11 @@ export class CodexBackend implements NativeSessionBackend {
           continue
         }
 
-        if (type === 'error') {
-          sawError = codexFailureReason(ev)
+        // Codex prints `error` for a dropped stream it is about to retry too, so only `turn.failed`, the exit
+        // status and a missing `turn.completed` decide that the turn failed.
+        if (type === 'error' || type === 'turn.failed') {
+          turnFailed ||= type === 'turn.failed'
+          sawError = codexFailureReason(asRecord(ev.error) ?? ev)
           continue
         }
 
@@ -499,7 +503,7 @@ export class CodexBackend implements NativeSessionBackend {
         yield { finish_reason: 'error', internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      if (sawError) {
+      if (sawError && (turnFailed || (!sawTerminal && closed.code === 0))) {
         // Ended through the delta envelope, not a throw: `BackendError.code` is the
         // bridge's own closed taxonomy and cannot carry a provider discriminant, while
         // the terminal error delta reaches the caller with it. The route answers both
@@ -510,7 +514,7 @@ export class CodexBackend implements NativeSessionBackend {
         yield { ...terminalOutcome('codex', sawError, emittedToolCall), internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      await assertSuccessfulHarnessExit(spawned, 'codex', () => publicCodexStderr(stderr))
+      await assertSuccessfulHarnessExit(spawned, 'codex', () => [publicCodexStderr(stderr).trim(), sawError?.message].filter(Boolean).join('\n'))
       if (!sawTerminal)
         throw new BackendError('Codex launch ended without a native terminal event', 'parse_error')
       if (await finishProcess() !== 'stopped')
