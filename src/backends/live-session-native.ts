@@ -265,6 +265,8 @@ export interface OpenNativeSessionOptions {
   calls?: SessionStart['calls']
   /** An agent session id to continue; null opens a new one. */
   resumeSessionId: string | null
+  /** The one turn `resumeSessionId` had was stopped, so an ACP agent that never saved it is given a new session. */
+  resumeMayBeUnsaved?: boolean
   setup?: AcpSessionSetup
   /** The agent's own record of its token counts, for a launch whose `usage` is `session-store`. */
   usageSource?: AcpUsageSource
@@ -443,11 +445,11 @@ export class LiveNativeSession implements NativeSession {
       ...(this.options.calls?.length ? { calls: this.options.calls } : {}),
     }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
-    const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
+    const session = (resumed: boolean) => ({ meta: resumed && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] })
     const launch = this.launch
-    const opening = launch.kind !== 'acp' ? openDriver(launch, this.transport, start, session) : (async () => {
-      this.connection = await connectAcp(this.transport, { timeoutMs: requestTimeoutMs })
-      return await this.connection.open(launch, start, session,
+    const opening = launch.kind !== 'acp' ? openDriver(launch, this.transport, start, session(!!resumeSessionId)) : (async () => {
+      const connection = this.connection = await connectAcp(this.transport, { timeoutMs: requestTimeoutMs })
+      const open = (from: SessionStart, resumed: boolean) => connection.open(launch, from, session(resumed),
         {
           mcpServers: mcpServers as unknown as AcpMcpServer[],
           onUpdate: (frame) => {
@@ -457,6 +459,11 @@ export class LiveNativeSession implements NativeSession {
             if (this.receipt && state) state.receipts -= 1
           },
         })
+      try { return await open(start, !!resumeSessionId) } catch (error) {
+        // The agent answered that it does not hold the session.
+        if (!resumeSessionId || !this.options.resumeMayBeUnsaved || !rpcAnswer(error)) throw error
+        return await open({ mode: 'new', cwd }, false)
+      }
     })()
     const aborted = new Promise<never>((_, reject) => {
       const fail = (): void => reject(new BackendError(`${name} acp session start was cancelled`, 'aborted'))

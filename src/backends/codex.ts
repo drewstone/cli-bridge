@@ -43,7 +43,7 @@ import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } fro
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { confirmedExecReport, publicCodexStderr, publicCodexText } from './codex-diagnostics.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth } from './codex-auth.js'
+import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth, refreshExpiringCodexAuth } from './codex-auth.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentCapabilities, type ContextTransferRequest } from '@tangle-network/agent-interface'
 import { CODEX_NATIVE_IMPORT_SINCE, CodexContextTransfer, validateCodexContextTransfer } from './codex-context-transfer.js'
 import { nativeImportVersion } from './native-import-version.js'
@@ -262,7 +262,7 @@ export class CodexBackend implements NativeSessionBackend {
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, turnControls } = await this.launch(req, session,
+    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, turnControls, refreshAuth } = await this.launch(req, session,
       signal ?? new AbortController().signal, { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
     const cleanup = capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState
     if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
@@ -286,8 +286,11 @@ export class CodexBackend implements NativeSessionBackend {
       publicStderr: publicCodexStderr,
       publicText: publicCodexText,
     }, signal)
+    const turn = native.turn.bind(native)
     return Object.assign(native, {
       ...(capture && { captureTurn: capture.bind(native) }),
+      // The runner outlives its first turn, and the account may have come near its expiry since.
+      ...(refreshAuth && { async *turn(...args: Parameters<typeof turn>) { await refreshAuth(args[1]); yield* turn(...args) } }),
       ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
       // A later turn reuses this server, so it re-presents the launch that was admitted.
       async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
@@ -299,9 +302,8 @@ export class CodexBackend implements NativeSessionBackend {
 
   /**
    * The command list of a short-lived app-server started the way a session's runner starts. It opens no thread
-   * and calls no model. A session with a live runner asks that runner instead (its session's `commands`):
-   * an unconfined subscription runner holds the account queue for its whole life, so a second process waits
-   * behind it, and this one gives up after {@link COMMANDS_TIMEOUT_MS}.
+   * and calls no model. A session with a live runner asks that runner instead (its session's `commands`).
+   * This one gives up after {@link COMMANDS_TIMEOUT_MS}.
    */
   async nativeCommands(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
@@ -560,7 +562,9 @@ export class CodexBackend implements NativeSessionBackend {
     /** `thread/start` config overrides: the request's MCP servers when the thread runs on the user's own Codex home. */
     threadConfig?: Record<string, unknown>
     /** What the row's controls ask of each turn on the app-server wire (its model, as a `turn/start` field). */
-    turnControls: ResolvedControls['calls'] }> {
+    turnControls: ResolvedControls['calls']
+    /** Refreshes the shared account before a turn that would outlast its token; absent when the runner cannot rotate it. */
+    refreshAuth?: (signal: AbortSignal) => Promise<void> }> {
     // The host user's configuration is the user's own Codex home: its config.toml with their MCP servers, AGENTS.md,
     // skills, prompts, hooks and thread store. The Bridge reads it in place and writes nothing there, so no private
     // home is made and the request's MCP servers travel as thread config overrides.
@@ -603,7 +607,7 @@ export class CodexBackend implements NativeSessionBackend {
       // codex exec resume <id> [prompt]
     }
 
-    // Session leases own native state; the account turn lease owns auth rotation.
+    // Session leases own native state; the account queue owns auth rotation.
     // Keep native state across turns, but regenerate MCP config and auth links.
     const mcpServers = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true })
     const externalId = req.session_id ?? session?.externalId
@@ -644,26 +648,26 @@ export class CodexBackend implements NativeSessionBackend {
     if (provisioned.receipt && !userSetup) args.push(...CODEX_DISABLED_FEATURE_ARGS)
     const nativeConfigFlags = codexConfigFlags(args)
     args.push(...tail)
-    let releaseHostAuth: (() => void) | undefined
     let codexHome: ReturnType<typeof materializeMcpServersForCodex>
     let jailHome: Awaited<ReturnType<typeof prepareCodexJailAuth>> | undefined
     const releaseState = (): void => {
       try { codexHome?.cleanup() } finally {
         try { jailHome?.cleanup() } finally {
-          try { releaseHostAuth?.() } finally { provisioned.cleanup?.() }
+          provisioned.cleanup?.()
         }
       }
     }
+    // Only an unconfined file-backed ChatGPT turn can rotate the shared host credential. Its token is refreshed in the
+    // queue first, so turns, and sessions that stay open, then run side by side: a runner that still refreshes re-reads
+    // auth.json before it does (codex-rs login `refresh_token_with_reason`, 0.172.0). Codex exec prefers env API keys and
+    // access tokens. A session on the user's own Codex home is one more of that user's terminals, which refresh alone.
+    const refreshAuth = !userSetup && !req.jailSpec && authSourcePath && !hasCodexEnvAuth(launchEnv) && isCodexSubscriptionAuth(authSourcePath)
+      ? async (turnSignal: AbortSignal): Promise<void> => {
+        const release = await this.acquireAuthPreparation(turnSignal)
+        try { await refreshExpiringCodexAuth(this.opts.bin, authSourcePath, req.execution?.timeoutMs ?? this.opts.timeoutMs, turnSignal) } finally { release() }
+      } : undefined
     try {
-      // Only an unconfined file-backed ChatGPT turn can rotate the shared host
-      // credential during inference. Use the effective launch env after profile
-      // materialization; Codex exec prefers env API keys and access tokens.
-      // A session on the user's own Codex home takes no lease: it is one more of that user's terminals, which the
-      // Bridge never serialized. A retained runner would hold the lease until it closes, so a second session's
-      // turn would wait for the first session to end.
-      if (!userSetup && !req.jailSpec && !hasCodexEnvAuth(launchEnv) && isCodexSubscriptionAuth(authSourcePath)) {
-        releaseHostAuth = await this.acquireAuthPreparation(signal)
-      }
+      await refreshAuth?.(signal)
       codexHome = userSetup ? null : materializeMcpServersForCodex(
         mcpServers,
         authSourcePath,
@@ -783,7 +787,7 @@ export class CodexBackend implements NativeSessionBackend {
       throw error
     }
     const threadConfig = userSetup ? codexMcpThreadConfig(mcpServers) : undefined
-    return { cwd, spawned, releaseState, invocation, readOnly, capture, turnControls: controls.calls, ...(threadConfig ? { threadConfig } : {}) }
+    return { cwd, spawned, releaseState, invocation, readOnly, capture, turnControls: controls.calls, ...(refreshAuth ? { refreshAuth } : {}), ...(threadConfig ? { threadConfig } : {}) }
   }
 
   private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {

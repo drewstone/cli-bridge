@@ -18,12 +18,13 @@ import {
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../../backends/registry.js'
-import type { ChatRequest, NativeSession } from '../../backends/types.js'
+import type { Backend, ChatRequest, NativeSession } from '../../backends/types.js'
 import { RunAdmissionClosedError, RunIdentityConflictError, type Run, type RunRegistry } from '../../runs/registry.js'
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { admittedTurnInteractions, isNativeBackend } from './capabilities.js'
 import { nativeTurnOptions } from './turn-options.js'
+import { noteTurnLogin } from '../../backends/health.js'
 import {
   retainedBoundaryBinding,
   staleBoundaryExpectation,
@@ -533,7 +534,7 @@ export class RetainedTurnRunner {
         signal: run.signal,
         resumesById: backend.nativeResume === true,
         ...(leftSomething ? { notice: { type: 'warning', code: 'runner_killed_outside', message: KILLED_FROM_OUTSIDE } } : {}),
-        turn: (current, restarted) => canonicalTurn({
+        turn: (current, restarted) => notingLogin(backend, request, canonicalTurn({
           native: current,
           toolChoice: input.tool_choice,
           // The images reached the runner with the message, which its session already holds.
@@ -548,7 +549,7 @@ export class RetainedTurnRunner {
           interactions,
           interactionPolicy,
           answerInteraction: (interaction, decision) => this.answerInteraction(interaction, decision),
-        }),
+        })),
         letGo: (dead) => run.releaseLostNativeControl(dead),
         restart: async (dead) => {
           const release = run.reserveNativeControlAttachment()
@@ -829,6 +830,15 @@ export class RetainedTurnRunner {
       ...(runtimeAttachments ? { runtimeAttachments } : {}),
       metadata,
     }
+  }
+}
+
+/** Hands /health what the turn's end says of the runner's login. */
+async function* notingLogin(backend: Backend, request: ChatRequest, turn: ReturnType<typeof canonicalTurn>): ReturnType<typeof canonicalTurn> {
+  for await (const input of turn) {
+    if (input.event.type === 'status' && input.event.status === 'completed') noteTurnLogin(backend, request)
+    else if (input.event.type === 'status' && input.event.status === 'failed') noteTurnLogin(backend, request, input.event.detail ?? '')
+    yield input
   }
 }
 
