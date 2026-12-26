@@ -55,8 +55,8 @@ const health = async (query: string, name: string) => {
   const body = await response.json() as { status: string; backends: Row[] }
   return { code: response.status, row: body.backends.find((row) => row.name.startsWith(name))! }
 }
-const turn = async () => (await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ model: 'codex', stream: false, messages: [{ role: 'user', content: 'hello' }] }) })).status
+const turn = async (own: object = {}) => (await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ model: 'codex', stream: false, messages: [{ role: 'user', content: 'hello' }], ...own }) })).status
 
 it('does not call a signed-out runner ready, says how to sign in, and reports it ready once it is', async () => {
   const signedOut = { state: 'error', version: '2.1.334 (Claude Code)', detail: 'signed out; sign in with: claude auth login' }
@@ -71,6 +71,9 @@ it('does not call a signed-out runner ready, says how to sign in, and reports it
 it('does not call a runner ready after a turn was refused as signed out, until a turn works', async () => {
   expect((await health('?force=1', 'codex')).row.state).toBe('ready')
   await writeFile(join(root, 'codex-expired'), '')
+  // A turn sent to the caller's own endpoint says nothing of this host's login.
+  expect(await turn({ env: { OPENAI_BASE_URL: 'https://models.example.com/v1' } })).toBe(500)
+  expect((await health('', 'codex')).row.state).toBe('ready')
   expect(await turn()).toBe(500)
   // Its status command still finds the stored login.
   for (const query of ['', '?force=1']) {

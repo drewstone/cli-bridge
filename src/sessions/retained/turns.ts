@@ -534,7 +534,7 @@ export class RetainedTurnRunner {
         signal: run.signal,
         resumesById: backend.nativeResume === true,
         ...(leftSomething ? { notice: { type: 'warning', code: 'runner_killed_outside', message: KILLED_FROM_OUTSIDE } } : {}),
-        turn: (current, restarted) => notingLogin(backend, canonicalTurn({
+        turn: (current, restarted) => notingLogin(backend, request, canonicalTurn({
           native: current,
           toolChoice: input.tool_choice,
           // The images reached the runner with the message, which its session already holds.
@@ -834,10 +834,10 @@ export class RetainedTurnRunner {
 }
 
 /** Hands /health what the turn's end says of the runner's login. */
-async function* notingLogin(backend: Backend, turn: ReturnType<typeof canonicalTurn>): ReturnType<typeof canonicalTurn> {
+async function* notingLogin(backend: Backend, request: ChatRequest, turn: ReturnType<typeof canonicalTurn>): ReturnType<typeof canonicalTurn> {
   for await (const input of turn) {
-    if (input.event.type === 'status' && input.event.status === 'completed') noteTurnLogin(backend)
-    else if (input.event.type === 'status' && input.event.status === 'failed') noteTurnLogin(backend, input.event.detail ?? '')
+    if (input.event.type === 'status' && input.event.status === 'completed') noteTurnLogin(backend, request)
+    else if (input.event.type === 'status' && input.event.status === 'failed') noteTurnLogin(backend, request, input.event.detail ?? '')
     yield input
   }
 }

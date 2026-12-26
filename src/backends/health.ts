@@ -6,7 +6,7 @@ import {
   probeExecutorReadiness,
   type Spawner,
 } from '../executors/types.js'
-import type { Backend, BackendHealth } from './types.js'
+import type { Backend, BackendHealth, ChatRequest } from './types.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { LOGIN_REFUSED } from './harness-failure.js'
 
@@ -111,8 +111,18 @@ export function noteLoginStatus(backend: Backend, detail: string | null): void {
   else if (known?.status) loginFaults.delete(backend)
 }
 
+/**
+ * Whether a turn ran on the one login this host holds for its runner. OpenCode, Pi and others hold a key per provider, so
+ * one refused key does not sign them out; a turn in a sandbox, or on the caller's own key or endpoint, never used the login.
+ */
+function usesHostLogin(backend: Backend, req: ChatRequest): boolean {
+  return (backend.name === 'claude-code' || backend.name === 'codex') && req.execution?.kind !== 'sandbox' && !req.protectedModelCredential
+    && !Object.keys(req.env ?? {}).some((name) => /_(?:BASE_URL|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|OAUTH_TOKEN)$/.test(name))
+}
+
 /** `failure` is the message a turn failed with, absent when it worked; a failure of another kind says nothing of the login. */
-export function noteTurnLogin(backend: Backend, failure?: string): void {
+export function noteTurnLogin(backend: Backend, req: ChatRequest, failure?: string): void {
+  if (!usesHostLogin(backend, req)) return
   if (failure === undefined) loginFaults.delete(backend)
   else if (LOGIN_REFUSED.test(failure)) loginFaults.set(backend, { ...loginFaults.get(backend),
     turn: `its turn at ${new Date().toISOString()} was refused because it is signed out; sign it in again, and the next turn that works clears this` })

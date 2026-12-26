@@ -1117,8 +1117,6 @@ export function mountChatCompletions(
           let sawUsage = false
           let failed = false
           const unfinished = !session || session.metadata?.first_turn_unfinished === true
-          // A turn delegated to a sandbox says nothing of this host's login.
-          const runner = req.execution?.kind === 'sandbox' ? undefined : backend
           let emittedProfileMaterialization = false
           let completionChars = 0
           try {
@@ -1127,7 +1125,7 @@ export function mountChatCompletions(
               if (delta.usage) sawUsage = true
               if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') {
                 failed = true
-                if (runner && delta.error) noteTurnLogin(runner, delta.error.message)
+                if (delta.error) noteTurnLogin(backend, req, delta.error.message)
               }
               // Reasoning is billed as output tokens, so it counts toward the
               // estimate a usage-less backend gets.
@@ -1186,7 +1184,7 @@ export function mountChatCompletions(
               yield acknowledgment
             }
             if (!failed && !run.signal.aborted) {
-              if (runner) noteTurnLogin(runner)
+              noteTurnLogin(backend, req)
               if (unfinished && req.session_id) {
                 deps.sessions.remember({ externalId: req.session_id, backend: backend.name, model: req.model, metadata: { first_turn_unfinished: false } })
               }
@@ -1218,7 +1216,7 @@ export function mountChatCompletions(
             // the span and /health's login verdict with that reason; adding
             // anything else to it re-opens the defect above.
             recorder?.fail(error)
-            if (runner) noteTurnLogin(runner, error instanceof Error ? error.message : String(error))
+            noteTurnLogin(backend, req, error instanceof Error ? error.message : String(error))
             throw error
           }
         },
