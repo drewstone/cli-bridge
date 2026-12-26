@@ -555,7 +555,8 @@ export class LiveNativeSession implements NativeSession {
               continue
             }
             if (event.kind === 'stop') { stop = event; continue }
-            this.answered = true
+            // Its notes about starting a prompt are not an answer: a session cancelled there may have nothing to reopen.
+            this.answered ||= event.kind === 'text' || event.kind === 'reasoning' || event.kind === 'tool' || event.kind === 'interaction'
             yield { type: LIVE_WIRE_EVENT, event: this.dialog(event) }
           }
           const plan = this.codexThread.plan as { id: string; text: string } | null
