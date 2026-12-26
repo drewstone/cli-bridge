@@ -382,7 +382,7 @@ export class Run {
 
   /** Signal cancellation once. Terminal proof comes later from `pump()`. */
   cancel(): boolean {
-    console.error('DBG cancel', this.id, this.status, !!this.finishing, this.cancelRequestedAt, !!this.native.current())
+    console.error('DBG cancel', this.id, this.status, !!this.finishing, this.cancelRequestedAt, !!this.native.current(), String((this.failureError as Error | undefined)?.stack ?? this.failureError).slice(0, 700))
     if (this.isTerminal() || this.finishing || this.cancelRequestedAt !== null) return false
     if (this.native.current()) {
       if (this.nativeCancellationRequest) return false
@@ -480,7 +480,7 @@ export class Run {
     // runner could not be proven gone, the run's end is unknown.
     const gone = status !== 'cancelled' || !this.nativeCancellationRequest
       || await this.nativeCancellationRequest.then(() => true, () => false)
-    console.error('DBG commit', this.id, status, 'gone', gone, 'req', !!this.nativeCancellationRequest, 'cur', !!this.native.current())
+    console.error('DBG commit', this.id, status, 'gone', gone, 'req', !!this.nativeCancellationRequest, 'cur', !!this.native.current(), String((this.failureError as Error | undefined)?.stack ?? this.failureError).slice(0, 700))
     if (this.isTerminal() || this.disposed) return
     try {
       this.cancelOutstandingInteractions(status === 'cancelled' ? 'run cancelled' : 'run ended')
