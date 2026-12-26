@@ -1567,11 +1567,11 @@ describe('retained Agent Interface sessions', () => {
         await super.close()
       }
     }
-    const native = new HeldNative('claude-code')
-    const backend = Object.assign(new FakeNativeBackend(() => native, 'claude-code'), { nativeResume })
+    const native = new HeldNative()
+    const backend = Object.assign(new FakeNativeBackend(() => native), { nativeResume })
     fixture = setup(backend)
     try {
-      await fixture.app.request('/v1/sessions', { method: 'POST', body: JSON.stringify({ id: 'unkillable', model: 'claude-code/test' }) })
+      await fixture.app.request('/v1/sessions', { method: 'POST', body: JSON.stringify({ id: 'unkillable', model: 'pi/test' }) })
       await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-first', { message: 'first' }) })
       await waitFor(() => fixture!.store.getRetained('unkillable')?.turns === 1)
       const held = await fixture.app.request('/v1/sessions/unkillable/turns', { method: 'POST', body: turnBody('unkillable-held', { message: 'hold' }) })
