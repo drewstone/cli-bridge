@@ -136,7 +136,7 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
   it('applies the retained profile to the model tool list', async () => {
     const id = 'opencode-tool-list'
     const start = requests.length
-    await create(id, { agent_profile: { name: 'Read Only', harness: 'opencode', permissions: { edit: 'deny', bash: 'deny' } } })
+    await create(id, { agent_profile: { name: 'Read Only', harness: 'opencode', permissions: { edit: 'deny', bash: 'deny', task: 'deny' } } })
     try {
       await turn(id, 'inspect-tool-list', 'Describe the tool list.', 'unattended-allow')
       const offered = requests.slice(start).find(request => request.tools?.some(tool => tool.function.name === 'read'))?.tools

@@ -159,7 +159,12 @@ const server = http.createServer(async (req, res) => {
     const session = { id: nextId('ses'), messages: [], running: false, title: input.title, rules: input.permission }
     sessions.set(session.id, session)
     emit('session.created', { info: { id: session.id, title: input.title } })
-    return json(res, 200, { id: session.id, title: input.title })
+    return json(res, 200, { id: session.id, title: input.title, permission: input.permission })
+  }
+  if (req.method === 'GET' && url.pathname === '/agent') {
+    const config = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, 'utf8'))
+    return json(res, 200, [{ name: 'build', permission: Object.entries(config.permission)
+      .map(([permission, action]) => ({ permission, pattern: '*', action })) }])
   }
   if ((match = /^\/session\/([^/]+)(\/.*)?$/u.exec(url.pathname))) {
     const session = sessions.get(decodeURIComponent(match[1]))

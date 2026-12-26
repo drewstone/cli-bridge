@@ -851,6 +851,7 @@ export function materializeMcpServersForOpencode(
   specs: Record<string, McpServerSpec> | null,
   callerPermissions?: Record<string, unknown> | null,
   profileTools?: Record<string, boolean> | null,
+  reviewTools = false,
 ): MaterializedMcpConfig {
   const opencodeMcp: Record<string,
     | { type: 'local'; command: string[]; environment?: Record<string, string>; enabled?: boolean; timeout?: number }
@@ -893,6 +894,12 @@ export function materializeMcpServersForOpencode(
     plan_exit: 'allow',
     question: 'allow',
   }
+  if (reviewTools) {
+    headlessPermission.bash = 'ask'
+    headlessPermission.edit = 'ask'
+    headlessPermission.write = 'ask'
+    headlessPermission.task = 'ask'
+  }
   // The caller's agent_profile.permissions override the headless defaults —
   // an explicit `deny` is load-bearing (the search benchmark's no-web arm
   // sets webfetch:'deny' to remove native web). Without this, the hardcoded
@@ -901,7 +908,7 @@ export function materializeMcpServersForOpencode(
   if (callerPermissions && typeof callerPermissions === 'object') {
     for (const [key, value] of Object.entries(callerPermissions)) {
       if (value === 'allow' || value === 'ask' || value === 'deny') {
-        headlessPermission[key] = value
+        if (!reviewTools || headlessPermission[key] !== 'ask' || value !== 'allow') headlessPermission[key] = value
       }
     }
   }

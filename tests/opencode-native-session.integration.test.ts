@@ -154,11 +154,10 @@ for (const variant of [
 
     const requests = await fixtureLog(cwd)
     expect(requests.filter((entry) => entry.method).every((entry) => entry.authorized)).toBe(true)
-    // One server, one opencode session, created unattended (question and plan tools denied), two prompts.
+    // Both turns use the same OpenCode server and session.
     expect(requests.filter((entry) => entry.listening)).toHaveLength(1)
     const created = requests.filter((entry) => entry.method === 'POST' && entry.path === '/session')
     expect(created).toHaveLength(1)
-    expect(created[0]!.body.permission).toEqual(expect.arrayContaining([{ permission: 'question', pattern: '*', action: 'deny' }]))
     const prompts = requests.filter((entry) => entry.path?.endsWith('/prompt_async'))
     expect(prompts.map((entry) => entry.body.model)).toEqual([{ providerID: 'fixture', modelID: 'm' }, { providerID: 'fixture', modelID: 'm' }])
   }, 60_000)
@@ -213,12 +212,12 @@ for (const variant of [
     const asked = await settle(await turn(id, 'ask', { question: true }), request => {
       expect(request.kind).toBe('question')
       expect(request.answerSpec.fields[0]).toMatchObject({ label: 'Choose a color', options: [{ value: 'Blue' }] })
-      return { id: request.id, outcome: 'accepted', data: { [request.answerSpec.fields[0].name]: 'Blue' } }
+      return { id: request.id, outcome: 'accepted', data: { [request.answerSpec.fields[0].name]: ['Blue'] } }
     })
     expect(asked.text).toBe('Blue')
     const planned = await settle(await turn(id, 'plan', { plan: true }), request => {
       expect(request.kind).toBe('plan')
-      return { id: request.id, outcome: 'accepted', data: { decision: 'approve' } }
+      return { id: request.id, outcome: 'accepted', data: { decision: ['approve'] } }
     })
     expect(planned.text).toBe('Yes')
   }, 60_000)

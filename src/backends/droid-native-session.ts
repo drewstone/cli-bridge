@@ -24,8 +24,7 @@
  *   and applied after the running tool call, inside the same turn: its `create_message` follows the tool
  *   result, and the turn ends once.
  * - `droid.interrupt_session` ends the running turn (`reason: cancelled`) within two seconds.
- * - With `--skip-permissions-unsafe` Droid asks the client nothing. Its questions (`droid.request_permission`,
- *   `droid.ask_user`, `droid.pick_options`) would arrive as requests, which this client refuses.
+ * - A retained session receives permission, plan and question requests on the same stream as its turns.
  */
 
 import {
@@ -33,7 +32,9 @@ import {
   type AgentEnvironmentCapabilities,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { McpServerSpec, NativeSession } from './types.js'
+import { droidRequest, type DroidDialog } from './droid-interactions.js'
+import { DROID_DISABLED_WRITE_TOOLS, DROID_READ_ONLY_TOOLS, droidHoldsReadOnlyTools } from './droid-permissions.js'
+import type { McpServerSpec, NativeSession, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
@@ -63,6 +64,8 @@ export function droidMcpServers(specs: Record<string, McpServerSpec> | null): Ar
 
 export interface DroidNativeSessionOptions {
   capabilities: AgentEnvironmentCapabilities
+  callerInteractions: boolean
+  readOnly: boolean
   cwd: string
   /** The model Droid's settings name (`custom:<id>` for a custom model), or null for Droid's own default. */
   modelId: string | null
@@ -82,6 +85,7 @@ interface Waiter<T> {
 interface TurnState {
   /** Steers sent and not yet applied: request id to operation id. */
   steers: Map<string, string | undefined>
+  dialogs: Map<string, DroidDialog>
   /** Turns Droid ended within this Bridge turn: a steer Droid queued past its turn's end runs as a turn of its own. */
   ended: number
   usage: DroidUsage
@@ -101,6 +105,7 @@ export class DroidNativeSession implements NativeSession {
   private sessionId: string | null = null
   private turnState: TurnState | null = null
   private completedTurns = 0
+  private updatingAutonomy = false
   private readonly queue: Record<string, unknown>[] = []
   private readonly readers: Waiter<Record<string, unknown>>[] = []
   private abortInFlight: Promise<void> | null = null
@@ -129,19 +134,24 @@ export class DroidNativeSession implements NativeSession {
     if (resumeSessionId) {
       const loaded = record(await this.call('droid.load_session', { sessionId: resumeSessionId, mcpServers }, 'session load', requestTimeoutMs, signal))
       this.sessionId = resumeSessionId
+      this.checkHeldSettings(record(loaded?.settings))
       if (modelId && record(loaded?.settings)?.modelId !== modelId) {
         await this.call('droid.update_session_settings', { modelId }, 'model selection', requestTimeoutMs, signal)
       }
+      if (this.options.readOnly) await this.verifyReadOnly(signal)
       return
     }
     const created = record(await this.call('droid.initialize_session', {
-      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: 'high', ...(modelId ? { modelId } : {}),
+      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: this.options.callerInteractions || this.options.readOnly ? 'off' : 'high',
+      ...(modelId ? { modelId } : {}),
+      ...(this.options.readOnly ? { disabledToolIds: DROID_DISABLED_WRITE_TOOLS, restrictToolIds: DROID_READ_ONLY_TOOLS } : {}),
     }, 'session creation', requestTimeoutMs, signal))
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || !DROID_SESSION_ID.test(sessionId)) {
       throw new BackendError('droid created a session without a usable id', 'upstream')
     }
     this.sessionId = sessionId
+    this.checkHeldSettings(record(created?.settings))
     const selected = record(created?.settings)?.modelId
     if (modelId && selected !== modelId) {
       const notice = (Array.isArray(record(created?.session)?.messages) ? record(created?.session)?.messages as unknown[] : [])
@@ -151,19 +161,52 @@ export class DroidNativeSession implements NativeSession {
         + `${notice ? ` (${notice.slice(0, 200)})` : ''}. Name the model in Droid's settings (customModels) `
         + 'and request factory-droids/<its id>', 'not_configured')
     }
+    if (this.options.readOnly) await this.verifyReadOnly(signal)
     await this.call('droid.rename_session', { title: 'cli-bridge' }, 'session naming', requestTimeoutMs, signal)
   }
 
-  async *turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown> {
+  private checkHeldSettings(settings: Record<string, unknown> | undefined): void {
+    if (this.options.readOnly && !droidHoldsReadOnlyTools(settings)) {
+      throw new BackendError('Droid did not confirm the requested read-only profile permissions', 'capability_denied')
+    }
+  }
+
+  /** list_tools with no preview overrides reports the tools actually available at each depth. */
+  private async verifyReadOnly(signal?: AbortSignal): Promise<void> {
+    for (const depth of [0, 1]) {
+      const result = record(await this.call('droid.list_tools', { depth }, 'profile permission check',
+        this.options.requestTimeoutMs, signal).catch((error: unknown) => {
+        signal?.throwIfAborted()
+        throw new BackendError('Droid could not verify the requested profile permissions against its tool catalog', 'capability_denied', error)
+      }))
+      const tools = Array.isArray(result?.tools) ? result.tools.map(record) : []
+      if (!tools.some(tool => tool?.currentlyAllowed === true && tool.llmId === 'Read')
+        || tools.some(tool => !tool || typeof tool.currentlyAllowed !== 'boolean'
+          || (tool.currentlyAllowed && (!DROID_READ_ONLY_TOOLS.includes(String(tool.llmId))
+            || (tool.source !== undefined && tool.source !== 'native')
+            || !['read', 'other'].includes(String(tool.category)))))) {
+        throw new BackendError('Droid could not confirm the requested read-only profile permissions', 'capability_denied')
+      }
+    }
+  }
+
+  async *turn(prompt: string, signal: AbortSignal, _toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
     if (this.life.closed || !this.sessionId) throw new BackendError('factory-droids native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('factory-droids native session already has an active turn', 'upstream')
     let onSettled = (): void => {}
     const whenSettled = new Promise<void>((resolve) => { onSettled = resolve })
-    const state: TurnState = { steers: new Map(), ended: 0, usage: {}, failure: null, settled: false, whenSettled, onSettled }
+    const state: TurnState = { steers: new Map(), dialogs: new Map(), ended: 0, usage: {}, failure: null, settled: false, whenSettled, onSettled }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
+      if (this.options.callerInteractions) {
+        await this.call('droid.update_session_settings', {
+          interactionMode: options?.permissionMode === 'plan' ? 'spec' : 'auto', autonomyLevel: 'off',
+        }, 'turn permission settings', this.options.requestTimeoutMs, signal)
+      }
+      if (this.options.readOnly) await this.verifyReadOnly(signal)
+      signal.throwIfAborted()
       this.send('droid.add_user_message', { text: prompt }).reply.catch((error: unknown) => {
         state.failure ??= error instanceof Error ? error.message : String(error)
         this.settle(state)
@@ -226,8 +269,16 @@ export class DroidNativeSession implements NativeSession {
     return this.abortInFlight
   }
 
-  async respondToNativeInteraction(): Promise<void> {
-    throw new BackendError('factory-droids runs unattended and asks no questions; it has no pending interaction', 'capability_denied')
+  pendingInteraction(id: string): DroidDialog['form'] | undefined {
+    return this.turnState?.dialogs.get(id)?.form
+  }
+
+  async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
+    const state = this.turnState
+    const dialog = state?.dialogs.get(id)
+    if (!state || state.settled || !dialog) throw new BackendError('Droid has no pending interaction with this id', 'capability_denied')
+    state.dialogs.delete(id)
+    this.write({ type: 'response', id, result: dialog.reply(response) })
   }
 
   /** The Droid session and the number of turns this process has completed in it, read only between turns. */
@@ -343,17 +394,50 @@ export class DroidNativeSession implements NativeSession {
       waiter?.reject(new BackendError(`droid error ${String(error.code)}: ${message}`, kind))
       return
     }
+    const params = record(frame.params)
     if (frame.type === 'request' && id !== null) {
-      this.write({ type: 'response', id, error: { code: -32601, message: 'cli-bridge runs Droid unattended and answers no questions' } })
+      const state = this.turnState
+      const active = this.options.callerInteractions && state && !state.settled
+        && (params?.sessionId === undefined || params.sessionId === this.sessionId)
+      const dialog = droidRequest(frame.method, params ?? {})
+      if (!dialog) {
+        this.write({ type: 'response', id, error: { code: -32601, message: 'Unsupported Droid interaction' } })
+      } else if (!active) {
+        const result = frame.method === 'droid.request_permission' ? { selectedOption: 'cancel' }
+          : frame.method === 'droid.ask_user' ? { answers: [], cancelled: true } : { selectedIds: [], cancelled: true }
+        this.write({ type: 'response', id, result })
+      } else if ('result' in dialog) {
+        this.write({ type: 'response', id, result: dialog.result })
+      } else {
+        if (state.dialogs.has(id)) {
+          this.life.end(new BackendError('Droid reused a pending interaction id', 'upstream'))
+          return
+        }
+        state.dialogs.set(id, dialog)
+        this.enqueue({ type: 'cli-bridge.droid.interaction', id })
+      }
       return
     }
-    const params = record(frame.params)
     const note = record(params?.notification)
     const state = this.turnState
-    if (!note || !state || state.settled) return
+    if (!note) return
     const sessionId = params?.sessionId ?? note.sessionId
     if (sessionId !== undefined && sessionId !== this.sessionId) return
     const type = String(note.type ?? '')
+    if (type === 'settings_updated' && this.sessionId && this.options.readOnly && !droidHoldsReadOnlyTools(record(note.settings))) {
+      this.life.end(new BackendError('Droid changed the read-only profile permissions', 'capability_denied'))
+      return
+    }
+    if (!state || state.settled) return
+    if (type === 'settings_updated' && this.options.callerInteractions) {
+      const level = record(note.settings)?.autonomyLevel
+      if (level !== undefined && level !== 'off' && !this.updatingAutonomy) {
+        // Droid can change its autonomy when an approved plan leaves spec mode.
+        this.updatingAutonomy = true
+        this.call('droid.update_session_settings', { autonomyLevel: 'off' }, 'turn permission settings', this.options.requestTimeoutMs)
+          .catch(error => this.life.end(error)).finally(() => { this.updatingAutonomy = false })
+      }
+    }
     if (type === 'create_message' && record(note.message)?.role === 'user' && typeof note.requestId === 'string' && state.steers.has(note.requestId)) {
       const operationId = state.steers.get(note.requestId)
       state.steers.delete(note.requestId)

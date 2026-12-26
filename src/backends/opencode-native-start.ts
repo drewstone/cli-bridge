@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities, type AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
@@ -25,6 +25,7 @@ import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
+import { opencodeProfileDenies } from './opencode-permissions.js'
 
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
 /** Read by the shim: stop the server when the Bridge's end of its stdin closes. */
@@ -82,11 +83,7 @@ export async function startOpencodeNativeSession(
   // A standby copies a turn the route already resolved to no jail.
   if (!options.standby) req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
-  const profile = resolveAgentProfile(req, session) as {
-    permissions?: Record<string, unknown>
-    tools?: Record<string, boolean>
-    model?: AgentProfileModelHints
-  } | null
+  const profile = resolveAgentProfile(req, session)
   // A retained session's server runs every model call at its profile's cap, as `opencode run` does. A standby's
   // environment carries its turn's own (`standbyStarter`), and its turn reports its own cap.
   const outputTokenCap = options.standby ? undefined : opencodeOutputTokenFlag(null, profile)
@@ -114,7 +111,7 @@ export async function startOpencodeNativeSession(
     }
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools)
+      profile?.permissions, profile?.tools, !options.standby)
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))
@@ -134,6 +131,7 @@ export async function startOpencodeNativeSession(
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
       ...outputTokenEnv,
       ...options.standby?.env,
+      ...(!options.standby && { OPENCODE_CLIENT: 'cli', OPENCODE_ENABLE_QUESTION_TOOL: 'true', OPENCODE_EXPERIMENTAL_PLAN_MODE: 'true' }),
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
       // The server stops with the Bridge: no run record names a server no turn has claimed.
@@ -191,6 +189,8 @@ export async function startOpencodeNativeSession(
     const native = new OpencodeNativeSession(spawned, {
       capabilities: opencodeNativeCapabilities(),
       textOnlyAgent,
+      stateless: Boolean(options.standby),
+      denies: opencodeProfileDenies(profile),
       outputSchema,
       socketPath,
       authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
@@ -258,7 +258,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
     structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }

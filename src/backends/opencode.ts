@@ -55,7 +55,9 @@ import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
-import type { AgentProfileModelHints } from '@tangle-network/agent-interface'
+import type { AgentProfile, AgentProfileModelHints } from '@tangle-network/agent-interface'
+import type { ProfilePermissionPath } from './types.js'
+import { opencodePermissionRejection } from './opencode-permissions.js'
 import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { withResolvedResources } from '../profile-resources.js'
 import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-budget.js'
@@ -164,6 +166,10 @@ export class OpencodeBackend implements NativeSessionBackend {
   matches(model: string): boolean {
     const m = model.toLowerCase()
     return m === 'opencode' || m.startsWith('opencode/')
+  }
+
+  profilePermissionRejection(profile: AgentProfile, path: ProfilePermissionPath): string | undefined {
+    return opencodePermissionRejection(profile, path, this.installedVersion)
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {

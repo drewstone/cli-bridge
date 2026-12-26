@@ -115,7 +115,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof KimiNativeSession ? kimiStep(input, native, deferAnswer)
     : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
     : native instanceof AcpNativeSession ? acpStep(input, native, deferAnswer)
-    : native instanceof DroidNativeSession ? droidStep(input)
+    : native instanceof DroidNativeSession ? droidStep(input, native, deferAnswer)
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
   try {
@@ -665,7 +665,7 @@ function acpStep(
  * part, pending when Droid streams it, running when it executes and ended by its result. The settle frame
  * carries the turn's usage. A steer's receipt stays raw.
  */
-function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
+function droidStep(input: NativeTurnInput, native: DroidNativeSession, deferAnswer: DeferAnswer): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
@@ -687,6 +687,21 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
   }
   return (event) => {
     const type = String(event.type ?? '')
+    if (type === 'cli-bridge.droid.interaction') {
+      const id = String(event.id)
+      const form = native.pendingInteraction(id)
+      if (!form) return []
+      const dialog = boundInteraction(run, id, form, sessionId, input.providerName, input.environmentId)
+      if (!dialog) {
+        deferAnswer(native.respondToNativeInteraction(id, { cancelled: true }))
+        return [{ type: 'warning', code: 'unsupported_interaction', message: 'Droid requested an interaction the Bridge could not display' }]
+      }
+      const plan = form.kind === 'plan' && form.body ? durablePlanFromNative({
+        id: boundedRuntimeId(`${run.id}:plan:${id}`), revision: 1, body: form.body, submittedAt: new Date().toISOString(),
+      }) : null
+      const admitted = admitInteraction(input, dialog, deferAnswer)
+      return plan ? [{ type: 'plan.submitted', plan }, admitted] : [admitted]
+    }
     if (type === DROID_TURN_SETTLED) {
       const usage = recordValue(event.usage)
       const read = (key: string) => numberValue(usage?.[key]) ?? undefined
@@ -1125,6 +1140,18 @@ function opencodeStep(
       fail(recordValue(props.error))
       return []
     }
+    if (type === 'question.asked') {
+      const nativeId = stringValue(props.id)
+      if (!nativeId) return null
+      const form = native.pendingQuestion(nativeId)
+      const interaction = form && boundInteraction(run, nativeId, form, sessionId, input.providerName, input.environmentId)
+      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
+      deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }).catch(async error => {
+        await native.abort()
+        throw error
+      }))
+      return [{ type: 'warning', code: 'unsupported_interaction', message: 'OpenCode requested a question the Bridge could not publish' }]
+    }
     if (type === 'permission.asked') {
       const nativeId = stringValue(props.id)
       if (!nativeId) return null
@@ -1149,7 +1176,8 @@ function opencodeStep(
       }
       return null
     }
-    if (type === 'session.updated' || type === 'session.diff' || type === 'permission.replied') return []
+    if (type === 'session.updated' || type === 'session.diff' || type === 'permission.replied' ||
+      type === 'question.replied' || type === 'question.rejected') return []
     return null
   }
 }
