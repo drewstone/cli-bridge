@@ -153,6 +153,22 @@ async function refreshAccountWithCodex(bin: string, authPath: string, signal: Ab
   }
 }
 
+/** Native Codex refreshes a token five minutes before it expires. */
+const REFRESH_MARGIN_MS = 6 * 60_000
+
+/**
+ * Refresh a file-backed ChatGPT account whose access token would expire during a turn of `turnTimeoutMs`, so the turn
+ * has no reason to. An expiry this cannot read is left to Codex, and so is a refresh that failed while the token still works.
+ */
+export async function refreshExpiringCodexAuth(bin: string, authPath: string, turnTimeoutMs: number, signal: AbortSignal): Promise<void> {
+  const expires = accessExpiry(readFileAuth(authPath).tokens?.access_token)
+  const turnMs = turnTimeoutMs > 0 ? Math.min(turnTimeoutMs, maxCodexSubscriptionTurnMs) : maxCodexSubscriptionTurnMs
+  if (!(expires <= Date.now() + turnMs + REFRESH_MARGIN_MS)) return
+  try { await refreshAccountWithCodex(bin, authPath, signal) } catch (error) {
+    if (signal.aborted || expires <= Date.now()) throw error
+  }
+}
+
 /**
  * A jailed Codex receives an access-only credential. The refresh capability
  * stays in the trusted account home, outside the agent-writable jail.
@@ -183,8 +199,7 @@ export async function prepareCodexJailAuth(
       || !auth.tokens.refresh_token) {
       throw new BackendError('Codex subscription account has no refreshable auth', 'not_configured')
     }
-    // Native Codex proactively refreshes five minutes before expiry.
-    const requiredUntil = Date.now() + turnTimeoutMs + 6 * 60_000
+    const requiredUntil = Date.now() + turnTimeoutMs + REFRESH_MARGIN_MS
     if (!(accessExpiry(auth.tokens.access_token) > requiredUntil)) {
       await refreshAccountWithCodex(bin, authPath, signal)
     }
