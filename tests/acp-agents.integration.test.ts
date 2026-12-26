@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const agent = (flavor: string) => String.raw`
@@ -330,6 +330,9 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
       const session = await retained(model, `${flavor}-steer`)
       try {
         const running = await session.turn('hold')
+        // The Bridge accepts a turn before it reaches the agent, and only a prompt the agent has can be steered.
+        await vi.waitFor(async () => expect((await calls(session.cwd)).some((call) => call.method === 'session/prompt')).toBe(true),
+          { timeout: 15_000, interval: 25 })
         const status = await fetch(`${bridge.url}/v1/runs/${encodeURIComponent(running)}`)
         const header = (name: string) => status.headers.get(`x-run-${name}`)
         const steered = await post(`/v1/sessions/${session.id}/steer`, { operationId: `steer-${randomBytes(3).toString('hex')}`, message: 'turn left',
