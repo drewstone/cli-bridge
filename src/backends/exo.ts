@@ -8,7 +8,7 @@
  * service runs (`bridge.md`): its model (`exo/<model>` or `EXO_MODEL`), the route `EXO_MODEL_BASE_URL`, a
  * vault credential holding `EXO_MODEL_API_KEY` for the process's life, and the turn's MCP servers by URL.
  * Exo takes MCP servers by URL only, so the Bridge serves stdio servers by URL (mcp-url-relay.ts) and lets
- * each one's tools run without asking (`permission_policy: always_allow`). A session's relay URLs are
+ * the service enforce the agent's permission policy. A session's relay URLs are
  * derived from its id, so they stay the same for a later process: Exo refuses a thread whose MCP
  * destinations changed.
  */
@@ -21,7 +21,7 @@ import { promisify } from 'node:util'
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { BackendHealth, ChatDelta, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
-import { EXO_TURN_SETTLED, ExoServeSession, exoAssistantParts, type ExoUsage } from './exo-serve-session.js'
+import { EXO_APPROVAL, EXO_TURN_SETTLED, ExoServeSession, exoAssistantMessage, exoToolOutcome, type ExoUsage } from './exo-serve-session.js'
 import { McpUrlRelay } from './mcp-url-relay.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { assertModeSupported } from '../modes.js'
@@ -54,6 +54,7 @@ export interface ExoBackendOptions {
 
 export class ExoBackend implements NativeSessionBackend {
   readonly name = 'exo'
+  readonly toolCallSpans = true
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   private readonly spawner: Spawner
@@ -80,7 +81,7 @@ export class ExoBackend implements NativeSessionBackend {
     resolvePromptMessages(req, session, this.name)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    return await this.open(req, session, signal, signal)
+    return await this.open(req, session, true, signal)
   }
 
   /** One turn on its own process, continuing the Bridge session's thread when it has one. */
@@ -94,7 +95,7 @@ export class ExoBackend implements NativeSessionBackend {
     const prompt = flattenMessages(resolvePromptMessages(req, session, this.name))
     signal.throwIfAborted()
     // The run's cancel reaches the session, which cancels Exo's turn before stopping it; the spawner would only kill it.
-    const native = await this.open(req, session, signal)
+    const native = await this.open(req, session, false, signal)
     // The service holds the root's lock until it exits, so the turn ends only once it has: the session's
     // next turn starts a service on the same root.
     let closed: Promise<void> | null = null
@@ -102,16 +103,32 @@ export class ExoBackend implements NativeSessionBackend {
     try {
       yield { internal_session_id: native.providerSessionId()! }
       let text = '', usage: ExoUsage | null = null, failure: string | null = null
+      const tools = new Map<string, string>()
       try {
         for await (const raw of native.turn(prompt, signal)) {
           const event = raw as Record<string, unknown>
           if (event.type === 'messages') {
             // Each assistant message is a line of the reply.
-            for (const part of exoAssistantParts(event)) {
-              if (part.kind !== 'text') continue
+            for (const part of exoAssistantMessage(event).parts) {
+              if (part.kind === 'reasoning') { yield { reasoning: part.text }; continue }
               const content = `${text ? '\n' : ''}${part.text}`
               text += content
               yield { content }
+            }
+          } else if (event.type === EXO_APPROVAL) {
+            await native.abort()
+            throw new BackendError('exo requested tool approval on a one-shot turn with no channel to answer it', 'capability_denied')
+          } else if (event.type === 'tool_requested' && typeof event.tool_call_id === 'string') {
+            const request = event.request as { function_name?: string; arguments?: unknown } | undefined
+            if (typeof request?.function_name === 'string') {
+              tools.set(event.tool_call_id, request.function_name)
+              yield { tool_calls: [{ id: event.tool_call_id, name: request.function_name, arguments: JSON.stringify(request.arguments ?? {}) }] }
+            }
+          } else if (event.type === 'tool_result' && typeof event.tool_call_id === 'string') {
+            const name = tools.get(event.tool_call_id)
+            if (name) {
+              tools.delete(event.tool_call_id)
+              yield { tool_results: [{ id: event.tool_call_id, name, ...exoToolOutcome(event.result) }] }
             }
           } else if (event.type === EXO_TURN_SETTLED) {
             usage = event.usage as ExoUsage
@@ -130,8 +147,7 @@ export class ExoBackend implements NativeSessionBackend {
     }
   }
 
-  /** `stopOn` ends the process with that signal; without it the session's own abort does. */
-  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<ExoServeSession> {
+  private async open(req: ChatRequest, session: SessionRecord | null, retained: boolean, signal?: AbortSignal): Promise<ExoServeSession> {
     const model = this.modelOf(req.model) ?? process.env.EXO_MODEL
     const baseUrl = process.env.EXO_MODEL_BASE_URL
     if (!model || !baseUrl || !process.env[EXO_KEY_ENV]) {
@@ -166,12 +182,13 @@ export class ExoBackend implements NativeSessionBackend {
       // JSON strings are YAML scalars, so no value can break the front matter.
       await writeFile(file, [
         '---', 'harness: basic', 'model:', `  name: ${JSON.stringify(model)}`, `  base_url: ${JSON.stringify(baseUrl)}`, `  credential: ${credential}`,
+        ...(retained ? ['permission_policy:', '  type: always_ask'] : []),
         ...(served ? ['mcp_servers:', ...Object.entries(served.urls).flatMap(([name, url]) => [
-          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', '      type: always_allow'])] : []),
+          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', `      type: ${retained ? 'always_ask' : 'always_allow'}`])] : []),
         '---', '', 'You are a coding agent working in this directory.', '',
       ].join('\n'), { mode: 0o600 })
       spawned = await this.spawner(this.opts.bin, ['run', file, '--serve', '--bind', '127.0.0.1:0'], {
-        ...(stopOn ? { signal: stopOn } : {}), stdio: ['ignore', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: EXO_ENV_KEYS,
+        ...(retained && signal ? { signal } : {}), stdio: ['ignore', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: EXO_ENV_KEYS,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -224,9 +241,7 @@ export function exoTurnUsage(usage: ExoUsage | null): NonNullable<ChatDelta['usa
 
 /**
  * What an Exo session proves: continuation in one process and across processes, input for a running turn
- * (it interrupts the turn), MCP servers from the profile, and tools on the workspace. Exo runs its tools
- * without asking, so it raises no interactions; its system prompt is not wired, so no prompt intent,
- * instructions or tool controls are offered.
+ * (it interrupts the turn), MCP servers from the profile, tool approvals and tools on the workspace.
  */
 export function exoNativeCapabilities(): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities('exo')
@@ -244,6 +259,8 @@ export function exoNativeCapabilities(): AgentEnvironmentCapabilities {
     },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
+    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+      secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
 }

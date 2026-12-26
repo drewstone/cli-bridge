@@ -35,6 +35,7 @@ import type { Spawner } from '../executors/types.js'
 export const EXO_TURN_SETTLED = 'cli-bridge.exo.turn_settled'
 /** Bridge-made event: a steer cancelled this Exo turn, and the steer's turn carries the Bridge turn on. */
 export const EXO_TURN_SUPERSEDED = 'cli-bridge.exo.turn_superseded'
+export const EXO_APPROVAL = 'cli-bridge.exo.approval'
 const INTERRUPT_GRACE_MS = 2_000
 const RECONNECT_MS = 250
 const MAX_FRAME_CHARS = 8 * 1024 * 1024
@@ -59,11 +60,17 @@ interface Waiter<T> {
   reject: (error: Error) => void
 }
 
-interface ExoEvent { id?: unknown; turn_id?: unknown; data?: unknown }
+interface ExoEvent { id?: unknown; session_id?: unknown; turn_id?: unknown; data?: unknown }
+interface TurnReceipt { id: string; sessionId: string }
 
 interface TurnState {
   /** The Exo turn whose end ends this Bridge turn: the prompt's, then each steer's. */
   current: string | null
+  sessionId: string | null
+  /** Approvals for the current Exo turn, until the corresponding response event arrives. */
+  approvals: Set<string>
+  pendingTools: Set<string>
+  hasOutput: boolean
   /** Exo turns a steer cancelled. */
   superseded: Set<string>
   /** Steer turns not yet started: Exo turn id to operation id. */
@@ -146,14 +153,15 @@ export class ExoServeSession implements NativeSession {
     if (this.turnState) throw new BackendError('exo native session already has an active turn', 'upstream')
     let onSettled = (): void => {}
     const whenSettled = new Promise<void>((resolve) => { onSettled = resolve })
-    const state: TurnState = { current: null, superseded: new Set(), steers: new Map(), posting: 0, early: [], currentEnded: false,
+    const state: TurnState = { current: null, sessionId: null, approvals: new Set(), pendingTools: new Set(), hasOutput: false,
+      superseded: new Set(), steers: new Map(), posting: 0, early: [], currentEnded: false,
       failures: new Map(), usage: { input: 0, cacheRead: 0, output: 0, calls: 0 }, settled: false, whenSettled, onSettled }
     this.turnState = state
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       state.posting += 1
-      this.submit(prompt, false).then((turnId) => this.adopt(state, turnId, false), (error: unknown) => {
+      this.submit(prompt, false).then((turn) => this.adopt(state, turn, false), (error: unknown) => {
         state.failures.set('', error instanceof Error ? error.message : String(error))
         this.settle(state)
       }).finally(() => this.submitted(state))
@@ -183,15 +191,15 @@ export class ExoServeSession implements NativeSession {
     }
     state.posting += 1
     try {
-      const turnId = await this.submit(prompt, true)
+      const turn = await this.submit(prompt, true)
       if (state.settled) {
         // The turn ended (it was cancelled) while Exo took the steer: its turn has no Bridge turn to run in.
-        void this.call('POST', `${this.threadPath()}/turn/${turnId}/cancel`, {}, 'cancel', undefined, INTERRUPT_GRACE_MS).catch(() => {})
+        void this.call('POST', `${this.threadPath()}/turn/${turn.id}/cancel`, {}, 'cancel', undefined, INTERRUPT_GRACE_MS).catch(() => {})
         throw new BackendError('exo native session ended its turn before the steer arrived', 'upstream')
       }
-      state.steers.set(turnId, operationId)
+      state.steers.set(turn.id, operationId)
       this.enqueue({ type: 'steer', ...(operationId ? { operationId } : {}), state: 'queued' })
-      this.adopt(state, turnId, true)
+      this.adopt(state, turn, true)
     } finally {
       this.submitted(state)
     }
@@ -221,8 +229,14 @@ export class ExoServeSession implements NativeSession {
     return this.abortInFlight
   }
 
-  async respondToNativeInteraction(): Promise<void> {
-    throw new BackendError('exo runs its tools without asking; it has no pending interaction', 'capability_denied')
+  async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
+    const state = this.turnState
+    if (!state?.current || !state.sessionId || state.settled || state.currentEnded || !state.approvals.has(id)) {
+      throw new BackendError('exo has no pending approval with this id', 'capability_denied')
+    }
+    await this.call('POST', `${this.threadPath()}/turn/${state.current}/approval-response`, {
+      session_id: state.sessionId, approval_id: id, approved: response.cancelled !== true && response.value === 'allow_once', allow_for_tool: false,
+    }, 'approval response')
   }
 
   /** The thread and the number of turns this process has completed in it, read only between turns. */
@@ -251,23 +265,29 @@ export class ExoServeSession implements NativeSession {
     return `agent/${this.agentId}/thread/${this.threadId}`
   }
 
-  private async submit(prompt: string, interrupt: boolean): Promise<string> {
+  private async submit(prompt: string, interrupt: boolean): Promise<TurnReceipt> {
     const answer = record(await this.call('POST', `${this.threadPath()}/turn`, {
       input: { role: 'user', content: prompt }, ...(interrupt ? { attention: 'interrupt' } : {}),
     }, interrupt ? 'steer' : 'turn submission'))
-    const turnId = record(answer?.turn)?.id
-    if (typeof turnId !== 'string' || !EXO_ID.test(turnId)) throw new BackendError('exo accepted a turn without a usable id', 'upstream')
-    return turnId
+    const turn = record(answer?.turn)
+    if (typeof turn?.id !== 'string' || !EXO_ID.test(turn.id) || typeof turn.session_id !== 'string' || !EXO_ID.test(turn.session_id)) {
+      throw new BackendError('exo accepted a turn without usable turn and session ids', 'upstream')
+    }
+    return { id: turn.id, sessionId: turn.session_id }
   }
 
   /** The submitted turn is now the one whose end ends the Bridge turn; a steer's cancels the one before it. */
-  private adopt(state: TurnState, turnId: string, steer: boolean): void {
+  private adopt(state: TurnState, turn: TurnReceipt, steer: boolean): void {
     if (state.settled) return
     if (steer && state.current) {
       state.superseded.add(state.current)
       if (state.currentEnded) this.enqueue({ type: EXO_TURN_SUPERSEDED, turnId: state.current })
     }
-    state.current = turnId
+    state.current = turn.id
+    state.sessionId = turn.sessionId
+    state.approvals.clear()
+    state.pendingTools.clear()
+    state.hasOutput = false
     state.currentEnded = false
     for (const event of state.early.splice(0)) this.observe(event)
   }
@@ -283,7 +303,10 @@ export class ExoServeSession implements NativeSession {
     if (state.settled) return
     state.settled = true
     state.onSettled()
-    const failure = state.failures.get(state.current ?? '') ?? state.failures.get('') ?? null
+    let failure = state.failures.get(state.current ?? '') ?? state.failures.get('') ?? null
+    if (state.approvals.size > 0) failure ??= 'the turn ended before its tool approval was answered'
+    if (state.pendingTools.size > 0) failure ??= 'the turn ended before Exo reported the tool result'
+    if (!state.hasOutput) failure ??= 'the turn ended without an assistant message or tool result'
     if (failure === null) this.completedTurns += 1
     for (const operationId of state.steers.values()) this.enqueue({ type: 'steer', ...(operationId ? { operationId } : {}), state: 'dropped' })
     if (this.turnState === state) {
@@ -310,12 +333,38 @@ export class ExoServeSession implements NativeSession {
       else if (type !== 'error' && type !== 'lingua_stream_chunk') this.enqueue({ ...data, turnId })
       return
     }
+    if (event.session_id !== state.sessionId) {
+      this.watchFailed(new BackendError('exo sent an event for the active turn without its matching session id', 'upstream'))
+      return
+    }
+    if (type === 'custom' && data.event_type === 'agent_runtime.approval_requested') {
+      const payload = record(data.payload)
+      const id = payload?.approval_id
+      const request = record(payload?.request)
+      if (typeof id !== 'string' || !id || typeof request?.function_name !== 'string') {
+        this.watchFailed(new BackendError('exo requested a tool approval without a usable id or tool name', 'upstream'))
+        return
+      }
+      if (!state.approvals.has(id)) {
+        state.approvals.add(id)
+        this.enqueue({ type: EXO_APPROVAL, id, request })
+      }
+      return
+    }
+    if (type === 'custom' && data.event_type === 'agent_runtime.approval_response') {
+      const response = record(data.payload)
+      if (typeof response?.approval_id === 'string' && typeof response.approved === 'boolean') state.approvals.delete(response.approval_id)
+      return
+    }
     if (type === 'turn_started' && state.steers.has(turnId)) {
       const operationId = state.steers.get(turnId)
       state.steers.delete(turnId)
       this.enqueue({ type: 'steer', ...(operationId ? { operationId } : {}), state: 'applied' })
     }
     if (type === 'messages') {
+      const message = exoAssistantMessage(data)
+      if (message.parts.length > 0) state.hasOutput = true
+      for (const id of message.toolCallIds) state.pendingTools.add(id)
       const usage = record(data.usage)
       if (usage) {
         state.usage.calls += 1
@@ -323,6 +372,11 @@ export class ExoServeSession implements NativeSession {
         state.usage.cacheRead += count(usage.prompt_cached_tokens)
         state.usage.output += count(usage.completion_tokens)
       }
+    }
+    if (type === 'tool_requested' && typeof data.tool_call_id === 'string') state.pendingTools.add(data.tool_call_id)
+    if (type === 'tool_result' && typeof data.tool_call_id === 'string') {
+      state.pendingTools.delete(data.tool_call_id)
+      state.hasOutput = true
     }
     if (type === 'error' && !state.failures.has(turnId)) state.failures.set(turnId, String(data.message ?? 'exo error').slice(0, 500))
     if (type === 'turn_ended' && turnId === state.current) {
@@ -490,9 +544,10 @@ export class ExoServeSession implements NativeSession {
   }
 }
 
-/** The assistant text and reasoning of one `messages` event, in order; tool calls arrive as `tool_requested`. */
-export function exoAssistantParts(data: Record<string, unknown>): Array<{ kind: 'text' | 'reasoning'; text: string }> {
+/** Assistant output and the calls the model requested. Exo runs each call through tool_requested and tool_result. */
+export function exoAssistantMessage(data: Record<string, unknown>) {
   const parts: Array<{ kind: 'text' | 'reasoning'; text: string }> = []
+  const toolCallIds: string[] = []
   for (const message of Array.isArray(data.messages) ? data.messages : []) {
     const entry = record(message)
     if (entry?.role !== 'assistant') continue
@@ -503,9 +558,21 @@ export function exoAssistantParts(data: Record<string, unknown>): Array<{ kind: 
     for (const part of Array.isArray(entry.content) ? entry.content : []) {
       const item = record(part)
       if ((item?.type === 'text' || item?.type === 'reasoning') && typeof item.text === 'string' && item.text) parts.push({ kind: item.type as 'text' | 'reasoning', text: item.text })
+      if (item?.type === 'tool_call' && typeof item.tool_call_id === 'string') toolCallIds.push(item.tool_call_id)
     }
   }
-  return parts
+  return { parts, toolCallIds }
+}
+
+/** Exo's native tool result as the outcome shared by chat and retained events. */
+export function exoToolOutcome(value: unknown): { status: 'completed'; output: string } | { status: 'error'; error: string } {
+  const result = record(value)
+  const output = Array.isArray(result?.content)
+    ? result.content.map((part) => record(part)?.text).filter((text) => typeof text === 'string').join('')
+    : JSON.stringify(value ?? null)
+  return result?.ok === false || result?.isError === true || typeof result?.error === 'string'
+    ? { status: 'error', error: typeof result.error === 'string' ? result.error : output || 'tool failed' }
+    : { status: 'completed', output }
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

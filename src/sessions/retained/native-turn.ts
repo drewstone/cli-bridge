@@ -48,7 +48,7 @@ import {
 } from '../../backends/codex-interactions.js'
 import { KIMI_TURN_SETTLED, KimiNativeSession } from '../../backends/kimi-native-session.js'
 import { DROID_TURN_SETTLED, DroidNativeSession } from '../../backends/droid-native-session.js'
-import { EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantParts } from '../../backends/exo-serve-session.js'
+import { EXO_APPROVAL, EXO_TURN_SETTLED, EXO_TURN_SUPERSEDED, ExoServeSession, exoAssistantMessage, exoToolOutcome } from '../../backends/exo-serve-session.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { OPENCODE_TURN_SETTLED, OpencodeNativeSession } from '../../backends/opencode-native-session.js'
 import { OpencodeModelObservations } from '../../backends/opencode-model-observations.js'
@@ -116,7 +116,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
     : native instanceof AcpNativeSession ? acpStep(input, native, deferAnswer)
     : native instanceof DroidNativeSession ? droidStep(input)
-    : native instanceof ExoServeSession ? exoStep(input)
+    : native instanceof ExoServeSession ? exoStep(input, deferAnswer)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
   try {
     for await (const raw of native.turn(prompt, run.signal, input.toolChoice, { ...input.turnOptions, interactionPolicy: input.interactionPolicy })) {
@@ -731,7 +731,7 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
  * by its result, or by the steer that cancelled its turn. The settle frame carries the turn's usage. A
  * steer's receipt stays raw.
  */
-function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
+function exoStep(input: NativeTurnInput, deferAnswer: DeferAnswer): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown>; turnId: unknown; ended: boolean }>()
   const tool = (id: string, status: 'running' | 'completed' | 'error', outcome?: Record<string, unknown>): StreamEvent[] => {
@@ -753,7 +753,18 @@ function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => St
       ]
     }
     if (type === 'messages') {
-      return exoAssistantParts(event).map((part) => (part.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, input.content.next++, part.text, part.text))
+      return exoAssistantMessage(event).parts.map((part) => (part.kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, input.content.next++, part.text, part.text))
+    }
+    if (type === EXO_APPROVAL) {
+      const id = stringValue(event.id)
+      if (!id) return []
+      const request = recordValue(event.request)
+      const title = (stringValue(request?.function_name) ?? 'tool').slice(0, 120)
+      const body = JSON.stringify(request?.arguments ?? {}).slice(0, 4_000)
+      const interaction = permissionInteraction(run, id, `Permission: ${title}`, body, sessionId, input.providerName, input.environmentId)
+      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
+      deferAnswer(input.native.respondToNativeInteraction(id, { cancelled: true }))
+      return [{ type: 'warning', code: 'unsupported_interaction', message: 'Exo requested a tool approval the Bridge could not publish and declined' }]
     }
     if (type === 'tool_requested') {
       const id = stringValue(event.tool_call_id)
@@ -765,12 +776,8 @@ function exoStep(input: NativeTurnInput): (event: Record<string, unknown>) => St
     if (type === 'tool_result') {
       const id = stringValue(event.tool_call_id)
       if (!id) return null
-      const result = recordValue(event.result)
-      const text = Array.isArray(result?.content)
-        ? result.content.map((part) => stringValue(recordValue(part)?.text) ?? '').join('')
-        : JSON.stringify(event.result ?? null)
-      const failed = result?.ok === false || result?.isError === true || typeof result?.error === 'string'
-      return failed ? tool(id, 'error', { error: stringValue(result?.error) ?? (text || 'tool failed') }) : tool(id, 'completed', { output: text })
+      const outcome = exoToolOutcome(event.result)
+      return tool(id, outcome.status, outcome)
     }
     if (type === EXO_TURN_SUPERSEDED) {
       return [...tools.entries()].filter(([, known]) => known.turnId === event.turnId && !known.ended)
