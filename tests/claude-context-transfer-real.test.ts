@@ -37,8 +37,8 @@ const frozenProfile: AgentProfile = {
   resources: { instructions: 'Materialized profile resource 18de.' },
 }
 
-const bin = process.env.CLAUDE_BIN ?? join(homedir(), '.cache', 'bridge-history', 'claude-2.1.334', 'bin', 'claude')
-const enabled = existsSync(bin) && process.env.CLI_BRIDGE_SKIP_REAL_CLAUDE !== '1'
+const bin = process.env.CLAUDE_BIN ?? ''
+const enabled = Boolean(bin)
 const omittedMarker = 'Omitted source note 9d3f.'
 
 function nativeRequest(cwd: string): ContextTransferRequest {

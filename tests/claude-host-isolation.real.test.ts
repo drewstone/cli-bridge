@@ -11,8 +11,7 @@
  * through the generated `--settings` file, and its PreToolUse hook must still
  * refuse a Bash call.
  *
- * Opt-in with CLI_BRIDGE_REAL_CLAUDE_TESTS=1 because it runs the installed
- * `claude` binary (or CLAUDE_BIN). It needs no login and spends nothing: the CLI
+ * It runs the pinned Claude Code (CLAUDE_BIN). It needs no login and spends nothing: the CLI
  * talks to a local stand-in for the Anthropic API with a dummy OAuth bearer, and
  * the stand-in records the exact request the model would have received. The
  * dummy bearer also proves the CLI still takes the OAuth path that subscription
@@ -29,7 +28,7 @@ import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import type { Spawner } from '../src/executors/types.js'
 
-const describeReal = process.env.CLI_BRIDGE_REAL_CLAUDE_TESTS === '1' ? describe : describe.skip
+const describeReal = process.env.CLAUDE_BIN ? describe : describe.skip
 
 interface Recorded { path: string; authorization: string | undefined; body: string }
 
@@ -136,7 +135,7 @@ describeReal('Claude host isolation against the real CLI', () => {
     // Paths are baked in because the host env sanitizer drops unknown names.
     const streamCopy = join(root, 'stream.jsonl')
     const bin = join(root, 'claude-tee')
-    writeFileSync(bin, `#!/usr/bin/env bash\nset -o pipefail\n${JSON.stringify(process.env.CLAUDE_BIN ?? 'claude')} "$@" | tee ${JSON.stringify(streamCopy)}\n`)
+    writeFileSync(bin, `#!/usr/bin/env bash\nset -o pipefail\n${JSON.stringify(process.env.CLAUDE_BIN)} "$@" | tee ${JSON.stringify(streamCopy)}\n`)
     chmodSync(bin, 0o755)
 
     // Only HOME and the dummy bearer differ from the bridge's own launch.

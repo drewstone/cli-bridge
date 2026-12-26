@@ -1,5 +1,6 @@
 packages:
   - tests/runtime-consumer
+  - tests/real-agents
 
 # pnpm applies a minimum release age before it will install a package. These exempt exact
 # versions so a same-day publish can be consumed. Scoped to single versions on purpose: this

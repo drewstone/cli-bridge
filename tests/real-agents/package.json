@@ -1,0 +1,21 @@
+{
+  "name": "cli-bridge-real-agents",
+  "private": true,
+  "type": "module",
+  "optionalDependencies": {
+    "@anthropic-ai/claude-code-linux-x64": "2.1.358",
+    "@deepseek-ai/dsh": "0.3.0-rc.4",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@factory/cli-linux-x64-baseline": "1.27.0",
+    "@github/copilot-linux-x64": "1.0.129",
+    "@google/gemini-cli": "0.74.1",
+    "@moonshot-ai/kimi-code": "2.11.0",
+    "@qwen-code/qwen-code": "0.31.1",
+    "@xai-official/grok": "1.0.116",
+    "goose": "https://github.com/aaif-goose/goose/releases/download/v1.64.0/goose-x86_64-unknown-linux-musl.tar.gz",
+    "openclaw": "2026.12.18",
+    "opencode-darwin-arm64": "1.19.6",
+    "opencode-linux-x64": "1.19.6",
+    "prime-agent": "https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.10.10/prime-agent-0.10.10-linux-x64.tar.gz"
+  }
+}

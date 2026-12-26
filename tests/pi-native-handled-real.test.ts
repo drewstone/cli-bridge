@@ -19,7 +19,7 @@ import { piNativeCapabilities } from '../src/backends/pi-native-start.js'
 
 // Pi 1.0.2's input hook completes before inference. This gate is independent
 // of CLI_BRIDGE_REAL_PI, whose tests intentionally use a paid provider.
-it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('handles two real Pi inputs without inference or agent settlement', async () => {
+it.skipIf(!process.env.PI_BIN)('handles two real Pi inputs without inference or agent settlement', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-bridge-pi-handled-real-'))
   let requests = 0
   const endpoint = createServer((_request, response) => {
@@ -42,7 +42,7 @@ it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('handles two real
       return { action: 'handled' };
     });
   }`)
-  const child = spawn(process.env.CLI_BRIDGE_PI_BIN ?? 'pi', [
+  const child = spawn(process.env.PI_BIN!, [
     '--mode', 'rpc', '--no-session', '--offline', '--no-tools', '--no-extensions',
     '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files',
     '--extension', extension, '--provider', 'no-inference', '--model', 'local-only',
@@ -92,7 +92,7 @@ it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('handles two real
 
 // Exercise the retained wire contract with the production host executor and
 // actual Pi. A request must be able to raise confinement with no service floor.
-it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('honors a retained per-session fs-jail for two real handled turns', async () => {
+it.skipIf(!process.env.PI_BIN)('honors a retained per-session fs-jail for two real handled turns', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cli-bridge-pi-retained-jail-'))
   const workspace = join(dir, 'workspace')
   const agentDir = join(dir, 'agent')
@@ -101,7 +101,7 @@ it.skipIf(process.env.CLI_BRIDGE_REAL_PI_NO_INFERENCE !== '1')('honors a retaine
   mkdirSync(agentDir)
   const outside = join(dir, 'sibling.txt')
   writeFileSync(outside, 'owned fixture outside the requested workspace')
-  const bin = process.env.CLI_BRIDGE_PI_BIN ?? 'pi'
+  const bin = process.env.PI_BIN!
   let connections = 0
   const endpoint = createServer((_request, response) => response.writeHead(503).end('inference forbidden'))
   endpoint.on('connection', () => { connections += 1 })
