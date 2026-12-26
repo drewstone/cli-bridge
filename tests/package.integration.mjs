@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
+import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
@@ -14,6 +15,17 @@ const repo = resolve(import.meta.dirname, '..')
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const nativeHarnesses = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', kimi: 'kimi-code', gemini: 'gemini', grok: 'grok', pi: 'pi' }
 const command = (program, args, cwd) => execute(program, args, { cwd, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 })
+
+/** A free port below the range the system hands to connections and to port 0, so none of those takes it before the binary does. */
+const freePort = async () => {
+  for (;;) {
+    const listener = createServer()
+    const port = randomInt(20_000, 32_000)
+    if (!await new Promise((accept) => listener.once('error', () => accept(false)).listen(port, '127.0.0.1', () => accept(true)))) continue
+    await new Promise((accept) => listener.close(accept))
+    return port
+  }
+}
 
 /** Resolves with the binary's stdout once it prints its listening line; rejects when it exits first. */
 const listening = (child, port, diagnostics) => new Promise((accept, reject) => {
@@ -221,11 +233,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   // node:sqlite's load-time experimental warning would print into every embedding application's stderr on Node 22.
   assert.doesNotMatch(embedded.stderr, /SQLite is an experimental feature/u)
 
-  const listener = createServer()
-  listener.listen(0, '127.0.0.1')
-  await once(listener, 'listening')
-  const port = listener.address().port
-  await new Promise((accept, reject) => listener.close((error) => error ? reject(error) : accept()))
+  const port = await freePort()
   const state = join(root, 'standalone')
   const inventory = await execute(process.execPath, [join(root, 'node_modules/@tangle-network/cli-bridge', manifest.bin['cli-bridge']), '--seats', '--json'], {
     cwd: root, timeout: 30_000, maxBuffer: 65536,

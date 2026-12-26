@@ -18,6 +18,7 @@ class FakeChild extends EventEmitter {
 function codexSpawner(
   lines: Array<Record<string, unknown>>,
   observed?: { args?: string[] },
+  exit: { code: number; stderr?: string } = { code: 0 },
 ): Spawner {
   return async (_bin, args): Promise<SpawnResult> => {
     if (observed) observed.args = [...args]
@@ -25,10 +26,10 @@ function codexSpawner(
     queueMicrotask(() => {
       for (const line of lines) child.stdout.write(`${JSON.stringify(line)}\n`)
       child.stdout.end()
-      child.stderr.end()
+      child.stderr.end(exit.stderr)
       setTimeout(() => {
-        child.exitCode = 0
-        child.emit('close', 0)
+        child.exitCode = exit.code
+        child.emit('close', exit.code)
       }, 10)
     })
     return {
@@ -259,6 +260,35 @@ describe('CodexBackend tool-call translation', () => {
     // Reasoning text still surfaces through the permissive extractor.
     expect(deltas.some((d) => d.content === 'thinking')).toBe(true)
   })
+})
+
+describe('CodexBackend turn outcome after an `error` event', () => {
+  // codex-cli 0.179.0 prints this for a dropped stream it is about to retry.
+  const RETRIED = { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' }
+  const FAILED = { type: 'turn.failed', error: { message: 'You have hit your usage limit.' } }
+  const run = async (lines: Array<Record<string, unknown>>, code = 0, stderr?: string): Promise<ChatDelta[]> =>
+    collect(new CodexBackend({ bin: 'codex', timeoutMs: 5_000, spawner: codexSpawner(lines, undefined, { code, stderr }) })
+      .chat(request(), null, new AbortController().signal))
+
+  it('completes a turn that recovered from a retried error', async () => {
+    const deltas = await run([THREAD, RETRIED, MESSAGE_ITEM, TURN_DONE])
+    expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+    expect(deltas.some((delta) => delta.error)).toBe(false)
+  })
+
+  it('fails with the text of turn.failed, not of the retry before it', async () => {
+    expect((await run([THREAD, RETRIED, FAILED], 1)).at(-1))
+      .toMatchObject({ finish_reason: 'error', error: { message: 'codex: You have hit your usage limit.' } })
+  })
+
+  it('fails a turn that ended without completing', async () => {
+    expect((await run([THREAD, RETRIED])).at(-1)).toMatchObject({ finish_reason: 'error', error: { message: `codex: ${RETRIED.message}` } })
+  })
+
+  it.each([['after completing', [MESSAGE_ITEM, TURN_DONE]], ['before completing', []]])(
+    'reports the exit and stderr of a Codex that died %s', async (_when, rest) => {
+      await expect(run([THREAD, RETRIED, ...rest], 101, 'thread main panicked')).rejects.toThrow(/codex exited 101: thread main panicked/u)
+    })
 })
 
 describe('CodexBackend jailed MCP visibility', () => {

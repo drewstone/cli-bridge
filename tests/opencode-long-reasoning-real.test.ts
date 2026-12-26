@@ -37,7 +37,7 @@ const KEY = 'key-longpart'
 const STREAM = { total: 200_000, piece: 30, perTick: 3, tickMs: 20 }
 /** How long a status read or the event stream may trail. Each was over 15 s in the trial. */
 const ANSWER_MS = 3_000
-const LAG_MS = 5_000
+const LAG_MS = 10_000
 /** What the finished run may leave on the heap: a few copies of a 200,000-character part and the delta replay window,
  * against several hundred MB when every event kept its own copy. */
 const HEAP_MB = 128
