@@ -851,6 +851,7 @@ export function materializeMcpServersForOpencode(
   specs: Record<string, McpServerSpec> | null,
   callerPermissions?: Record<string, unknown> | null,
   profileTools?: Record<string, boolean> | null,
+  defaultPermission: 'allow' | 'ask' = 'allow',
 ): MaterializedMcpConfig {
   const opencodeMcp: Record<string,
     | { type: 'local'; command: string[]; environment?: Record<string, string>; enabled?: boolean; timeout?: number }
@@ -879,18 +880,19 @@ export function materializeMcpServersForOpencode(
   }
   const serverNames = Object.keys(opencodeMcp)
 
-  // Headless benchmark and automation runs must never block on an
-  // interactive permission prompt, so every tool defaults to `allow`.
+  // A retained turn routes native approvals through its bound interaction policy. Apply profile
+  // rules afterwards, so a disabled tool or a profile denial still takes precedence.
   const headlessPermission: Record<string, 'allow' | 'ask' | 'deny'> = {
-    external_directory: 'allow',
-    bash: 'allow',
-    edit: 'allow',
-    read: 'allow',
-    write: 'allow',
-    webfetch: 'allow',
-    task: 'allow',
-    plan_enter: 'allow',
-    plan_exit: 'allow',
+    ...(defaultPermission === 'ask' ? { '*': defaultPermission } : {}),
+    external_directory: defaultPermission,
+    bash: defaultPermission,
+    edit: defaultPermission,
+    read: defaultPermission,
+    write: defaultPermission,
+    webfetch: defaultPermission,
+    task: defaultPermission,
+    plan_enter: defaultPermission,
+    plan_exit: defaultPermission,
     question: 'allow',
   }
   // The caller's agent_profile.permissions override the headless defaults —

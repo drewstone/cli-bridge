@@ -62,6 +62,8 @@ export function droidMcpServers(specs: Record<string, McpServerSpec> | null): Ar
 }
 
 export interface DroidNativeSessionOptions {
+  retained: boolean
+  skipPermissions: boolean
   capabilities: AgentEnvironmentCapabilities
   cwd: string
   /** The model Droid's settings name (`custom:<id>` for a custom model), or null for Droid's own default. */
@@ -97,6 +99,7 @@ export class DroidNativeSession implements NativeSession {
   private buffer = ''
   private nextRequest = 1
   private versions = FIRST_VERSIONS
+  private readonly prompts = new Map<string, { method: string; params: Record<string, unknown> }>()
   private readonly requests = new Map<string, Waiter<unknown>>()
   private sessionId: string | null = null
   private turnState: TurnState | null = null
@@ -129,13 +132,15 @@ export class DroidNativeSession implements NativeSession {
     if (resumeSessionId) {
       const loaded = record(await this.call('droid.load_session', { sessionId: resumeSessionId, mcpServers }, 'session load', requestTimeoutMs, signal))
       this.sessionId = resumeSessionId
-      if (modelId && record(loaded?.settings)?.modelId !== modelId) {
-        await this.call('droid.update_session_settings', { modelId }, 'model selection', requestTimeoutMs, signal)
+      const settings = {
+        ...(modelId && record(loaded?.settings)?.modelId !== modelId ? { modelId } : {}),
+        ...(!this.options.skipPermissions ? { autonomyLevel: 'off' } : {}),
       }
+      if (Object.keys(settings).length) await this.call('droid.update_session_settings', settings, 'session settings', requestTimeoutMs, signal)
       return
     }
     const created = record(await this.call('droid.initialize_session', {
-      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: 'high', ...(modelId ? { modelId } : {}),
+      machineId: 'cli-bridge', cwd, mcpServers, autonomyLevel: this.options.skipPermissions ? 'high' : 'off', ...(modelId ? { modelId } : {}),
     }, 'session creation', requestTimeoutMs, signal))
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || !DROID_SESSION_ID.test(sessionId)) {
@@ -226,8 +231,28 @@ export class DroidNativeSession implements NativeSession {
     return this.abortInFlight
   }
 
-  async respondToNativeInteraction(): Promise<void> {
-    throw new BackendError('factory-droids runs unattended and asks no questions; it has no pending interaction', 'capability_denied')
+  async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
+    const prompt = this.prompts.get(id)
+    if (!prompt || this.life.closed) throw new BackendError('Droid has no pending request with this id', 'capability_denied')
+    const fields = record(response.answers)
+    let result: Record<string, unknown>
+    if (prompt.method === 'droid.ask_user') {
+      const questions = Array.isArray(prompt.params.questions) ? prompt.params.questions : []
+      const answers = questions.map((q, index) => {
+        const choice = fields?.[`q${index + 1}`]
+        const answer = Array.isArray(choice) ? choice[0] : choice
+        return { index: record(q)?.index ?? index, question: record(q)?.question, answer }
+      })
+      result = !response.cancelled && answers.length && answers.every(a => typeof a.answer === 'string')
+        ? { answers } : { answers: [], cancelled: true }
+    } else {
+      const options = Array.isArray(prompt.params.options) ? prompt.params.options : []
+      const decision = fields?.decision
+      const accepted = !response.cancelled && (response.value === 'allow_once' || (Array.isArray(decision) ? decision[0] : decision) === 'approve')
+      result = { selectedOption: accepted && options.some(o => record(o)?.value === 'proceed_once') ? 'proceed_once' : 'cancel' }
+    }
+    this.write({ type: 'response', id, result })
+    this.prompts.delete(id)
   }
 
   /** The Droid session and the number of turns this process has completed in it, read only between turns. */
@@ -262,6 +287,7 @@ export class DroidNativeSession implements NativeSession {
     if (state.settled) return
     state.settled = true
     state.onSettled()
+    this.prompts.clear()
     if (state.failure === null) this.completedTurns += 1
     if (this.turnState === state) {
       this.enqueue({ type: DROID_TURN_SETTLED, usage: state.usage, ...(state.failure === null ? {} : { error: state.failure }) })
@@ -344,7 +370,21 @@ export class DroidNativeSession implements NativeSession {
       return
     }
     if (frame.type === 'request' && id !== null) {
-      this.write({ type: 'response', id, error: { code: -32601, message: 'cli-bridge runs Droid unattended and answers no questions' } })
+      const params = record(frame.params) ?? {}
+      const method = frame.method
+      const state = this.turnState
+      if (this.options.retained && state && !state.settled && (method === 'droid.request_permission' || method === 'droid.ask_user')) {
+        this.prompts.set(id, { method, params })
+        this.enqueue({ type: 'droid.interaction', id, method, params })
+      } else {
+        const result = method === 'droid.request_permission' ? { selectedOption: 'cancel' }
+          : method === 'droid.pick_options' ? { cancelled: true, selectedIds: [] } : { cancelled: true, answers: [] }
+        this.write({ type: 'response', id, result })
+        if (state && !state.settled) {
+          state.failure = 'Droid requested an interaction that this turn cannot answer. Use an interactive retained session.'
+          this.settle(state)
+        }
+      }
       return
     }
     const params = record(frame.params)

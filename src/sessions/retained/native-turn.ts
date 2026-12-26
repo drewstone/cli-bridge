@@ -115,7 +115,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof KimiNativeSession ? kimiStep(input, native, deferAnswer)
     : native instanceof CodexNativeSession ? codexStep(input, native, deferAnswer)
     : native instanceof AcpNativeSession ? acpStep(input, native, deferAnswer)
-    : native instanceof DroidNativeSession ? droidStep(input)
+    : native instanceof DroidNativeSession ? droidStep(input, native, deferAnswer)
     : native instanceof ExoServeSession ? exoStep(input)
     : native instanceof OpenclawNativeSession ? openclawStep(input) : null
   try {
@@ -665,7 +665,7 @@ function acpStep(
  * part, pending when Droid streams it, running when it executes and ended by its result. The settle frame
  * carries the turn's usage. A steer's receipt stays raw.
  */
-function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
+function droidStep(input: NativeTurnInput, native: DroidNativeSession, deferAnswer: DeferAnswer): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId, backendName } = input
   const parts = new Map<string, { index: number; text: string }>()
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: 'pending' | 'running' | 'completed' | 'error' | null }>()
@@ -687,6 +687,31 @@ function droidStep(input: NativeTurnInput): (event: Record<string, unknown>) => 
   }
   return (event) => {
     const type = String(event.type ?? '')
+    if (type === 'droid.interaction') {
+      const id = stringValue(event.id), params = recordValue(event.params)
+      if (!id || !params) return null
+      const uses = Array.isArray(params.toolUses) ? params.toolUses.map(recordValue) : []
+      const detail = recordValue(uses[0]?.details)
+      let form: InteractionForm | null
+      if (event.method === 'droid.ask_user') {
+        const fields = (Array.isArray(params.questions) ? params.questions : []).map((raw, i) => {
+          const label = stringValue(recordValue(raw)?.question)
+          return label ? { type: 'text' as const, name: `q${i + 1}`, label, required: true } : null
+        })
+        form = fields.length && fields.every(f => f !== null)
+          ? { kind: 'question', title: 'Droid asks a question', answerSpec: { fields } } : null
+      } else if (uses.some(use => use?.confirmationType === 'exit_spec_mode')) {
+        form = { kind: 'plan', title: 'Proceed with the Droid plan?', body: stringValue(detail?.plan)?.slice(0, 4000), answerSpec: CODEX_PLAN_ANSWER_SPEC }
+      } else {
+        const names = uses.map(use => stringValue(recordValue(use?.toolUse)?.name)).filter(Boolean).join(', ')
+        form = { kind: 'permission', title: `Permission: ${names || 'Droid tool'}`.slice(0, 160), body: stringValue(detail?.command)?.slice(0, 4000),
+          answerSpec: permissionAnswerSpec({ allowFeedback: false }) }
+      }
+      const bound = form && boundInteraction(input.run, id, form, input.sessionId, input.providerName, input.environmentId)
+      if (bound) return [admitInteraction(input, bound, deferAnswer)]
+      deferAnswer(native.respondToNativeInteraction(id, { cancelled: true }))
+      return [{ type: 'warning', code: 'unsupported_interaction', message: 'Droid asked a question the Bridge could not display; the request was declined.' }]
+    }
     if (type === DROID_TURN_SETTLED) {
       const usage = recordValue(event.usage)
       const read = (key: string) => numberValue(usage?.[key]) ?? undefined
@@ -1125,13 +1150,35 @@ function opencodeStep(
       fail(recordValue(props.error))
       return []
     }
+    if (type === 'question.asked') {
+      const id = stringValue(props.id)
+      if (!id) return null
+      const fields = (Array.isArray(props.questions) ? props.questions : []).map((raw, i) => {
+        const q = recordValue(raw), label = stringValue(q?.question)
+        if (!label) return null
+        const name = `q${i + 1}`
+        const options = (Array.isArray(q?.options) ? q.options : []).flatMap(option => {
+          const value = stringValue(recordValue(option)?.label)
+          return value ? [{ label: value, value }] : []
+        })
+        return options.length
+          ? { type: 'select' as const, name, label, required: true, multi: q?.multiple === true, allowCustom: q?.custom !== false, options }
+          : { type: 'text' as const, name, label, required: true }
+      })
+      const interaction = fields.length && fields.every(field => field !== null)
+        ? boundInteraction(run, id, { kind: 'question', title: 'OpenCode asks a question', answerSpec: { fields } }, sessionId, input.providerName, input.environmentId) : null
+      if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
+      deferAnswer(native.respondToNativeInteraction(id, { cancelled: true }))
+      return [{ type: 'warning', code: 'unsupported_interaction', message: 'OpenCode asked a question the Bridge could not display; the question was declined.' }]
+    }
     if (type === 'permission.asked') {
       const nativeId = stringValue(props.id)
       if (!nativeId) return null
       const permission = (stringValue(props.permission) ?? 'tool').replace(/[^\p{L}\p{N} .,_:\/-]/gu, ' ').trim().slice(0, 120) || 'tool'
       const body = JSON.stringify({ patterns: props.patterns, metadata: props.metadata }).slice(0, 4_000)
-      const interaction = permissionInteraction(run, nativeId, `Permission: ${permission}`, body, sessionId,
-        input.providerName, input.environmentId)
+      const interaction = permission === 'plan_enter' || permission === 'plan_exit'
+        ? boundInteraction(run, nativeId, { kind: 'plan', title: permission === 'plan_enter' ? 'Enter plan mode?' : 'Proceed with the plan?', body, answerSpec: CODEX_PLAN_ANSWER_SPEC }, sessionId, input.providerName, input.environmentId)
+        : permissionInteraction(run, nativeId, `Permission: ${permission}`, body, sessionId, input.providerName, input.environmentId)
       if (interaction) return [admitInteraction(input, interaction, deferAnswer)]
       // opencode waits on every permission request; one the bridge cannot publish is refused.
       deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))

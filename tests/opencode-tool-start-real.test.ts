@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import type { StreamEvent } from '@tangle-network/agent-interface'
+import { approveFileWrite } from './support/approve-file-write.js'
 import type { ContractSpan } from '@tangle-network/agent-trace-contract'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
@@ -85,7 +86,7 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
               index: 0,
               id: 'call_sleep',
               type: 'function',
-              function: { name: 'bash', arguments: JSON.stringify({ command: `sleep ${SLEEP_S} && echo slept`, description: 'Wait' }) },
+              function: { name: 'bash', arguments: JSON.stringify({ command: body.includes('write the permission marker') ? 'echo approved > approved.txt' : `sleep ${SLEEP_S} && echo slept`, description: 'Wait' }) },
             }],
           }),
           chunk({}, 'tool_calls', TOOL_STEP),
@@ -138,6 +139,28 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
       if (exit !== 0) expect(result?.error).toBeTruthy()
     }
   }, 120_000)
+
+  it('waits for an interactive permission before a real OpenCode shell write', async () => {
+    const cwd = mkdtempSync(join(scratch, 'permission-'))
+    const bridge = await startServer({
+      config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_DATA_DIR: join(cwd, 'state'),
+        BRIDGE_BACKENDS: 'opencode', OPENCODE_BIN: BIN, BRIDGE_TRACE: 'off' }), port: 0 },
+      quiet: true, handleSignals: false, cwd,
+    })
+    const post = (path: string, body: unknown) => fetch(bridge.url + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    try {
+      expect((await post('/v1/sessions', { id: 'permission', model: 'opencode/probe/m', cwd,
+        interaction_policy: 'interactive' })).status).toBe(201)
+      expect((await post('/v1/sessions/permission/turns', { run_id: 'write-marker',
+        interactions: { permission: true }, message: 'write the permission marker' })).status).toBe(202)
+      await approveFileWrite(bridge.url, 'write-marker', join(cwd, 'approved.txt'))
+      expect(existsSync(join(cwd, 'approved.txt'))).toBe(true)
+    } finally {
+      await bridge.close()
+    }
+  }, 90_000)
 
   it('retains the same shell outputs, failures and exit codes on their native calls', async () => {
     const cwd = mkdtempSync(join(scratch, 'retained-'))

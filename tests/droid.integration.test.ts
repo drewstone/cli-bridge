@@ -1,3 +1,4 @@
+import { approveFileWrite } from './support/approve-file-write.js'
 /**
  * Factory Droid through a real Bridge listener and the host spawner, against a synthetic `droid` that keeps
  * the stream-jsonrpc rules measured on Droid 1.13.0 and 1.21.0 (droid-native-session.ts): it refuses a frame
@@ -19,6 +20,7 @@ import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 const droid = String.raw`
 const fs = require('node:fs'), path = require('node:path'), readline = require('node:readline'), { spawn } = require('node:child_process')
 if (process.argv.includes('--version')) { console.log('0.0.0-fixture'); process.exit(0) }
+const pending = new Map()
 const args = process.argv.slice(2)
 const state = path.join(__dirname, 'state')
 fs.mkdirSync(state, { recursive: true })
@@ -76,7 +78,19 @@ async function run(requestId, text) {
   }
   const call = /^Call the tool (\S+) with exactly (.+)$/su.exec(text)
   const name = call && [...tools.keys()].find((tool) => tool === call[1] || (call[1].startsWith('*') && tool.endsWith('___' + call[1].slice(1))))
-  if (name) {
+  if (text === 'write the permission marker') {
+    let allowed = args.includes('--skip-permissions-unsafe')
+    if (!allowed) {
+      const asked = id()
+      const answered = new Promise(resolve => pending.set(asked, resolve))
+      send({ type: 'request', id: asked, method: 'droid.request_permission', params: {
+        sessionId: session.id, toolUses: [{ toolUse: { name: 'write' } }],
+        options: [{ value: 'proceed_once' }, { value: 'cancel' }] } })
+      allowed = (await answered)?.selectedOption === 'proceed_once'
+    }
+    if (allowed) fs.writeFileSync(path.join(process.cwd(), 'approved.txt'), 'approved')
+    say(allowed ? 'approved' : 'denied')
+  } else if (name) {
     turn.usage.inputTokens += 10
     turn.usage.outputTokens += 2
     const toolUseId = 'call_' + id().slice(0, 8), input = JSON.parse(call[2])
@@ -112,6 +126,9 @@ async function run(requestId, text) {
 }
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const frame = JSON.parse(line)
+  if (frame.type === 'response' && pending.has(frame.id)) {
+    pending.get(frame.id)(frame.result); pending.delete(frame.id); return
+  }
   log({ method: frame.method, params: frame.params, versions: [frame.factoryApiVersion, frame.factoryProtocolVersion] })
   if (frame.type !== 'request' || typeof frame.id !== 'string' || !frame.factoryApiVersion || !frame.factoryProtocolVersion)
     return send({ type: 'response', id: null, error: { code: -32700, message: 'Invalid JSON-RPC message' } })
@@ -226,10 +243,24 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
     return text
   }
 
+  it('waits for an interactive permission before a Droid file write', async () => {
+    const cwd = await workspace('permission'), runId = 'droid-write-marker'
+    const session = await post('/v1/sessions', { id: 'permission', model: 'factory-droids/custom:fixture', cwd, interaction_policy: 'interactive' })
+    expect(session.status, JSON.stringify(session.body)).toBe(201)
+    try {
+      const start = await post('/v1/sessions/permission/turns', { run_id: runId, message: 'write the permission marker', interactions: { permission: true } })
+      expect(start.status, JSON.stringify(start.body)).toBe(202)
+      await approveFileWrite(bridge.url, runId, join(cwd, 'approved.txt'))
+      expect(await readFile(join(cwd, 'approved.txt'), 'utf8')).toBe('approved')
+    } finally {
+      await post('/v1/sessions/permission/close', {})
+    }
+  })
+
   it('passes a chat turn\'s MCP servers in the session request, names the session, and continues it in a later process', async () => {
     const cwd = await workspace('chat'), session = `chat-${randomBytes(3).toString('hex')}`, nonce = `N-${randomBytes(3).toString('hex')}`
     const one = await chat('factory-droids/custom:fixture', cwd, `Call the tool *write_nonce with exactly ${JSON.stringify({ nonce })}`,
-      { session_id: session, agent_profile: profile(cwd) })
+      { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(one.status, JSON.stringify(one.error)).toBe(200)
     expect(one.text).toBe(`Tool conformance___write_nonce returned: nonce ${nonce} written`)
     expect(await readFile(join(cwd, `${nonce}.nonce`), 'utf8'), 'the MCP server ran with its env').toBe(`${nonce} tagged`)
@@ -247,7 +278,7 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
     expect(spawn.args).toEqual(['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc', '--skip-permissions-unsafe', '--cwd', cwd])
     expect(await readFile(join(root, 'droid-home', '.factory', 'mcp.json'), 'utf8'), 'the operator\'s MCP config is untouched').toBe(ownMcp)
 
-    const two = await chat('factory-droids/custom:fixture', cwd, 'Repeat your previous answer.', { session_id: session, agent_profile: profile(cwd) })
+    const two = await chat('factory-droids/custom:fixture', cwd, 'Repeat your previous answer.', { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(two.status, JSON.stringify(two.error)).toBe(200)
     expect(two.text).toBe(one.text)
     const [, later] = await processes(cwd)
@@ -312,7 +343,7 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
     expect(Date.now() - started).toBeLessThan(10_000)
     const [pid] = await processes(cwd)
     expect((await calls((call) => call.pid === pid)).map((call) => call.method)).toContain('droid.interrupt_session')
-    const next = await chat('factory-droids/custom:fixture', cwd, 'Reply with exactly AFTER', { session_id: session, agent_profile: profile(cwd) })
+    const next = await chat('factory-droids/custom:fixture', cwd, 'Reply with exactly AFTER', { session_id: session, agent_profile: profile(cwd), interaction_policy: 'unattended-allow' })
     expect(next.status, JSON.stringify(next.error)).toBe(200)
     expect(next.text).toBe('AFTER')
   }, 60_000)

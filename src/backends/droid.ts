@@ -38,6 +38,7 @@ export interface DroidBackendOptions {
 }
 
 export class DroidBackend implements NativeSessionBackend {
+  readonly oneShotUnattendedPolicy = true
   readonly name = 'factory-droids'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
@@ -66,7 +67,7 @@ export class DroidBackend implements NativeSessionBackend {
     resolvePromptMessages(req, session, this.name)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    return await this.open(req, session, signal, signal)
+    return await this.open(req, session, signal, true)
   }
 
   /** One turn on its own process, continuing the Bridge session's Droid session when it has one. */
@@ -118,12 +119,13 @@ export class DroidBackend implements NativeSessionBackend {
   }
 
   /** `stopOn` ends the process with that signal; without it the session's own abort does. */
-  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<DroidNativeSession> {
+  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, retained = false): Promise<DroidNativeSession> {
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? process.cwd())!
     const mcpServers = droidMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
+    const skipPermissions = !retained && req.interaction_policy === 'unattended-allow'
     const spawned = await this.spawner(this.opts.bin,
-      ['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc', '--skip-permissions-unsafe', '--cwd', cwd], {
-        ...(stopOn ? { signal: stopOn } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env: process.env, envPassthroughKeys: ['FACTORY_HOME_OVERRIDE'],
+      ['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc', ...(skipPermissions ? ['--skip-permissions-unsafe'] : []), '--cwd', cwd], {
+        ...(retained && signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env: process.env, envPassthroughKeys: ['FACTORY_HOME_OVERRIDE'],
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -136,7 +138,7 @@ export class DroidBackend implements NativeSessionBackend {
       throw new BackendError('droid failed to start with stdin and stdout pipes', 'upstream', spawnError)
     }
     const native = new DroidNativeSession(spawned, {
-      capabilities: droidNativeCapabilities(),
+      capabilities: droidNativeCapabilities(), retained, skipPermissions,
       cwd,
       modelId: this.modelOf(req.model),
       mcpServers,
@@ -184,6 +186,8 @@ export function droidNativeCapabilities(): AgentEnvironmentCapabilities {
       resources: { files: false, instructions: false, tools: false, skills: false, agents: false, commands: false },
       modes: false,
     },
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
+      secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },

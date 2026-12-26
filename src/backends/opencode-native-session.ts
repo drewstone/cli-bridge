@@ -52,6 +52,7 @@ export interface OpencodeModelRef {
 }
 
 export interface OpencodeNativeSessionOptions {
+  stateless: boolean
   capabilities: AgentEnvironmentCapabilities
   socketPath: string
   /** The server's basic-auth header value. */
@@ -109,6 +110,7 @@ export class OpencodeNativeSession implements NativeSession {
   /** The newest message id seen; opencode's ids sort in creation order. */
   private lastMessageId: string | null = null
   private readonly permissions = new Set<string>()
+  private readonly questions = new Map<string, number>()
   private events: ClientRequest | null = null
   private connected: Waiter<void> | null = null
   private turnState: ActiveTurn | null = null
@@ -215,7 +217,7 @@ export class OpencodeNativeSession implements NativeSession {
     const resume = this.options.resumeSessionId
     const response = resume
       ? await this.call('GET', `/session/${encodeURIComponent(resume)}`)
-      : await this.call('POST', '/session', { title: 'cli-bridge', permission: UNATTENDED_TOOL_RULES })
+      : await this.call('POST', '/session', { title: 'cli-bridge', ...(this.options.stateless ? { permission: UNATTENDED_TOOL_RULES } : {}) })
     const id = record(parseJson(response.text))?.id
     if (response.status !== 200 || typeof id !== 'string' || (resume && id !== resume)) {
       throw new BackendError(`opencode serve did not ${resume ? 'find' : 'create'} the session: HTTP ${response.status}`, 'upstream')
@@ -313,9 +315,24 @@ export class OpencodeNativeSession implements NativeSession {
 
   /** Answer one `permission.asked`; resolves when opencode accepts the reply. */
   async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
+    const count = this.questions.get(id)
+    if (!this.life.closed && count !== undefined) {
+      const fields = record(response.answers)
+      const answers = Array.from({ length: count }, (_, i) => {
+        const value = fields?.[`q${i + 1}`]
+        return typeof value === 'string' ? [value] : value
+      })
+      const accepted = !response.cancelled && answers.every(value =>
+        Array.isArray(value) && value.length > 0 && value.every(option => typeof option === 'string'))
+      const result = await this.call('POST', `/question/${encodeURIComponent(id)}/${accepted ? 'reply' : 'reject'}`, accepted ? { answers } : {})
+      if (result.status !== 200) throw new BackendError(`opencode refused the question reply: HTTP ${result.status}`, 'upstream')
+      this.questions.delete(id)
+      return
+    }
     if (this.life.closed || !this.permissions.has(id))
       throw new BackendError('opencode has no pending permission request with this id', 'capability_denied')
-    const reply = response.value === 'allow_once' ? 'once' : 'reject'
+    const decision = record(response.answers)?.decision
+    const reply = response.value === 'allow_once' || (Array.isArray(decision) ? decision[0] : decision) === 'approve' ? 'once' : 'reject'
     const result = await this.call('POST', `/permission/${encodeURIComponent(id)}/reply`, { reply })
     if (result.status !== 200) throw new BackendError(`opencode refused the permission reply: HTTP ${result.status}`, 'upstream')
     this.permissions.delete(id)
@@ -393,7 +410,9 @@ export class OpencodeNativeSession implements NativeSession {
     if (!session || !this.family.has(session)) return
     if (event.type === 'permission.asked' && typeof props.id === 'string') this.permissions.add(props.id)
     if (event.type === 'permission.replied' && typeof props.requestID === 'string') this.permissions.delete(props.requestID)
-    if (session !== this.sessionID && event.type !== 'permission.asked') return
+    if (event.type === 'question.asked' && typeof props.id === 'string') this.questions.set(props.id, Array.isArray(props.questions) ? props.questions.length : 0)
+    if ((event.type === 'question.replied' || event.type === 'question.rejected') && typeof props.requestID === 'string') this.questions.delete(props.requestID)
+    if (session !== this.sessionID && event.type !== 'permission.asked' && event.type !== 'question.asked') return
     const turn = this.turnState
     if (event.type === 'message.updated' && info && typeof info.id === 'string') {
       const fresh = !this.knownMessages.has(info.id)

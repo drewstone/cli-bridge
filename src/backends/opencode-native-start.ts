@@ -114,7 +114,7 @@ export async function startOpencodeNativeSession(
     }
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools)
+      profile?.permissions, profile?.tools, options.standby ? 'allow' : 'ask')
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))
@@ -190,6 +190,7 @@ export async function startOpencodeNativeSession(
       throw new BackendError('opencode serve failed to start with a stdout pipe', 'upstream', spawnError)
     const native = new OpencodeNativeSession(spawned, {
       capabilities: opencodeNativeCapabilities(),
+      stateless: options.standby !== undefined,
       textOnlyAgent,
       outputSchema,
       socketPath,
@@ -258,7 +259,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
     structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
