@@ -32,6 +32,7 @@ import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { prepareOpencodeHome } from './opencode-prepared-config.js'
 import { loadConfig, startServer } from '../src/server.js'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { startScopedInferenceProxy } from '../src/backends/pi-inference-transport.js'
@@ -58,7 +59,6 @@ function chunk(delta: Record<string, unknown>, finishReason: string | null = nul
 /** Minimal stdio MCP server exposing one read-only callback tool. */
 const MCP_TRACE_SERVER = `
 import { createInterface } from 'node:readline'
-import { prepareOpencodeHome } from './opencode-prepared-config.js'
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
 createInterface({ input: process.stdin }).on('line', (line) => {
   let m; try { m = JSON.parse(line) } catch { return }
