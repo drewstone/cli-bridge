@@ -35,7 +35,9 @@ const say = (sessionId, text, extra = {}) => send({ method: 'session/update', pa
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
 const queued = [], yolo = new Set(), asks = new Map()
+const saved = (sessionId) => path.join(state, sessionId + '.saved')
 const answer = (id, sessionId, text) => {
+  fs.writeFileSync(saved(sessionId), '')
   say(sessionId, 'echo ' + text)
   if (flavor === 'copilot') {
     total = { inputTokens: total.inputTokens + 10, outputTokens: total.outputTokens + 2 }
@@ -77,6 +79,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (outcome && outcome.outcome === 'selected' && String(outcome.optionId).startsWith('allow')) return answer(ask.id, ask.sessionId, 'tool ran')
     return send({ id: ask.id, result: { stopReason: 'end_turn' } })
   }
+  // Copilot and Qwen refuse a session they never saved: one whose only prompt was stopped.
+  if (message.method === 'session/load' && ['copilot', 'qwen'].includes(flavor) && !fs.existsSync(saved(params.sessionId))) {
+    return send({ id: message.id, error: { code: -32002, message: 'Resource not found: session:' + params.sessionId } })
+  }
   if (message.method === 'session/load') return send({ id: message.id, result: {} })
   if (message.method === 'session/cancel') {
     if (held) send({ id: held, result: { stopReason: 'cancelled' } })
@@ -96,6 +102,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return answer(message.id, params.sessionId, text)
     }
     if (text === 'hold') { held = message.id; return }
+    // ACP's own refusal of a prompt while the agent is signed out.
+    if (text === 'signed out') return send({ id: message.id, error: { code: -32000, message: 'Authentication required' } })
+    if (text === 'work and hold') {
+      say(params.sessionId, 'working')
+      held = message.id
+      return
+    }
     // Kimi Code sends the whole input typed so far with every fragment of a tool call.
     if (text === 'write a long file') {
       const tool = (update) => send({ method: 'session/update', params: { sessionId: params.sessionId, update: { toolCallId: 'write-1', ...update } } })
@@ -292,6 +305,53 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
       expect(states.length).toBeLessThanOrEqual(4)
       expect(states.at(-1)).toMatchObject({ status: 'completed', output: 'wrote 300 lines' })
       expect(textOf(events)).toBe('echo write a long file')
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
+  }, 40_000)
+
+  it.each([['qwen-code', 'hold'], ['qwen-code', 'work and hold'], ['github-copilot', 'hold'], ['github-copilot', 'work and hold']])(
+    'continues a one-shot %s conversation whose first turn was stopped (%s)', async (model, first) => {
+      const cwd = await workspace('stopped-first'), session = `stopped-${randomBytes(3).toString('hex')}`, runId = `${session}-run`
+      const chat = (content: string, extra: Record<string, unknown> = {}) =>
+        post('/v1/chat/completions', { model, cwd, stream: false, session_id: session, messages: [{ role: 'user', content }], ...extra })
+      const stopped = chat(first, { run_id: runId }).catch(() => undefined)
+      await vi.waitFor(async () => { expect((await calls(cwd)).map((call) => call.method)).toContain('session/prompt') }, { timeout: 10_000 })
+      if (first !== 'hold') await new Promise((resolve) => setTimeout(resolve, 300))
+      expect((await post(`/v1/runs/${runId}/cancel?wait_ms=10000`, {})).status).toBeLessThan(300)
+      await stopped
+      for (const word of ['second', 'third']) {
+        const next = await chat(word)
+        expect(next.status, JSON.stringify(next.body)).toBe(200)
+        expect(next.body.choices[0].message.content).toBe(`echo ${word}`)
+      }
+      const seen = await calls(cwd)
+      // The third turn continues the session the second one was given.
+      expect(seen.filter((call) => call.method === 'session/new')).toHaveLength(2)
+      expect(seen.filter((call) => call.method === 'session/load')).toHaveLength(2)
+    }, 60_000)
+
+  it('still refuses a conversation with finished turns whose agent lost it, rather than dropping what was said', async () => {
+    const cwd = await workspace('lost'), session = `lost-${randomBytes(3).toString('hex')}`
+    const chat = (content: string) => post('/v1/chat/completions', { model: 'qwen-code', cwd, stream: false, session_id: session, messages: [{ role: 'user', content }] })
+    expect((await chat('first')).status).toBe(200)
+    const id = (await calls(cwd)).find((call) => call.method === 'session/prompt')!.params!.sessionId
+    await rm(join(root, 'bin', 'state', `${id}.saved`))
+    const next = await chat('second')
+    expect(next.status).toBe(502)
+    expect(next.body.error.message).toContain('Resource not found')
+  }, 40_000)
+
+  it('does not report an agent ready after a retained turn was refused as signed out, until a turn works', async () => {
+    const health = async () => ((await (await fetch(`${bridge.url}/health`)).json()) as { backends: Event[] }).backends.find(({ name }) => name === 'qwen-code')
+    const session = await retained('qwen-code', 'signed-out')
+    try {
+      expect(await health()).toMatchObject({ state: 'ready' })
+      await runEvents(await session.turn('signed out'))
+      expect(await health()).toMatchObject({ state: 'error', detail: expect.stringContaining('was refused because it is signed out') })
+      const works = await post('/v1/chat/completions', { model: 'qwen-code', cwd: session.cwd, stream: false, messages: [{ role: 'user', content: 'hello' }] })
+      expect(works.status).toBe(200)
+      expect(await health()).toMatchObject({ state: 'ready' })
     } finally {
       await post(`/v1/sessions/${session.id}/close`, {})
     }

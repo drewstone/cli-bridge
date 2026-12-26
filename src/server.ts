@@ -17,7 +17,7 @@ import { join, resolve } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
-import { signedInBackends } from './default-backends.js'
+import { readLogin, signedInBackends } from './default-backends.js'
 import { JAIL_BACKEND_ENV, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV, anyBackendSpawnsOnHost, assertListenerConfig, loadConfig, localBackends, type Config } from './config.js'
 import { assertHostConfiguration } from './config.js'
 import { SessionStore } from './sessions/store.js'
@@ -304,7 +304,7 @@ export async function buildApp(config: Config, cwd = process.cwd(), hubOptions?:
     })
   }
 
-  mountHealth(app, { registry, admission, runs })
+  mountHealth(app, { registry, admission, runs, readLogin: (backend, timeoutMs) => readLogin(backend.name, { config, cwd, timeoutMs }) })
   // A client that lists the models is about to open sessions (Braid lists them at every launch, seconds before its
   // first task): a backend that keeps a runner ready for a launch it has seen starts it now.
   app.use('/v1/models', async (c, next) => {

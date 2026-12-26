@@ -10,13 +10,16 @@
  * responses never wait for that refresh. `?force=1` waits for a fresh shared probe (and implies `ready=1`); disabling
  * caching restores fresh probes on every readiness request. A Bridge that predates the split ignores the query and
  * measures, so a reader that needs measured verdicts asks with `ready=1` and gets them from either.
+ *
+ * A runner that is signed out answers its version check and fails every turn, so both forms report it as an `error`
+ * (`loginFault`). Only readiness turns 503 for it: restarting a live Bridge signs nobody in.
  */
 
 import { getHeapStatistics } from 'node:v8'
 import { Hono } from 'hono'
 import type { BackendRegistry } from '../backends/registry.js'
 import type { Backend, BackendHealth } from '../backends/types.js'
-import { boundedProbe, probeInFlight, rememberedVerdict, rememberVerdict, resolveHealthProbeTimeoutMs, type RememberedVerdict } from '../backends/health.js'
+import { boundedProbe, loginFault, noteLoginStatus, probeInFlight, rememberedVerdict, rememberVerdict, resolveHealthProbeTimeoutMs, type RememberedVerdict } from '../backends/health.js'
 import type { AdmissionGate } from '../admission.js'
 import type { RunRegistry } from '../runs/registry.js'
 import { hostExecutorSnapshot } from '../executors/host.js'
@@ -26,6 +29,8 @@ const DEFAULT_HEALTH_CACHE_MS = 30_000
 const DEFAULT_HEALTH_NEGATIVE_CACHE_MS = 1_000
 
 type ProbeBackend = (backend: Backend) => Promise<BackendHealth>
+/** Asks the runner's own status command: how to sign in, null when it is signed in, undefined when it cannot tell. */
+export type LoginReader = (backend: Backend, timeoutMs: number) => Promise<string | null | undefined>
 
 export interface MountHealthOptions {
   /** Override cache TTL for tests; defaults to BRIDGE_HEALTH_CACHE_MS env or 30 s. */
@@ -83,7 +88,7 @@ function memorySnapshot(runs?: RunRegistry): Record<string, unknown> {
 
 export function mountHealth(
   app: Hono,
-  deps: { registry: BackendRegistry; admission?: AdmissionGate; runs?: RunRegistry },
+  deps: { registry: BackendRegistry; admission?: AdmissionGate; runs?: RunRegistry; readLogin?: LoginReader },
   options: MountHealthOptions = {},
 ): void {
   const cacheMs = options.cacheMs ?? resolveEnvMs('BRIDGE_HEALTH_CACHE_MS', DEFAULT_HEALTH_CACHE_MS)
@@ -99,7 +104,8 @@ export function mountHealth(
 
     const pending = (async () => {
       const probedAt = now()
-      const health = await probe(backend)
+      const [health, login] = await Promise.all([probe(backend), deps.readLogin?.(backend, probeTimeoutMs).catch(() => undefined)])
+      if (login !== undefined) noteLoginStatus(backend, login)
       const fresh = { probedAt, completedAt: now(), health }
       rememberVerdict(backend, fresh)
       return fresh
@@ -111,29 +117,31 @@ export function mountHealth(
     return pending
   }
 
-  const reported = (verdict: RememberedVerdict, cached: boolean): ReportedHealth =>
-    ({ ...verdict.health, probed_at: new Date(verdict.probedAt).toISOString(), cached })
+  const reported = (b: Backend, { health, probedAt }: RememberedVerdict, cached: boolean): ReportedHealth => {
+    const fault = health.state === 'ready' ? loginFault(b) : undefined
+    return { ...health, ...(fault ? { state: 'error' as const, detail: fault } : {}), probed_at: new Date(probedAt).toISOString(), cached }
+  }
 
   // Readiness: the remembered verdict while its TTL holds, otherwise a bounded probe shared with every other caller.
   const measured = async (b: Backend, force: boolean, ts: number): Promise<ReportedHealth> => {
     const cached = rememberedVerdict(b)
     if (!force && cached && cached.health.state !== 'ready' && negativeCacheMs > 0) {
       if (ts - cached.completedAt >= negativeCacheMs) void probeFresh(b).catch(() => {})
-      return reported(cached, true)
+      return reported(b, cached, true)
     }
     const pending = inFlight.get(b.name)
-    if (pending) return reported(await pending, false)
+    if (pending) return reported(b, await pending, false)
     // Successful verdicts keep their regular TTL; faults refresh above.
     if (!force && cached && cached.health.state === 'ready' && cacheMs > 0 && ts - cached.probedAt < cacheMs) {
-      return reported(cached, true)
+      return reported(b, cached, true)
     }
-    return reported(await probeFresh(b), false)
+    return reported(b, await probeFresh(b), false)
   }
 
   // Liveness: what is known now, measured by someone else. Nothing here starts a process.
   const remembered = (b: Backend): ReportedHealth | UnmeasuredHealth => {
     const verdict = rememberedVerdict(b)
-    if (verdict) return reported(verdict, true)
+    if (verdict) return reported(b, verdict, true)
     const measuring = inFlight.has(b.name) || probeInFlight(b)
     return { name: b.name, state: 'unknown',
       detail: `${measuring ? 'being measured' : 'not measured yet'}; GET /health?ready=1 ${measuring ? 'waits for' : 'measures'} it` }
@@ -150,7 +158,7 @@ export function mountHealth(
     const probes: Array<ReportedHealth | UnmeasuredHealth> = measure
       ? await Promise.all(backends.map((b) => measured(b, force, ts)))
       : backends.map(remembered)
-    const any = probes.some((p) => p.state === 'ready')
+    const any = probes.some((p, index) => p.state === 'ready' || (!measure && rememberedVerdict(backends[index]!)?.health.state === 'ready'))
     // Degraded means every backend has a verdict and none is ready. A runner nobody has measured yet leaves a live
     // Bridge `ok`: liveness never reports a fault it has not observed.
     const degraded = !any && probes.every((p) => p.state !== 'unknown')

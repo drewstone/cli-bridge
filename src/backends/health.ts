@@ -8,6 +8,7 @@ import {
 } from '../executors/types.js'
 import type { Backend, BackendHealth } from './types.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { LOGIN_REFUSED } from './harness-failure.js'
 
 const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 3_500
 const DEFAULT_RETAINED_HEALTH_PROBE_TIMEOUT_MS = 15_000
@@ -94,6 +95,32 @@ export function rememberVerdict(backend: Backend, verdict: RememberedVerdict): v
 
 export function rememberedVerdict(backend: Backend): RememberedVerdict | undefined {
   return rememberedVerdicts.get(backend)
+}
+
+/**
+ * Why a runner that answers its version check cannot serve: its own status command says it is signed out, or its newest
+ * turn was refused for that. A status command also counts a login that has since expired, so only a turn that works clears
+ * what a turn said. Kept beside the verdict: a turn can bring its own credential, so this never refuses one.
+ */
+const loginFaults = new WeakMap<Backend, { status?: string; turn?: string }>()
+
+/** `detail` is null when the status command found a login; one that was not there before is a new sign-in. */
+export function noteLoginStatus(backend: Backend, detail: string | null): void {
+  const known = loginFaults.get(backend)
+  if (detail !== null) loginFaults.set(backend, { ...known, status: detail })
+  else if (known?.status) loginFaults.delete(backend)
+}
+
+/** `failure` is the message a turn failed with, absent when it worked; a failure of another kind says nothing of the login. */
+export function noteTurnLogin(backend: Backend, failure?: string): void {
+  if (failure === undefined) loginFaults.delete(backend)
+  else if (LOGIN_REFUSED.test(failure)) loginFaults.set(backend, { ...loginFaults.get(backend),
+    turn: `its turn at ${new Date().toISOString()} was refused because it is signed out; sign it in again, and the next turn that works clears this` })
+}
+
+export function loginFault(backend: Backend): string | undefined {
+  const fault = loginFaults.get(backend)
+  return fault?.status ?? fault?.turn
 }
 
 /** Whether a shared probe of `backend` is running now. */

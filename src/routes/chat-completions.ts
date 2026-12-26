@@ -51,6 +51,7 @@ import { canonicalProtectedModelBaseUrl, durableRunRequestDigest, protectedCrede
 import { collectNonStreaming } from '../streaming/sse.js'
 import { estimateMessagesChars, tokensFromChars } from '../backends/content.js'
 import { hostRequestJail } from '../jail/host-request.js'
+import { noteTurnLogin } from '../backends/health.js'
 import { AdmissionRejectedError, type AdmissionClass, type AdmissionGate, type AdmissionSlot } from '../admission.js'
 import {
   type Run,
@@ -1115,13 +1116,19 @@ export function mountChatCompletions(
         [Symbol.asyncIterator]: async function* () {
           let sawUsage = false
           let failed = false
+          let unfinished = !session || session.metadata?.first_turn_unfinished === true
+          // A turn delegated to a sandbox says nothing of this host's login.
+          const runner = req.execution?.kind === 'sandbox' ? undefined : backend
           let emittedProfileMaterialization = false
           let completionChars = 0
           try {
             for await (const delta of source) {
               recorder?.observe(delta)
               if (delta.usage) sawUsage = true
-              if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') failed = true
+              if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') {
+                failed = true
+                if (runner && delta.error) noteTurnLogin(runner, delta.error.message)
+              }
               // Reasoning is billed as output tokens, so it counts toward the
               // estimate a usage-less backend gets.
               completionChars += (delta.content?.length ?? 0)
@@ -1138,6 +1145,7 @@ export function mountChatCompletions(
                   cwd: req.cwd ?? session?.cwd ?? null,
                   metadata: {
                     ...legacyRequestMetadata(req, safeBodyMetadata, sessionProfileBinding),
+                    ...(unfinished ? { first_turn_unfinished: true } : {}),
                     ...(delta.effective_native_store ? { effective_native_store: { ...delta.effective_native_store,
                       nativeSessionId: delta.internal_session_id, runId: run.id, requestDigest: run.requestDigest } } : {}),
                   },
@@ -1177,6 +1185,12 @@ export function mountChatCompletions(
               recorder?.observe(acknowledgment)
               yield acknowledgment
             }
+            if (!failed) {
+              if (runner) noteTurnLogin(runner)
+              if (unfinished && req.session_id) {
+                deps.sessions.remember({ externalId: req.session_id, backend: backend.name, model: req.model, metadata: { first_turn_unfinished: false } })
+              }
+            }
             // Successful backends whose CLI reports no usage (kimi-code, opencode)
             // get a bounded estimate. A failure without measured usage stays unknown:
             // inventing tokens after error/timeout masks the real terminal condition.
@@ -1201,9 +1215,10 @@ export function mountChatCompletions(
             // with an empty error while the only copy of the reason went to the
             // bridge's stdout — measured with a configuration error whose message
             // named the exact env var to set. This catch exists solely to close
-            // the span with that reason; adding anything else to it re-opens the
-            // defect above.
+            // the span and /health's login verdict with that reason; adding
+            // anything else to it re-opens the defect above.
             recorder?.fail(error)
+            if (runner) noteTurnLogin(runner, error instanceof Error ? error.message : String(error))
             throw error
           }
         },
