@@ -13,6 +13,9 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
+import { interactionResponseCommandDigest } from '@tangle-network/agent-interface'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
@@ -49,15 +52,15 @@ const definition = fs.readFileSync(args[1], 'utf8')
 const credential = /^  credential: (\S+)$/m.exec(definition)[1]
 if (!vault()[credential]) { console.error('Error: credential ' + credential + ' is not in the vault'); process.exit(1) }
 const model = JSON.parse(/^  name: (".*")$/m.exec(definition)[1])
-const servers = [...definition.matchAll(/^    name: ("[^"]+")\n    url: ("[^"]+")\n    permission_policy:\n      type: always_allow$/gm)]
-  .map((match) => ({ name: JSON.parse(match[1]), url: JSON.parse(match[2]) }))
+const servers = [...definition.matchAll(/^    name: ("[^"]+")\n    url: ("[^"]+")(?:\n    permission_policy:\n      type: (always_allow|always_ask))?$/gm)]
+  .map((match) => ({ name: JSON.parse(match[1]), url: JSON.parse(match[2]), ask: match[3] !== 'always_allow' }))
 const storeFile = path.join(home, 'threads.json')
 const store = fs.existsSync(storeFile) ? JSON.parse(fs.readFileSync(storeFile, 'utf8')) : { agent: crypto.randomUUID(), threads: {} }
 const save = () => fs.writeFileSync(storeFile, JSON.stringify(store))
 save()
 const watchers = new Map(), queues = new Map()
 function emit(thread, turnId, data) {
-  const event = { id: crypto.randomUUID(), thread_id: thread.id, session_id: turnId, turn_id: turnId, created_at: new Date().toISOString(), data }
+  const event = { id: crypto.randomUUID(), thread_id: thread.id, session_id: thread.session, turn_id: turnId, created_at: new Date().toISOString(), data }
   thread.events.push(event)
   thread.latest_event_id = event.id
   save()
@@ -77,7 +80,7 @@ async function mcpTools() {
     }
     await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'exo-fixture', version: '1' } })
     await rpc('notifications/initialized', {})
-    for (const tool of (await rpc('tools/list', {})).tools) tools.push({ name: 'exo_mcp__' + server.name + '__' + tool.name, call: (input) => rpc('tools/call', { name: tool.name, arguments: input }) })
+    for (const tool of (await rpc('tools/list', {})).tools) tools.push({ name: 'exo_mcp__' + server.name + '__' + tool.name, ask: server.ask, call: (input) => rpc('tools/call', { name: tool.name, arguments: input }) })
   }
   return tools
 }
@@ -99,6 +102,20 @@ async function execute(thread, turn) {
     emit(thread, turn.id, { type: 'messages', messages: [{ role: 'assistant', content: [{ type: 'tool_call', tool_call_id: id, tool_name: name, arguments: { type: 'valid', value: input } }], id: null }],
       response_id: crypto.randomUUID(), usage: usage() })
     emit(thread, turn.id, { type: 'tool_requested', tool_call_id: id, response_id: null, request: { function_name: name, arguments: input } })
+    const endsWhileAsking = input.nonce === 'unanswered'
+    if (endsWhileAsking || (shell ? /^permission_policy:\n  type: always_ask$/m.test(definition) : tool.ask)) {
+      turn.approvalId = crypto.randomUUID()
+      const pending = new Promise((resolve) => { turn.answer = resolve })
+      emit(thread, turn.id, { type: 'custom', event_type: 'agent_runtime.approval_requested',
+        payload: { approval_id: turn.approvalId, tool_call_id: id, round: 0, request: { function_name: name, arguments: input } } })
+      if (endsWhileAsking) return
+      const approved = await Promise.race([pending, cancelled])
+      if (!approved) {
+        emit(thread, turn.id, { type: 'tool_result', tool_call_id: id, result: { ok: false, error: 'tool call denied by the user' } })
+        say(thread, turn, 'REFUSED')
+        return
+      }
+    }
     log({ method: 'tool.start', name, turnId: turn.id })
     const run = shell
       ? Promise.resolve({ exit_code: 0, stdout: execSync(input.command, { cwd: thread.environment.file_system_mounts[0].host_path, encoding: 'utf8' }), stderr: '' })
@@ -107,6 +124,8 @@ async function execute(thread, turn) {
     if (result === null) return
     emit(thread, turn.id, { type: 'tool_result', tool_call_id: id, result })
     say(thread, turn, 'Tool ' + name + ' returned: ' + JSON.stringify(result))
+  } else if (turn.text === 'Finish without an assistant message') {
+    emit(thread, turn.id, { type: 'messages', messages: [], response_id: crypto.randomUUID(), usage: usage() })
   } else if (turn.text === 'Repeat your previous answer.') {
     say(thread, turn, thread.said.at(-1) || 'nothing')
   } else {
@@ -144,7 +163,7 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && parts.join('/') === 'agent') return json(res, 200, { agents: [agent] })
     if (parts[0] !== 'agent' || parts[1] !== store.agent || parts[2] !== 'thread') return json(res, 404, { error: 'not found' })
     if (parts.length === 3 && req.method === 'POST') {
-      const thread = { id: crypto.randomUUID(), slug: 'conversation-1', name: '', latest_event_id: crypto.randomUUID(), environment: body.environment, events: [], said: [] }
+      const thread = { id: crypto.randomUUID(), session: crypto.randomUUID(), slug: 'conversation-1', name: '', latest_event_id: crypto.randomUUID(), environment: body.environment, events: [], said: [] }
       store.threads[thread.id] = thread
       save()
       const { events, said, ...record } = thread
@@ -161,7 +180,16 @@ const server = http.createServer((req, res) => {
       log({ method: 'turn', turnId: turn.id, attention: body.attention || 'wake', text: turn.text })
       queue.pending.push(turn)
       void pump(thread, queue)
-      return json(res, 202, { agent, thread: { id: thread.id }, turn: { id: turn.id, session_id: turn.id }, harness: 'basic' })
+      return json(res, 202, { agent, thread: { id: thread.id }, turn: { id: turn.id, session_id: thread.session }, harness: 'basic' })
+    }
+    if (req.method === 'POST' && parts[4] === 'turn' && parts[6] === 'approval-response') {
+      const turn = queue.running
+      if (!turn || !turn.answer || turn.id !== parts[5] || body.session_id !== thread.session || body.approval_id !== turn.approvalId)
+        return json(res, 409, { error: 'approval is not pending for this session and turn' })
+      emit(thread, turn.id, { type: 'custom', event_type: 'agent_runtime.approval_response', payload: { approval_id: turn.approvalId, approved: body.approved, allowed_tool_name: null } })
+      turn.answer(body.approved)
+      delete turn.answer
+      return json(res, 200, { event_id: thread.latest_event_id })
     }
     if (parts[4] === 'turn' && parts[6] === 'cancel') {
       return json(res, 200, { canceled_active_turn: queue.running && queue.running.id === parts[5] ? cancel(queue.running) : false, finished_event_id: null })
@@ -242,31 +270,83 @@ describe('Exo on its HTTP service through the Bridge', () => {
   const chat = async (cwd: string, content: string, extra: Record<string, unknown> = {}) => {
     const response = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'exo/fixture-model', cwd, stream: false, messages: [{ role: 'user', content }], ...extra }), signal: AbortSignal.timeout(20_000) })
-    const body = await response.json() as { choices?: Array<{ message: { content: string } }>; usage?: Record<string, unknown>; error?: Record<string, unknown> }
-    return { status: response.status, text: body.choices?.[0]?.message.content ?? '', usage: body.usage, error: body.error }
+    const body = await response.json() as { choices?: Array<{ message: { content: string; tool_calls?: unknown[] }; finish_reason: string }>; usage?: Record<string, unknown>; error?: Record<string, unknown> }
+    const choice = body.choices?.[0]
+    return { status: response.status, text: choice?.message.content ?? '', toolCalls: choice?.message.tool_calls, finish: choice?.finish_reason, usage: body.usage, error: body.error }
   }
   const post = async (path: string, body: unknown) => {
     const response = await fetch(`${bridge.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) })
     return { status: response.status, body: await response.json() as Record<string, any> }
   }
-  const runText = async (runId: string) => {
+  const runText = async (runId: string, onEvent?: (event: Record<string, any>) => Promise<void>) => {
     const response = await fetch(`${bridge.url}/v1/runs/${encodeURIComponent(runId)}/events`, { signal: AbortSignal.timeout(20_000) })
     let text = ''
-    for (const line of (await response.text()).split('\n')) {
+    const stream = Readable.fromWeb(response.body!)
+    for await (const line of createInterface({ input: stream })) {
       if (!line.startsWith('data:')) continue
       const event = JSON.parse(line.slice(5)) as Record<string, any>
       const inner = event.event ?? event
+      await onEvent?.(inner)
       if (inner.type === 'message.part.updated' && inner.part?.type === 'text' && typeof inner.delta === 'string') text += inner.delta
     }
     return text
   }
+
+  it('relays each retained approval for its exact Exo turn and session', async () => {
+    const cwd = await workspace('permissions'), id = 'exo-permissions'
+    const created = await post('/v1/sessions', { id, model: 'exo/fixture-model', cwd, agent_profile: profile(cwd) })
+    expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
+    try {
+      for (const decision of ['allow_once', 'deny'] as const) {
+        const runId = `${id}-${decision}`, nonce = decision
+        const begun = await post(`/v1/sessions/${id}/turns`, { message: `Call the tool *write_nonce with exactly ${JSON.stringify({ nonce })}`,
+          turn_id: runId, run_id: runId, execution_id: runId, interactions: { permission: true } })
+        expect(begun.status, JSON.stringify(begun.body)).toBeLessThan(300)
+        let asked = 0
+        const text = await runText(runId, async (event) => {
+          if (event.type !== 'interaction') return
+          asked++
+          const request = event.request
+          expect(request.kind).toBe('permission')
+          expect(request.title).toContain('write_nonce')
+          const binding = { ...request.binding, requestDigest: request.requestDigest }
+          const response = decision === 'allow_once'
+            ? { id: String(request.id), outcome: 'accepted' as const, data: { grant: [decision] } }
+            : { id: String(request.id), outcome: 'cancelled' as const }
+          const reply = await post(`/v1/runs/${runId}/interactions/${encodeURIComponent(request.id)}/respond`, {
+            operationId: runId, binding, response, commandDigest: interactionResponseCommandDigest({ binding, response }) })
+          expect(reply.status, JSON.stringify(reply.body)).toBeLessThan(300)
+        })
+        expect(asked).toBe(1)
+        expect(text).toContain(decision === 'allow_once' ? 'written' : 'REFUSED')
+        expect(existsSync(join(cwd, `${nonce}.nonce`))).toBe(decision === 'allow_once')
+      }
+    } finally {
+      await post(`/v1/sessions/${id}/close`, {})
+    }
+  }, 60_000)
+
+  it('reports the outstanding permission when an Exo turn ends before its answer', async () => {
+    const cwd = await workspace('unanswered')
+    const result = await chat(cwd, 'Call the tool *write_nonce with exactly {"nonce":"unanswered"}', { agent_profile: profile(cwd) })
+    expect(result.status >= 400 || result.finish === 'error').toBe(true)
+    expect(result.error?.message).toMatch(/permission|approval/i)
+    expect(existsSync(join(cwd, 'unanswered.nonce'))).toBe(false)
+  })
+
+  it('reports an error when Exo finishes with only usage', async () => {
+    const result = await chat(await workspace('empty'), 'Finish without an assistant message')
+    expect(result.status).toBeGreaterThanOrEqual(400)
+    expect(result.error?.message).toMatch(/assistant|output/i)
+  })
 
   it('serves a chat turn\'s MCP servers by URL on the session\'s own root, and continues its thread in a later process', async () => {
     const cwd = await workspace('chat'), session = `chat-${randomBytes(3).toString('hex')}`, nonce = `N-${randomBytes(3).toString('hex')}`
     const home = sessionRoot(session)
     const one = await chat(cwd, `Call the tool *write_nonce with exactly ${JSON.stringify({ nonce })}`, { session_id: session, agent_profile: profile(cwd) })
     expect(one.status, JSON.stringify(one.error)).toBe(200)
+    expect(one.toolCalls).toMatchObject([{ function: { name: 'exo_mcp__conformance__write_nonce', arguments: JSON.stringify({ nonce }) } }])
     expect(one.text).toBe(`Tool exo_mcp__conformance__write_nonce returned: ${JSON.stringify({ content: [{ type: 'text', text: `nonce ${nonce} written` }] })}`)
     expect(await readFile(join(cwd, `${nonce}.nonce`), 'utf8'), 'the MCP server ran with its env').toBe(`${nonce} tagged`)
     // Two model calls, each 10 prompt tokens (4 of them cached) and 2 completion tokens.
