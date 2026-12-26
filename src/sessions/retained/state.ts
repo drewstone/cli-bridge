@@ -84,7 +84,8 @@ export class RetainedSessionState {
             : runStatus === 'unknown'
               ? 'unknown'
               : runStatus === 'cancelled'
-                ? 'cancelled'
+                // Idle once the cancelled runner is gone and the session can be reopened where it stopped.
+                ? record.status === 'idle' ? 'idle' : 'cancelled'
                 : runStatus === 'done'
                   ? 'idle'
                   : runStatus === 'error'
