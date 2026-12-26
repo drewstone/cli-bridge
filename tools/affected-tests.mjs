@@ -13,6 +13,7 @@
 // A changed file outside the docs (*.md, docs/) that reaches no test file selects every test file: a file read through
 // a joined path (profiles/*.json, tests/fixtures/durable-run-server.ts), index.mjs, types/*.d.ts, a lockfile, a
 // tsconfig, this file, a deleted file. vitest itself answers every test file for a package.json or vitest.config.ts.
+// A base this checkout does not hold selects every test file: a Sandbox gets the tested commit alone.
 // The walk runs without vitest's fsModuleCache, whose entries can carry an import graph from another tree.
 // A test that says `deploy-check: full run only` (deploy-check's own marker) needs a host that a Beelink gate is not.
 //
@@ -33,8 +34,9 @@ const tests = [...names.keys()].filter((file) => /\.test\.ts$|\.integration\.mjs
 const vitest = await createVitest('test', { watch: false, fsModuleCache: false,
   include: [...tests, ...[...names.values()].flat().filter((path) => names.has(path))] })
 const reaching = new Set()
-let all = false
-for (const path of git('diff', '--name-only', '--no-renames', `${process.env.GATE_BASE || 'origin/main'}...HEAD`)) {
+const base = process.env.GATE_BASE || 'origin/main'
+let all = spawnSync('git', ['cat-file', '-e', `${base}^{commit}`]).status !== 0
+for (const path of all ? [] : git('diff', '--name-only', '--no-renames', `${base}...HEAD`)) {
   const dir = RegExp(`['"/]${dirname(path).split('/').join(`(?:/|['"], *['"])`)}['"]`, 'u')
   const reached = new Set([path, ...tests.filter((test) => path.includes('/') && dir.test(readFileSync(test, 'utf8')))])
   for (let size; size !== reached.size;) {
