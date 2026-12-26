@@ -161,7 +161,9 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, o
         if (turn === 1) { assert.ok(!homes.has(home)); homes.add(home); initialHome = home }
         else assert.equal(home, initialHome)
         assert.ok(argv.includes(`model_provider="${provider}"`), JSON.stringify(argv))
-        assert.deepEqual(argv.filter(arg => arg.startsWith('model=')), model === 'default' ? [] : [`model="${model}"`])
+        // The registry's Codex row passes the model as `-m`, which outranks a `-c model` setting.
+        assert.deepEqual(argv.filter((_, index) => argv[index - 1] === '-m'), model === 'default' ? [] : [model])
+        assert.ok(!argv.some(arg => arg.startsWith('model=')), JSON.stringify(argv))
         assert.notEqual(home, process.env.CODEX_HOME, 'retained execution must use its own native home')
         assert.match(config, /model = "configured-model"/)
         assert.match(config, /\[model_providers\.custom\]/)

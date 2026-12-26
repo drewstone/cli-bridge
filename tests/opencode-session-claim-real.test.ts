@@ -22,8 +22,11 @@ import { observeWarmServers } from './opencode-warm-servers.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
-/** How long an unclaimed server waits here before it stops, so the test sees one stop and start again. */
-const TTL_MS = 20_000
+/** How long an unclaimed server waits here before it stops, so the test sees one stop and start again. It must outlast
+ * another session's whole first turn: at 20 s, a busy host's server stopped before the next session could claim it. */
+const TTL_MS = 60_000
+/** How long one step may take on a busy host. The times this test compares are its own measurements. */
+const STEP_MS = 180_000
 /** How much longer than a later prompt a claimed server's first prompt may take to reach the model. */
 const FIRST_PROMPT_EXTRA_MS = 250
 
@@ -93,7 +96,7 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       method: body === undefined ? 'GET' : 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(STEP_MS),
     })
     // The profile Braid sends with each task's session, and the per-session fields it adds.
     const profile = { name: 'CLI Bridge · opencode · claim/m', description: 'session claim', harness: 'opencode', model: { default: `${provider}/m`, provider } }
@@ -109,9 +112,9 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       const posted = await call(`/v1/sessions/${id}/turns`, { run_id: runId, execution_id: runId, turn_id: `${runId}-turn`,
         message: 'Reply with exactly OK.', interactions: { permission: true } })
       expect(posted.ok, await posted.text()).toBe(true)
-      let status = 'still running after 60 s'
+      let status = `still running after ${STEP_MS / 1000} s`
       let body = ''
-      const deadline = Date.now() + 60_000
+      const deadline = Date.now() + STEP_MS
       while (Date.now() < deadline) {
         body = await (await call(`/v1/runs/${runId}`)).text()
         const run = JSON.parse(body) as { terminal?: boolean; status?: string }
@@ -128,7 +131,7 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       const models = await call('/v1/models')
       expect(models.ok, await models.text()).toBe(true)
       const global = join(scratch, 'config', 'opencode')
-      const deadline = Date.now() + 60_000
+      const deadline = Date.now() + STEP_MS
       while (!pluginPackageReady(global) && Date.now() < deadline) await pause(250)
       expect(pluginPackageReady(global)).toBe(true)
 
@@ -139,7 +142,7 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       expect(cold.status, cold.body).toBe('done')
       // The user reads the answer and types the next task; the server for the next session starts meanwhile. A loaded
       // host takes longer than any fixed pause, so wait for the server itself.
-      await standby(60_000)
+      await standby(STEP_MS)
 
       // A session of another launch takes the second slot: the waiting server holds none, or this turn would wait
       // 5 s and be refused.
@@ -176,7 +179,7 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
       const restarted = servers.nextWarm()
       const relisted = await call('/v1/models')
       expect(relisted.ok).toBe(true)
-      await restarted(60_000)
+      await restarted(STEP_MS)
       await create('task-3')
       const nextServer = servers.beforeSend()
       const relaunched = await turn('task-3', 'task-3-run')
@@ -206,5 +209,5 @@ describe.skipIf(!ENABLED)('a new retained opencode session', () => {
     const gone = Date.now() + 20_000
     while (leftovers().length > 0 && Date.now() < gone) await pause(100)
     expect(leftovers()).toEqual([])
-  }, 300_000)
+  }, 600_000)
 })

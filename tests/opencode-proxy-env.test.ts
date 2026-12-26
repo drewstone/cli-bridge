@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -51,6 +52,8 @@ process.stdin.on('end', () => {
     for (const key of transportKeys) vi.stubEnv(key, undefined)
     vi.stubEnv('UNRELATED_PRIVATE_SECRET', undefined)
     vi.stubEnv('NODE_TLS_REJECT_UNAUTHORIZED', undefined)
-    expect(await capture()).toEqual({})
+    // The child is a Node script, and a Tangle box's own Node names the box's certificate where nobody named one.
+    const named = execFileSync(process.execPath, ['-p', 'process.env.NODE_EXTRA_CA_CERTS ?? ""'], { env: {}, encoding: 'utf8' }).trim()
+    expect(await capture()).toEqual(named ? { NODE_EXTRA_CA_CERTS: named } : {})
   })
 })
