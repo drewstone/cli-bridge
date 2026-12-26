@@ -2358,8 +2358,8 @@ describe('Pi inference credential isolation', () => {
         expect(observedBodies[1]).toContain(manualRequestMarker)
         expect(observedAuthorization).toEqual(Array(3).fill(`Bearer ${SENTINELS.TANGLE_API_KEY}`))
         expect(deltas.filter((delta) => delta.usage?.input_tokens !== undefined)).toEqual([
-          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2 } },
-          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2 } },
+          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2, reasoning_output_tokens: 0 } },
+          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2, reasoning_output_tokens: 0 } },
         ])
         expect(deltas).toContainEqual({ usage: { model_requests: 3, cost_known: false } })
         const completedReceipt = deltas.findLast(
@@ -2383,7 +2383,7 @@ describe('Pi inference credential isolation', () => {
         expect(request.profile_materialization_receipt).toEqual(completedReceipt)
         expect(failure).toBeInstanceOf(Error)
         expect((failure as Error).message).toMatch(
-          /3 generation request\(s\), 2 Pi usage receipt\(s\)/u,
+          /did not match its recorded usage: 3 generation request\(s\) vs 2 Pi usage receipt\(s\)/u,
         )
       } finally {
         clearTimeout(timer)
@@ -2494,7 +2494,7 @@ describe('Pi inference credential isolation', () => {
         expect(request.profile_materialization_receipt).toEqual(completedReceipt)
         expect(failure).toBeInstanceOf(Error)
         expect((failure as Error).message).toMatch(
-          /2 generation request\(s\), 2 Pi usage receipt\(s\), 0 auxiliary request\(s\), 1 rejected request\(s\)/u,
+          /pi inference had 1 rejected request\(s\) \(0 auxiliary request\(s\), 0 failed request\(s\)/u,
         )
       } finally {
         clearTimeout(timer)
