@@ -51,7 +51,7 @@ function callMcp() {
 let message = ''
 process.stdin.on('data', (chunk) => { message += chunk }).on('end', async () => {
   const model = flag('--model')
-  if (model && model !== config.agents.defaults.model.primary) done({ error: { type: 'cli_error', message: 'Model ' + model + ' is not configured' } }, 1)
+  if (model && model !== config.agents.defaults.model.primary && !Object.hasOwn(config.agents.defaults.models || {}, model)) done({ error: { type: 'cli_error', message: 'Model ' + model + ' is not configured' } }, 1)
   const transcript = path.join(state, flag('--session-id') + '.json')
   const past = fs.existsSync(transcript) ? JSON.parse(fs.readFileSync(transcript, 'utf8')) : []
   if (gatewayState && !fs.existsSync(path.join(gatewayState, 'gateway.pid'))) done({ error: { type: 'gateway', message: 'no Gateway' } }, 1)
@@ -70,7 +70,8 @@ const tokenServer = `const rl=require('node:readline').createInterface({input:pr
 
 describe('an OpenClaw turn through the Bridge', () => {
   let root: string, operatorConfig: string, bridge: BridgeServer
-  const operator = { agents: { defaults: { model: { primary: 'tangle/tangle/canary-echo' } } }, tools: { toolSearch: false },
+  const primaryModel = 'tangle/tangle/canary-echo', namedModel = 'tangle/tangle/session-echo'
+  const operator = { agents: { defaults: { model: { primary: primaryModel }, models: { [primaryModel]: {}, [namedModel]: {} } } }, tools: { toolSearch: false },
     mcp: { servers: { operator_tools: { command: 'operator-mcp' } } } }
   beforeAll(async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'openclaw-turn-')))
@@ -141,7 +142,7 @@ describe('an OpenClaw turn through the Bridge', () => {
     expect((await readdir(tmpdir())).filter((name) => call.configPath.includes(name) && name.startsWith('cli-bridge-openclaw-'))).toEqual([])
   }, 30_000)
 
-  it('retains a session on its own Gateway and steers its running turn with /steer', async () => {
+  it.each(['openclaw', 'openclaw/default', `openclaw/${namedModel}`])('retains %s on its own Gateway and steers its running turn with /steer', async (model) => {
     const cwd = await workspace('native'), id = `openclaw-native-${randomBytes(3).toString('hex')}`
     const post = async (path: string, body: unknown) => {
       const response = await fetch(`${bridge.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -164,7 +165,7 @@ describe('an OpenClaw turn through the Bridge', () => {
       expect(begun.status, JSON.stringify(begun.body)).toBeLessThan(300)
       return String(begun.body.run.id)
     }
-    const created = await post('/v1/sessions', { id, model: 'openclaw', cwd, interaction_policy: 'unattended-allow' })
+    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow' })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     expect(await runText(await turn(1, 'native first'))).toBe('echo native first')
     expect(await runText(await turn(2, 'repeat'))).toBe('echo native first')
@@ -185,6 +186,10 @@ describe('an OpenClaw turn through the Bridge', () => {
     expect(gateway.config.agents).toEqual(operator.agents)
     const agents = mine.filter((call) => call.argv[0] === 'agent')
     expect(agents.map((call) => call.argv.includes('--local'))).toEqual([false, false, false, false])
+    for (const { argv } of agents) {
+      if (model === `openclaw/${namedModel}`) expect(argv.slice(argv.indexOf('--model'), argv.indexOf('--model') + 2)).toEqual(['--model', namedModel])
+      else expect(argv).not.toContain('--model')
+    }
     expect(new Set(agents.map((call) => call.argv[call.argv.indexOf('--session-id') + 1])).size).toBe(1)
     expect(new Set(agents.map((call) => call.gatewayState))).toEqual(new Set([gateway.gatewayState]))
 
@@ -206,5 +211,13 @@ describe('an OpenClaw turn through the Bridge', () => {
     expect(refused.status).toBeGreaterThanOrEqual(500)
     expect(refused.error?.type).toBeTruthy()
     expect(refused.error?.message).toContain('no-such-model is not configured')
+  }, 30_000)
+
+  it('uses the configured model for openclaw/default', async () => {
+    const cwd = await workspace('default')
+    const turn = await chat(cwd, 'hello', { model: 'openclaw/default' })
+    expect(turn.status, JSON.stringify(turn.error)).toBe(200)
+    const call = (await calls()).find((entry) => entry.workspace === cwd)!
+    expect(call.argv).not.toContain('--model')
   }, 30_000)
 })
