@@ -1116,7 +1116,7 @@ export function mountChatCompletions(
         [Symbol.asyncIterator]: async function* () {
           let sawUsage = false
           let failed = false
-          let unfinished = !session || session.metadata?.first_turn_unfinished === true
+          const unfinished = !session || session.metadata?.first_turn_unfinished === true
           // A turn delegated to a sandbox says nothing of this host's login.
           const runner = req.execution?.kind === 'sandbox' ? undefined : backend
           let emittedProfileMaterialization = false
@@ -1185,7 +1185,7 @@ export function mountChatCompletions(
               recorder?.observe(acknowledgment)
               yield acknowledgment
             }
-            if (!failed) {
+            if (!failed && !run.signal.aborted) {
               if (runner) noteTurnLogin(runner)
               if (unfinished && req.session_id) {
                 deps.sessions.remember({ externalId: req.session_id, backend: backend.name, model: req.model, metadata: { first_turn_unfinished: false } })
