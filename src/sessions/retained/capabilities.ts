@@ -185,7 +185,11 @@ function assertGenericDurableCapabilities(capabilities: AgentEnvironmentCapabili
 function resolveBackend(registry: BackendRegistry, model: string): Backend {
   const backend = registry.resolve(model)
   if (!backend) {
-    throw new RetainedSessionError(`no backend matches model ${JSON.stringify(model)}`, 404, 'not_found_error')
+    throw new RetainedSessionError(
+      `This Bridge does not offer the runner and model route ${JSON.stringify(model)}. Choose a runner this connection offers or select another connection.`,
+      404,
+      'not_found_error',
+    )
   }
   return backend
 }

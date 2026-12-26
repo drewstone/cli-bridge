@@ -146,7 +146,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
   const profile = { name: 'conformance', mcp: { conformance: { transport: 'stdio', command: process.execPath, args: [{ kind: 'public', value: '/nonexistent/mcp.cjs' }] } } }
   const retained = async (model: string, name: string) => {
     const cwd = await workspace(name), id = `${name}-${randomBytes(3).toString('hex')}`
-    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow' })
+    const created = await post('/v1/sessions', { id, model, cwd, agent_profile: { name: 'session profile', harness: model }, interaction_policy: 'unattended-allow' })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     let n = 0
     const turn = async (message: string) => {
@@ -169,7 +169,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     for (const row of rows) {
       const cwd = await workspace(row.flavor)
       const response = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: row.model, cwd, stream: false, messages: [{ role: 'user', content: 'hi' }], agent_profile: profile }),
+        body: JSON.stringify({ model: row.model, cwd, stream: false, messages: [{ role: 'user', content: 'hi' }], agent_profile: { ...profile, harness: row.model } }),
         signal: AbortSignal.timeout(15_000) })
       const body = await response.json() as { choices?: Array<{ message: { content: string } }>; usage?: Record<string, unknown>; error?: unknown }
       expect(response.status, JSON.stringify(body.error)).toBe(200)
@@ -195,6 +195,15 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       expect(launch.telemetry).toBe(row.flavor === 'dsh' ? 'DISABLED' : null)
     }
   }, 60_000)
+
+  it('names an unavailable route before starting a session', async () => {
+    const response = await fetch(`${bridge.url}/v1/capabilities?model=goose%2Fdefault`)
+    expect(response.status).toBe(404)
+    expect(await response.json()).toMatchObject({ error: {
+      type: 'not_found_error',
+      message: expect.stringMatching(/goose\/default.*select another connection/i),
+    } })
+  })
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {
     const session = await retained('github-copilot', 'copilot-usage')
