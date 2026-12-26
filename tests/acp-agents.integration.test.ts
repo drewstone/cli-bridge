@@ -31,6 +31,7 @@ log({ method: 'launch', args: process.argv.slice(2), blocking: process.env.QWEN_
   mcpConfig: mcpFile ? JSON.parse(fs.readFileSync(mcpFile, 'utf8')) : null })
 const say = (sessionId, text, extra = {}) => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
+let unattended = false
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
 const queued = []
 const answer = (id, sessionId, text) => {
@@ -60,8 +61,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line), params = message.params || {}
   log({ method: message.method, params })
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
-  if (message.method === 'session/new') return send({ id: message.id, result: { sessionId: flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) } })
-  if (message.method === 'session/load') return send({ id: message.id, result: {} })
+  if (message.method === 'session/new' || message.method === 'session/load') {
+    unattended = params._meta?.yoloMode === true
+    return send({ id: message.id, result: { sessionId: params.sessionId || flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) } })
+  }
   if (message.method === 'session/cancel') {
     if (held) send({ id: held, result: { stopReason: 'cancelled' } })
     held = null
@@ -71,6 +74,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
+    if (flavor === 'grok' && text === 'needs permission' && !unattended)
+      return send({ id: 499, method: 'session/request_permission', params: { sessionId: params.sessionId,
+        toolCall: { kind: 'other', title: 'fixture' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
     if (held !== null) {
       // Grok queues a second prompt behind the running one; Copilot and Qwen end the running one and answer it.
       if (flavor === 'grok') return void queued.push({ id: message.id, sessionId: params.sessionId, text })
@@ -162,7 +168,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
     const rows = [
       { model: 'github-copilot', flavor: 'copilot', args: ['--acp', '--allow-all', '--additional-mcp-config'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
       { model: 'qwen-code', flavor: 'qwen', args: ['--acp', '--approval-mode', 'yolo'], usage: { prompt_tokens: 7, completion_tokens: 3 } },
-      { model: 'grok', flavor: 'grok', args: ['agent', '--always-approve', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
+      { model: 'grok', flavor: 'grok', args: ['agent', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
       // DeepSeek Harness's ACP answers carry no token counts; its projection cache does.
       { model: 'deepseek-harness', flavor: 'dsh', args: ['--profile', 'acp'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
     ]
@@ -195,6 +201,24 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       expect(launch.telemetry).toBe(row.flavor === 'dsh' ? 'DISABLED' : null)
     }
   }, 60_000)
+
+  it('applies Grok unattended permission to the requested one-shot turn, including continuation', async () => {
+    const cwd = await workspace('grok-one-shot'), session_id = `grok-${randomBytes(3).toString('hex')}`
+    const chat = (interaction_policy?: string) => post('/v1/chat/completions', { model: 'grok', session_id, cwd,
+      stream: false, messages: [{ role: 'user', content: 'needs permission' }], interaction_policy })
+    for (let turn = 0; turn < 2; turn++) {
+      const result = await chat('unattended-allow')
+      expect(result.status, JSON.stringify(result.body)).toBe(200)
+      expect(result.body.choices[0].message.content).toBe('echo needs permission')
+    }
+    for (const policy of [undefined, 'unattended-deny']) {
+      const result = await chat(policy)
+      expect(result.status).toBe(501)
+      expect(result.body.error).toMatchObject({ type: 'capability_denied', message: expect.stringMatching(/unattended.*(denied|not authorized|not allowed)/i) })
+    }
+    expect((await calls(cwd)).filter((call) => call.method === 'launch').every((call) =>
+      !call.args?.includes('--always-approve'))).toBe(true)
+  }, 40_000)
 
   it('reports what each Copilot prompt added to the usage totals its process reports', async () => {
     const session = await retained('github-copilot', 'copilot-usage')
