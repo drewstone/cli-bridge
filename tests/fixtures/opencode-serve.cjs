@@ -102,6 +102,25 @@ async function loop(session) {
         return { output: 'wrote' }
       })
       if (!session.aborted) await answer(session, last, reply === 'once' ? 'WROTE' : 'REFUSED')
+    } else if (text === 'ask' || text === 'plan') {
+      const name = text === 'plan' ? 'plan_exit' : 'question'
+      if (session.rules?.findLast((rule) => rule.permission === name && rule.pattern === '*')?.action === 'deny') {
+        await answer(session, last, 'Tool unavailable')
+        continue
+      }
+      const outcome = await tool(session, last, name, {}, async (info, callID) => {
+        const id = nextId('que')
+        const questions = name === 'plan_exit'
+          ? [{ header: 'Build Agent', question: 'Implement the plan?', custom: false,
+              options: [{ label: 'Yes', description: 'Implement' }, { label: 'No', description: 'Keep planning' }] }]
+          : [{ header: 'Color', question: 'Choose a color', options: [{ label: 'Blue', description: 'Use blue' }] }]
+        const answers = await new Promise((resolve) => {
+          session.question = { id, resolve }
+          emit('question.asked', { id, sessionID: session.id, questions, tool: { messageID: info.id, callID } })
+        })
+        return answers ? { output: answers[0].join(',') } : { error: 'Declined' }
+      })
+      if (!session.aborted) await answer(session, last, outcome.output ?? outcome.error)
     } else if ((match = /^remember (\S+)/u.exec(text))) {
       await answer(session, last, 'OK')
     } else if (/^recall/u.test(text)) {
@@ -137,7 +156,7 @@ const server = http.createServer(async (req, res) => {
     return
   }
   if (req.method === 'POST' && url.pathname === '/session') {
-    const session = { id: nextId('ses'), messages: [], running: false, title: input.title, permission: input.permission }
+    const session = { id: nextId('ses'), messages: [], running: false, title: input.title, rules: input.permission }
     sessions.set(session.id, session)
     emit('session.created', { info: { id: session.id, title: input.title } })
     return json(res, 200, { id: session.id, title: input.title })
@@ -165,6 +184,7 @@ const server = http.createServer(async (req, res) => {
         session.aborted = true
         session.stop?.()
         session.permission?.resolve('reject')
+        session.question?.resolve(null)
         emit('session.error', { sessionID: session.id, error: { name: 'MessageAbortedError', data: { message: 'Aborted' } } })
       }
       return json(res, 200, true)
@@ -177,6 +197,16 @@ const server = http.createServer(async (req, res) => {
     session.permission = null
     emit('permission.replied', { sessionID: session.id, requestID: pending.id, reply: input.reply })
     pending.resolve(input.reply)
+    return json(res, 200, true)
+  }
+  if (req.method === 'POST' && (match = /^\/question\/([^/]+)\/(reply|reject)$/u.exec(url.pathname))) {
+    const session = [...sessions.values()].find((s) => s.question?.id === match[1])
+    if (!session) return json(res, 404, { name: 'NotFoundError' })
+    const pending = session.question
+    session.question = null
+    const answers = match[2] === 'reply' ? input.answers : null
+    emit(answers ? 'question.replied' : 'question.rejected', { sessionID: session.id, requestID: pending.id, ...(answers && { answers }) })
+    pending.resolve(answers)
     return json(res, 200, true)
   }
   json(res, 404, { name: 'NotFoundError' })

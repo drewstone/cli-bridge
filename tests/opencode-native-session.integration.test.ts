@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { canonicalCandidateDigest, interactionResponseCommandDigest, type InteractionResponse } from '@tangle-network/agent-interface'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 import { LinuxBwrapJail } from '../src/jail/linux-bwrap.js'
 
@@ -65,16 +66,16 @@ for (const variant of [
     return { id, cwd }
   }
 
-  const turn = async (id: string, message: string) => {
+  const turn = async (id: string, message: string, interactions?: Record<string, boolean>) => {
     const turnId = `${id}-turn-${++counter}`
-    const response = await call(`/v1/sessions/${id}/turns`, { message, turn_id: turnId, run_id: `${turnId}-run`, execution_id: `${turnId}-execution` })
+    const response = await call(`/v1/sessions/${id}/turns`, { message, interactions, turn_id: turnId, run_id: `${turnId}-run`, execution_id: `${turnId}-execution` })
     const body = await response.json() as Event
     expect(response.status, JSON.stringify(body)).toBeLessThan(300)
     return String(body.run.id)
   }
 
   /** A run's canonical events until its terminal status, then its terminal snapshot. */
-  const settle = async (runId: string) => {
+  const settle = async (runId: string, answer?: (request: Event) => InteractionResponse) => {
     const events: Event[] = []
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), 45_000)
@@ -98,6 +99,16 @@ for (const variant of [
           try { event = JSON.parse(line.slice(5)) } catch { continue }
           const inner = event.event ?? event
           events.push(inner)
+          if (inner.type === 'interaction' && answer) {
+            const request = inner.request
+            const binding = { ...request.binding, requestDigest: request.requestDigest }
+            const response = answer(request)
+            const sent = await call(`/v1/runs/${encodeURIComponent(runId)}/interactions/${encodeURIComponent(request.id)}/respond`, {
+              operationId: canonicalCandidateDigest({ binding, response }), binding, response,
+              commandDigest: interactionResponseCommandDigest({ binding, response }),
+            })
+            expect(sent.status, await sent.clone().text()).toBeLessThan(300)
+          }
           if (inner.type === 'status' && ['completed', 'failed', 'cancelled'].includes(inner.status)) break reading
         }
       }
@@ -195,6 +206,21 @@ for (const variant of [
     const refused = await settle(await turn(denied.id, 'write denied.txt'))
     expect(refused.text).toBe('REFUSED')
     expect((await fixtureLog(denied.cwd)).find((entry) => entry.path?.startsWith('/permission/'))?.body).toEqual({ reply: 'reject' })
+  }, 60_000)
+
+  it('delivers question and plan answers to an interactive session', async () => {
+    const { id } = await session('interactive')
+    const asked = await settle(await turn(id, 'ask', { question: true }), request => {
+      expect(request.kind).toBe('question')
+      expect(request.answerSpec.fields[0]).toMatchObject({ label: 'Choose a color', options: [{ value: 'Blue' }] })
+      return { id: request.id, outcome: 'accepted', data: { [request.answerSpec.fields[0].name]: 'Blue' } }
+    })
+    expect(asked.text).toBe('Blue')
+    const planned = await settle(await turn(id, 'plan', { plan: true }), request => {
+      expect(request.kind).toBe('plan')
+      return { id: request.id, outcome: 'accepted', data: { decision: 'approve' } }
+    })
+    expect(planned.text).toBe('Yes')
   }, 60_000)
 
   it('cancels a running turn and stops the server', async () => {

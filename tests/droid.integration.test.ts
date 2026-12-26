@@ -267,6 +267,16 @@ describe('Factory Droid on its streamed JSON-RPC mode through the Bridge', () =>
     expect(await calls((call) => call.pid === created[0]!.pid && call.method === 'droid.add_user_message')).toHaveLength(0)
   }, 30_000)
 
+  it('reports an unsupported profile permission before starting the requested session', async () => {
+    const cwd = await workspace('permission')
+    const result = await chat('factory-droids/custom:fixture', cwd, 'Reply with exactly READY', {
+      agent_profile: { name: 'selective', permissions: { bash: { 'git clean *': 'deny' } } },
+    })
+    expect(result.status).toBeGreaterThanOrEqual(400)
+    expect(result.error?.message).toMatch(/permission/i)
+    if (existsSync(join(root, 'bin', 'state', 'calls.jsonl'))) expect(await processes(cwd)).toEqual([])
+  }, 30_000)
+
   it('retains one Droid process across turns and steers a running turn with a queued message', async () => {
     const cwd = await workspace('native'), id = `native-${randomBytes(3).toString('hex')}`
     const turn = async (n: number, message: string) => {
