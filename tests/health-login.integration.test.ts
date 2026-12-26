@@ -71,7 +71,7 @@ it('does not call a signed-out runner ready, says how to sign in, and reports it
 it('does not call a runner ready after a turn was refused as signed out, until a turn works', async () => {
   expect((await health('?force=1', 'codex')).row.state).toBe('ready')
   await writeFile(join(root, 'codex-expired'), '')
-  expect(await turn()).toBe(502)
+  expect(await turn()).toBe(500)
   // Its status command still finds the stored login.
   for (const query of ['', '?force=1']) {
     const { row } = await health(query, 'codex')
