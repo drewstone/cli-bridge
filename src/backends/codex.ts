@@ -106,8 +106,7 @@ const CODEX_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, Usag
  */
 /**
  * Codex asks approval for an MCP tool call as an `mcpServer/elicitation/request` whose `_meta` names the kind
- * `mcp_tool_call`; the shared driver does not raise it, so the Bridge does, as a permission. An MCP server's own
- * form is declined.
+ * `mcp_tool_call`; the Bridge raises that request as a permission. Other elicitations use the shared runner's form.
  */
 const CODEX_MCP_TOOL_APPROVAL: ServerRequest = {
   method: 'mcpServer/elicitation/request',

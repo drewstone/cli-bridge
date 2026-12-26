@@ -188,6 +188,14 @@ async function runTurn(threadId, turnId, text, input) {
     item(threadId, turnId, view)
     item(threadId, turnId, view, false)
     reply = JSON.stringify({ viewed: arg })
+  } else if (verb === 'form') {
+    const answer = await ask('mcpServer/elicitation/request', {
+      threadId, turnId, mode: 'form', serverName: 'fixture', message: 'Choose a release',
+      requestedSchema: { type: 'object', properties: {
+        release: { type: 'string', enum: ['alpha', 'beta'] }, note: { type: 'string' },
+      }, required: ['release', 'note'] },
+    })
+    reply = JSON.stringify(answer)
   } else if (verb === 'ask') {
     if (thread.mode !== 'plan') reply = 'request_user_input is unavailable in Default mode'
     else {

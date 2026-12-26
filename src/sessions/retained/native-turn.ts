@@ -230,6 +230,7 @@ function liveStep(
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}
     const kind = String(event.kind ?? '')
+    if (kind === 'unknown') return [raw({ kind, name: event.name, disposition: event.disposition })]
     if (kind === 'text' || kind === 'reasoning') {
       const delta = stringValue(event.delta)
       if (!delta) return []

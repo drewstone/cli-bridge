@@ -41,7 +41,7 @@ import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.
 import { ClaudeChildTasks, type ChildTaskUpdate } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
 import { PLAN_ANSWER_SPEC, planDecision } from './claude-interactions.js'
-import { CODEX_IMPLEMENT_PLAN, codexQuestionAnswers, codexQuestionForm } from './codex-interactions.js'
+import { CODEX_IMPLEMENT_PLAN, codexQuestionForm } from './codex-interactions.js'
 
 /** One agent's ACP launch, in the registry's shape. */
 export type AcpLaunch = Extract<WireLaunch, { kind: 'acp' }>
@@ -377,7 +377,7 @@ export class LiveNativeSession implements NativeSession {
   private readonly codexThread = { mode: 'default' as TurnMode, model: null as string | null, effort: null as string | null,
     plan: null as { id: string; text: string } | null }
   /** Questions and plans waiting on their answer, by interaction id, with what the runner asked. */
-  private readonly dialogs = new Map<string, { ask: 'question' | 'plan'; payload: Record<string, unknown> }>()
+  private readonly dialogs = new Map<string, 'question' | 'plan'>()
   /** Takes the decision on the plan a Codex turn is held open for. */
   private decidePlan: ((response: Record<string, unknown>) => void) | null = null
   /** The end of the runner's output that no newline has closed yet, for `readWire`. */
@@ -671,13 +671,14 @@ export class LiveNativeSession implements NativeSession {
 
   /**
    * A question or plan as the Bridge publishes it. Every plan takes the same answer, with the feedback a refusal hands
-   * the model; Codex's driver passes its question on as Codex sent it, which has no form of its own.
+   * the model. The shared runner supplies the fields for native questions.
    */
   private dialog(event: WireEvent): WireEvent {
     if (event.kind !== 'interaction' || (event.ask !== 'question' && event.ask !== 'plan')) return event
     const payload = (event.payload !== null && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
-    this.dialogs.set(event.id, { ask: event.ask, payload })
+    this.dialogs.set(event.id, event.ask)
     if (event.ask === 'plan') return { ...event, payload: { ...payload, answerSpec: PLAN_ANSWER_SPEC } }
+    if ('request' in event && event.request) return { ...event, payload: event.request }
     const form = this.launch.kind === 'codex-app-server' ? codexQuestionForm(payload) : null
     return form ? { ...event, payload: form } : event
   }
@@ -741,18 +742,20 @@ export class LiveNativeSession implements NativeSession {
   /** Serve the options' server requests on a driver that routes extra CLI requests (Codex's `route`). */
   private routeServerRequests(live: LiveSession): void {
     const requests = this.options.serverRequests ?? []
-    const routable = live as LiveSession & { route?: (method: string, handler: (params: unknown) => Promise<unknown>) => unknown }
+    const routable = live as LiveSession & { route?: (method: string, handler: (params: unknown) => Promise<unknown>, when?: (params: unknown) => boolean) => unknown }
     if (requests.length === 0 || typeof routable.route !== 'function') return
     let asked = 0
     for (const request of requests) {
+      const matches = (raw: unknown): boolean =>
+        raw !== null && typeof raw === 'object' && !Array.isArray(raw) && request.when(raw as Record<string, unknown>)
       routable.route(request.method, (raw) => new Promise<unknown>((resolve) => {
         const params = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
         const sink = this.sideSink
-        if (!sink || !request.when(params)) { resolve(request.answer(false)); return }
+        if (!sink || !matches(params)) { resolve(request.answer(false)); return }
         const id = `${request.method}:${++asked}`
         this.sideAsks.set(id, (allowed) => resolve(request.answer(allowed)))
         sink({ kind: 'interaction', id, ask: 'permission', payload: request.payload(params) })
-      }))
+      }), matches)
     }
   }
 
@@ -806,12 +809,10 @@ export class LiveNativeSession implements NativeSession {
     }
     const asked = this.dialogs.get(id)
     this.dialogs.delete(id)
-    if (asked?.ask === 'plan' && this.decidePlan) return this.decidePlan(response)
+    if (asked === 'plan' && this.decidePlan) return this.decidePlan(response)
     const feedback = typeof response.feedback === 'string' ? response.feedback : undefined
     // A refusal that carries the caller's reason declines with it (a plan sent back); a bare one cancels.
-    const reply: InteractionResponse = asked && this.launch.kind === 'claude-stream' ? claudeDialogReply(id, asked.ask, response)
-      : asked?.ask === 'question' && this.launch.kind === 'codex-app-server' && response.cancelled !== true
-      ? { id, outcome: 'accepted', data: { answer: codexQuestionAnswers(asked.payload, (response.answers ?? {}) as Record<string, unknown>) } }
+    const reply: InteractionResponse = asked && this.launch.kind === 'claude-stream' ? claudeDialogReply(id, asked, response)
       : response.cancelled === true
       ? feedback !== undefined ? { id, outcome: 'declined', data: { feedback } } : { id, outcome: 'cancelled' }
       : response.answers && typeof response.answers === 'object' ? { id, outcome: 'accepted', data: response.answers as ReplyData }

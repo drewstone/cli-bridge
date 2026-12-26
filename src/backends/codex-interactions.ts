@@ -67,12 +67,3 @@ export function codexQuestionForm(params: Record<string, unknown>): Record<strin
     answerSpec: codexQuestionAnswerSpec(questions),
   }
 }
-
-/** One answer per question in Codex's order, as its driver takes them; an empty one hands the model no answer. */
-export function codexQuestionAnswers(params: Record<string, unknown>, data: Record<string, unknown>): string[] {
-  return (codexQuestions(params) ?? []).map((_, index) => {
-    const value = data[`q${index + 1}`]
-    const chosen: unknown = Array.isArray(value) ? value[0] : value
-    return typeof chosen === 'string' ? chosen.trim() : ''
-  })
-}

@@ -5,13 +5,14 @@
  * on `turn/start` kept by the thread, `item/tool/requestUserInput` in plan mode only, a `plan` item ending the
  * planning turn with no request of Codex's own, and `image` input items. No model is called.
  */
+import { spawn, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { canonicalCandidateDigest, interactionResponseCommandDigest } from '@tangle-network/agent-interface'
-import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const BEARER = 'codex-retained-interaction-kinds'
 const MODEL = 'codex/tangle/canary-echo'
@@ -23,7 +24,7 @@ type Event = Record<string, any>
 type Answer = { outcome: 'accepted' | 'declined'; data?: Record<string, unknown> }
 
 describe('retained Codex session: question and plan interactions, plan mode and image input', () => {
-  let root: string, bridge: BridgeServer
+  let root: string, origin: string, bridge: ChildProcess, stopped: Promise<unknown>
   let counter = 0
   const open: string[] = []
 
@@ -37,22 +38,34 @@ describe('retained Codex session: question and plan interactions, plan mode and 
     vi.stubEnv('CODEX_TANGLE_ROUTER_URL', 'https://router.invalid/v1')
     vi.stubEnv('TANGLE_API_KEY', 'router-key-for-the-fixture')
     vi.stubEnv('CODEX_HOME', join(root, 'codex-home'))
-    bridge = await startServer({
-      config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
-        BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex', CODEX_BIN: bin }), port: 0 },
-      cwd: root, quiet: true, handleSignals: false,
+    // Run the real Bridge in a separate process, with an ephemeral loopback listener.
+    bridge = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', `
+      const {startServer, loadConfig} = await import(process.argv[1]);
+      const server = await startServer({config: {...loadConfig(), port: 0}, quiet: true});
+      process.send(server.url);
+    `, new URL('../src/server.ts', import.meta.url).href], {
+      cwd: root, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      env: { ...process.env, BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
+        BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex', CODEX_BIN: bin },
     })
+    stopped = once(bridge, 'exit')
+    const [url] = await Promise.race([once(bridge, 'message', {signal: AbortSignal.timeout(45_000)}),
+      stopped.then(() => { throw new Error('Bridge exited before it published its listener') })])
+    origin = String(url)
   }, 60_000)
   afterEach(async () => {
     for (const id of open.splice(0)) await call(`/v1/sessions/${id}/close`, {})
   })
   afterAll(async () => {
-    await bridge?.close()
+    if (bridge && bridge.exitCode === null && bridge.signalCode === null) {
+      bridge.kill('SIGTERM')
+      await stopped
+    }
     vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   })
 
-  const call = async (path: string, body?: unknown) => await fetch(`${bridge.url}${path}`, {
+  const call = async (path: string, body?: unknown) => await fetch(`${origin}${path}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: `Bearer ${BEARER}`, 'content-type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -85,7 +98,7 @@ describe('retained Codex session: question and plan interactions, plan mode and 
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), 45_000)
     try {
-      const response = await fetch(`${bridge.url}/v1/runs/${encodeURIComponent(runId)}/events`, { headers: { authorization: `Bearer ${BEARER}` }, signal: controller.signal })
+      const response = await fetch(`${origin}/v1/runs/${encodeURIComponent(runId)}/events`, { headers: { authorization: `Bearer ${BEARER}` }, signal: controller.signal })
       const reader = response.body!.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -100,7 +113,7 @@ describe('retained Codex session: question and plan interactions, plan mode and 
           if (!line.startsWith('data:')) continue
           let event: Event
           try { event = JSON.parse(line.slice(5)) } catch { continue }
-          const inner = event.event ?? event
+          const inner = event.type === 'raw' ? event : event.event ?? event
           events.push(inner)
           if (inner.type === 'interaction' && answer) {
             const request = inner.request
@@ -138,6 +151,23 @@ describe('retained Codex session: question and plan interactions, plan mode and 
     const document = await (await call(`/v1/capabilities?model=${encodeURIComponent(MODEL)}`)).json() as Event
     expect(document.interactions).toMatchObject({ kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], replay: true, responseIdempotency: true })
   })
+
+  it('returns MCP form content under the original field names even when the reply order differs', async () => {
+    const { id } = await session()
+    const answered = await turn(id, { message: 'form', interactions: { question: true } }, (request) => {
+      expect(request.answerSpec.fields.map((field: Event) => field.name)).toEqual(['release', 'note'])
+      return { outcome: 'accepted', data: { note: 'ship this one', release: ['beta'] } }
+    })
+    expect(answered.run, shown(answered.events)).toBe('done')
+    expect(answered.events).toContainEqual(expect.objectContaining({
+      type: 'raw', event: { kind: 'unknown', name: 'mcpServer/elicitation/request', disposition: 'notice' },
+    }))
+    expect(JSON.parse(answered.text[0]!)).toEqual({
+      action: 'accept', content: { release: 'beta', note: 'ship this one' }, _meta: null,
+    })
+    const declined = await turn(id, { message: 'form', interactions: { question: true } }, () => ({ outcome: 'declined' }))
+    expect(JSON.parse(declined.text[0]!)).toEqual({ action: 'decline', content: null, _meta: null })
+  }, 60_000)
 
   it('publishes the question Codex asks while planning and hands the answer back under the question id', async () => {
     const { id, cwd } = await session()
