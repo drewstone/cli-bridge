@@ -264,7 +264,7 @@ export interface OpenNativeSessionOptions {
   /** The first turn's resolved controls, for a wire that takes its settings when its session opens (Droid). */
   calls?: SessionStart['calls']
   /** Keeps a turn open until the runner has read the end of each background task it started, on a wire that can (Claude's). */
-  holdForBackground?: SessionStart['holdForBackground']
+  holdForBackground?: Parameters<LiveSession['prompt']>[0]['holdForBackground']
   /** An agent session id to continue; null opens a new one. */
   resumeSessionId: string | null
   setup?: AcpSessionSetup
@@ -443,7 +443,6 @@ export class LiveNativeSession implements NativeSession {
       ...opened,
       ...(mcpServers.length > 0 ? { mcpServers: mcpServers as unknown as NonNullable<SessionStart['mcpServers']> } : {}),
       ...(this.options.calls?.length ? { calls: this.options.calls } : {}),
-      ...(this.options.holdForBackground ? { holdForBackground: this.options.holdForBackground } : {}),
     }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
     const session = { meta: resumeSessionId && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] }
@@ -542,7 +541,8 @@ export class LiveNativeSession implements NativeSession {
           next = null
           stop = undefined
           this.codexThread.plan = null
-          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode, turnControls)] }, signal)
+          const { holdForBackground } = this.options
+          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode, turnControls)], ...(holdForBackground ? { holdForBackground } : {}) }, signal)
           for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
             yield* state.steered.splice(0)
             yield* this.childFrames()
