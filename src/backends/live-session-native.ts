@@ -283,7 +283,7 @@ export interface OpenNativeSessionOptions {
   http?: { baseUrl: string; authorization?: string; socketPath?: string }
   /** Native permission rules a new session is created with, on a wire that fixes them then (OpenCode). */
   permission?: readonly PermissionRule[]
-  verifyOpenCodePolicy?: (sessionId: string, signal: AbortSignal) => Promise<void>
+  verifyOpenCodePolicy?: (sessionId: string, signal: AbortSignal, review: boolean) => Promise<void>
   /**
    * The turn control that runs a `toolChoice: 'none'` turn with no tools (OpenCode's text-only agent), or the
    * reason the launch cannot; without it the wire has no such turn and the choice is not applied.
@@ -533,9 +533,10 @@ export class LiveNativeSession implements NativeSession {
     }
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
-    if (this.options.verifyOpenCodePolicy && toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow') {
+    const review = toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow'
+    if (this.options.verifyOpenCodePolicy && (this.options.permission?.length || review)) {
       try {
-        await this.options.verifyOpenCodePolicy(live.nativeSessionId, signal)
+        await this.options.verifyOpenCodePolicy(live.nativeSessionId, signal, review)
         signal.throwIfAborted()
       } catch (error) {
         this.turnState = null

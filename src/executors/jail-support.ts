@@ -99,7 +99,7 @@ export function effectiveNativeStore(opts: SpawnOpts, command: JailedCommand, en
     const database = env?.OPENCODE_DB
     if (!command.effectiveHome || !opts.sessionId || !database || !isAbsolute(database)) return undefined
     const home = realpathSync(command.effectiveHome)
-    if (database !== opencodeSessionDatabase(home, opts.sessionId)) return undefined
+    if (database !== opencodeSessionDatabase(home, opts.sessionId, opts.opencodeDatabaseGeneration)) return undefined
     return { harness: 'opencode', root: dirname(database), basis: 'host-jail', database: basename(database) }
   }
   if (opts.nativeStore === 'claude-code') {

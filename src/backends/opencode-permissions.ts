@@ -1,4 +1,5 @@
 import type { AgentProfile } from '@tangle-network/agent-interface'
+import { matchesOpenCodeTool } from './opencode-tool-selector.mjs'
 import type { ProfilePermissionPath } from './types.js'
 
 export type OpenCodeDenyRule = { permission: string; pattern: '*'; action: 'deny' }
@@ -32,25 +33,30 @@ function isRuleset(value: unknown): value is NativeRule[] {
     typeof rule.pattern === 'string' && ['allow', 'ask', 'deny'].includes(rule.action))
 }
 
-function reviewed(rules: NativeRule[]): boolean {
-  const lastFirst = rules.toReversed()
-  return ['edit', 'bash', 'task'].every(tool => {
-    for (const rule of lastFirst) {
-      const exact = rule.permission === tool || rule.permission === '*'
-      if (!exact && !/[*?]/u.test(rule.permission)) continue
-      if (rule.action === 'allow') return false
-      if (exact && rule.pattern === '*') return true
-    }
-    return false
+function confirms(rules: NativeRule[], tool: string, requireDeny: boolean): boolean {
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const rule = rules[i]!
+    if (!matchesOpenCodeTool(rule.permission, tool)) continue
+    if (rule.action === 'allow' || (requireDeny && rule.action !== 'deny')) return false
+    if (rule.pattern === '*') return true
+  }
+  return false
+}
+
+/** Verify the agent's own policy as well as the session's last-applied rules. */
+export function opencodeConfirmsPolicy(agents: unknown, sessionRules: unknown = [], denies: OpenCodeDenyRule[], review: boolean): boolean {
+  if (!Array.isArray(agents) || !agents.length || !isRuleset(sessionRules)) return false
+  if (!denies.every(rule => confirms(sessionRules, rule.permission, true))) return false
+  return agents.every(agent => {
+    if (typeof agent?.name !== 'string' || !agent.name || !isRuleset(agent.permission)) return false
+    const effective = [...agent.permission, ...sessionRules]
+    if (!denies.every(rule => confirms(agent.permission, rule.permission, true))) return false
+    return !review || ['edit', 'bash', 'task'].every(tool => confirms(agent.permission, tool, false) && confirms(effective, tool, false))
   })
 }
 
-/** Session rules follow agent rules. A newly delegated session inherits the parent's denials. */
-export function opencodeReviewsEffects(agents: unknown, sessionRules: unknown = []): boolean {
-  if (!Array.isArray(agents) || agents.length === 0 || !isRuleset(sessionRules)) return false
-  const inherited = sessionRules.filter(rule => rule.action === 'deny' || rule.permission === 'external_directory')
-  return agents.every(agent => isRuleset(agent?.permission) && reviewed([...agent.permission, ...sessionRules])
-    && (inherited.length === sessionRules.length || reviewed([...agent.permission, ...inherited])))
+export function opencodeDelegatesWithDenials(denies: OpenCodeDenyRule[]): boolean {
+  return denies.length > 0 && !denies.some(rule => rule.permission === 'task')
 }
 
 export function opencodePermissionRejection(profile: AgentProfile, path: ProfilePermissionPath, version?: string): string | undefined {
@@ -65,9 +71,6 @@ export function opencodePermissionRejection(profile: AgentProfile, path: Profile
     if (action !== 'allow' && (action !== 'deny' || !nativePermission(tool))) {
       return 'OpenCode cannot enforce this profile permission in a retained session'
     }
-  }
-  if (!opencodeProfileDenies(profile).some(rule => rule.permission === 'task')) {
-    return 'OpenCode needs the profile to deny delegation (task) to enforce these permissions in a shared native store'
   }
   return undefined
 }

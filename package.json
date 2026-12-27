@@ -49,6 +49,7 @@
     "@tangle-network/hub-sdk": "^1.0.5",
     "@tangle-network/sdk-cli-runner": "0.3.102",
     "hono": "^4.13.14",
+    "yaml": "2.9.1",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
