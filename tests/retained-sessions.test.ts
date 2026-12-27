@@ -1040,6 +1040,34 @@ describe('retained Agent Interface sessions', () => {
     expect((await json(listed)).data).toEqual([])
   })
 
+  it('checks the inherited profile before forking a native session that would have to resume', async () => {
+    let forkCalls = 0
+    const native = Object.assign(new FakeNative(), {
+      async fork() { forkCalls += 1; return { nativeSessionId: 'native-child' } },
+    })
+    const backend = Object.assign(new FakeNativeBackend(() => native), {
+      profilePermissionRejection: (_profile: unknown, path: string) => path === 'resume' ? 'requires a fresh session' : undefined,
+    })
+    fixture = setup(backend)
+    const parent = await fixture.app.request('/v1/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ id: 'parent', model: 'pi/test', agent_profile: { name: 'review', permissions: { edit: 'deny' } } }),
+    })
+    expect(parent.status, await parent.clone().text()).toBe(201)
+    const run = fixture.runs.claim('parent-run', 'sha256:' + 'a'.repeat(64), { owner: 'retained', sessionId: 'parent' }).run
+    run.setNativeControl(native)
+    await run.pumpCanonical((async function* () {
+      yield { event: { type: 'status' as const, status: 'completed' as const } }
+    })())
+    const fork = await fixture.app.request('/v1/sessions/parent/fork', {
+      method: 'POST', body: JSON.stringify({ id: 'child' }),
+    })
+    expect(fork.status, await fork.clone().text()).toBe(501)
+    expect(await json(fork)).toMatchObject({ error: { message: 'requires a fresh session', type: 'capability_denied' } })
+    expect(forkCalls).toBe(0)
+    expect(fixture.store.getRetained('child')).toBeNull()
+  })
+
   it.each(['opencode', 'claude-code', 'codex', 'kimi-code'])('reports the generic durable capability contract for ready %s routes', async (backendName) => {
     fixture = setup(new OneShotBackend(backendName))
     const response = await fixture.app.request(`/v1/capabilities?model=${encodeURIComponent(`${backendName}/test`)}`)
