@@ -67,8 +67,8 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
     steer: 'prompt',
   },
   qwen: {
-    acpArgs: ['--acp'],
-    unattendedArgs: ['--acp', '--approval-mode', 'yolo'],
+    acpArgs: ['--acp', '--safe-mode'],
+    unattendedArgs: ['--acp', '--safe-mode', '--approval-mode', 'yolo'],
     env: { QWEN_CODE_LEGACY_MCP_BLOCKING: '1' },
     steer: 'prompt',
   },

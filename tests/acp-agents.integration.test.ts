@@ -195,7 +195,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
   it('runs a one-shot turn of each by its harness id, in its unattended mode, with its MCP servers where it reads them, and reports its usage', async () => {
     const rows = [
       { model: 'github-copilot', flavor: 'copilot', args: ['--acp', '--allow-all', '--additional-mcp-config'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
-      { model: 'qwen-code', flavor: 'qwen', args: ['--acp', '--approval-mode', 'yolo'], usage: { prompt_tokens: 7, completion_tokens: 3 } },
+      { model: 'qwen-code', flavor: 'qwen', args: ['--acp', '--safe-mode', '--approval-mode', 'yolo'], usage: { prompt_tokens: 7, completion_tokens: 3 } },
       { model: 'grok', flavor: 'grok', args: ['agent', 'stdio'], usage: { prompt_tokens: 5, completion_tokens: 1 } },
       // DeepSeek Harness's ACP answers carry no token counts; its projection cache does.
       { model: 'deepseek-harness', flavor: 'dsh', args: ['--profile', 'acp'], usage: { prompt_tokens: 10, completion_tokens: 2 } },
@@ -311,6 +311,16 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       expect(await usage('two')).toEqual([[10, 2]])
       // A retained session runs without the unattended flag: the turn's interaction policy answers permissions.
       expect((await calls(session.cwd)).find((call) => call.method === 'launch')?.args).toEqual(['--acp'])
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
+  }, 40_000)
+
+  it('starts retained Qwen sessions with caller-supplied configuration', async () => {
+    const session = await retained('qwen-code', 'qwen-settings')
+    try {
+      expect(textOf(await runEvents(await session.turn('one')))).toBe('echo one')
+      expect((await calls(session.cwd)).find((call) => call.method === 'launch')?.args).toEqual(['--acp', '--safe-mode'])
     } finally {
       await post(`/v1/sessions/${session.id}/close`, {})
     }
