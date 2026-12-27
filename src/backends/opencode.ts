@@ -57,7 +57,7 @@ import { terminateSpawned } from '../executors/process-tree.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
 import type { AgentProfile, AgentProfileModelHints } from '@tangle-network/agent-interface'
 import type { ProfilePermissionPath } from './types.js'
-import { opencodePermissionRejection } from './opencode-permissions.js'
+import { opencodeDelegatesWithDenials, opencodePermissionRejection, opencodeProfileDenies } from './opencode-permissions.js'
 import { assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { withResolvedResources } from '../profile-resources.js'
 import { installOutputCapPlugin, verifiedStepOutput } from './opencode-output-budget.js'
@@ -254,7 +254,7 @@ export class OpencodeBackend implements NativeSessionBackend {
     const prestarted = launch === undefined ? undefined : await this.claimSessionServer(launch, req, signal)
     // The version the health probe read: /v1/models and a retained session's capabilities probe before a turn.
     const native = prestarted ?? await startOpencodeNativeSession({ bin: this.opts.bin, spawner: this.spawner,
-      jailEnv: this.opts.jailEnv, version: this.installedVersion, capture }, req, session, signal)
+      jailEnv: this.opts.jailEnv, version: this.installedVersion, stateDir: this.opts.stateDir, capture }, req, session, signal)
     if (launch !== undefined) {
       // A caller that opened one session of this launch opens the next one the same way (Braid opens one per task).
       // Started now, after this session's server has opened OpenCode's database, the next session's server is
@@ -321,6 +321,7 @@ export class OpencodeBackend implements NativeSessionBackend {
    */
   private newSessionLaunch(req: ChatRequest, session: SessionRecord | null): string | undefined {
     if (session === null || session.internalId || req.session_id !== session.externalId) return undefined
+    if (opencodeDelegatesWithDenials(opencodeProfileDenies(resolveAgentProfile(req, session)))) return undefined
     if (this.spawner !== scopedHostSpawner || !opencodeStandbyEnabled()) return undefined
     try {
       if (req.jailSpec ?? hostRequestJail(req, 'opencode', this.opts.jailEnv ?? process.env)) return undefined

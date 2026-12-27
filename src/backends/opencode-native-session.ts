@@ -24,7 +24,7 @@ import type { NativeSession, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
 import { opencodeQuestionAnswers, opencodeQuestionForm } from './opencode-interactions.js'
-import { opencodeReviewsEffects, type OpenCodeDenyRule } from './opencode-permissions.js'
+import { opencodeConfirmsPolicy, type OpenCodeDenyRule } from './opencode-permissions.js'
 import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made event ending a turn; opencode never sends this type. */
@@ -257,7 +257,8 @@ export class OpencodeNativeSession implements NativeSession {
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      if (!this.options.stateless && toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow') {
+      const review = toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow'
+      if (!this.options.stateless && (this.options.denies.length > 0 || review)) {
         const [agents, session] = await Promise.all([
           this.call('GET', '/agent'),
           this.call('GET', `/session/${encodeURIComponent(this.sessionID)}`),
@@ -266,10 +267,11 @@ export class OpencodeNativeSession implements NativeSession {
         if (session.status !== 200 || !info || info.id !== this.sessionID) {
           throw new BackendError('OpenCode could not confirm the permission policy of this native session', 'capability_denied')
         }
-        if (agents.status !== 200 || !opencodeReviewsEffects(parseJson(agents.text), info.permission)) {
+        if (agents.status !== 200 || !opencodeConfirmsPolicy(parseJson(agents.text), info.permission, this.options.denies, review)) {
           throw new BackendError('OpenCode cannot apply the requested review policy to every agent in this session', 'capability_denied')
         }
       }
+      signal.throwIfAborted()
       await this.postPrompt(prompt, turn.agent)
       await turn.promptAdmitted
       while (true) {

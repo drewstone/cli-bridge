@@ -1,6 +1,6 @@
 import { createServer } from 'node:http'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -160,6 +160,8 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
     const id = 'opencode-delegate-' + source.replaceAll(' ', '-')
     const dir = join(root, id)
     seedProjectAgent(dir)
+    const stores = join(root, 'state', 'opencode', 'permission-sessions')
+    const existingStores = new Set(existsSync(stores) ? readdirSync(stores) : [])
     const extra = source === 'project' ? {} : { agent_profile: {
       name: 'Read only reviewer', harness: 'opencode', permissions: { edit: 'deny', write: 'deny', bash: 'deny' },
       ...(source === 'profile' && { subagents: { [agentName]: { description: 'Reports the profile label', prompt: profileHint,
@@ -183,7 +185,11 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
         expect(childTools).toContain('read')
         for (const tool of ['edit', 'write', 'apply_patch', 'bash']) expect(childTools).not.toContain(tool)
         const { internal_session_id: nativeId } = await (await call('/v1/sessions/' + id)).json() as { internal_session_id: string }
-        const exported = JSON.parse(execFileSync(bin, ['export', nativeId], { cwd: dir, encoding: 'utf8', timeout: 30_000 }))
+        const added = readdirSync(stores).filter(file => file.endsWith('.db') && !existingStores.has(file))
+        expect(added).toHaveLength(1)
+        const exported = JSON.parse(execFileSync(bin, ['export', nativeId], {
+          cwd: dir, encoding: 'utf8', timeout: 30_000, env: { ...process.env, OPENCODE_DB: join(stores, added[0]!) },
+        }))
         expect(exported.info.permission).toEqual(expect.arrayContaining([
           { permission: 'edit', pattern: '*', action: 'deny' }, { permission: 'bash', pattern: '*', action: 'deny' },
         ]))
