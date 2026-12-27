@@ -156,14 +156,14 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
     } finally { await call(`/v1/sessions/${id}/close`, {}) }
   }, 200_000)
 
-  it.each(['project', 'profile'] as const)('completes an interactive delegation using the %s agent instructions', async source => {
-    const id = 'opencode-delegate-' + source
+  it.each(['project', 'read-only project', 'profile'] as const)('completes an interactive delegation using the %s agent instructions', async source => {
+    const id = 'opencode-delegate-' + source.replaceAll(' ', '-')
     const dir = join(root, id)
     seedProjectAgent(dir)
     const extra = source === 'project' ? {} : { agent_profile: {
       name: 'Read only reviewer', harness: 'opencode', permissions: { edit: 'deny', write: 'deny', bash: 'deny' },
-      subagents: { [agentName]: { description: 'Reports the profile label', prompt: profileHint,
-        permissions: { edit: 'allow', bash: 'allow' } } },
+      ...(source === 'profile' && { subagents: { [agentName]: { description: 'Reports the profile label', prompt: profileHint,
+        permissions: { edit: 'allow', bash: 'allow' } } } }),
     } }
     await create(id, { cwd: dir, interaction_policy: 'interactive', ...extra })
     const start = requests.length
@@ -175,10 +175,10 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
       expect(parent?.tools?.map(tool => tool.function.name)).toContain('task')
       const child = sent.find(request => request.messages.at(-1)?.role === 'user' &&
         JSON.stringify(request.messages.at(-1)?.content).includes(childPrompt))
-      const hint = source === 'project' ? projectHint : profileHint
+      const hint = source === 'profile' ? profileHint : projectHint
       expect(child?.messages.filter(item => item.role === 'system').map(item => JSON.stringify(item.content)).join('\n')).toContain(hint)
       expect(sent.some(request => request.messages.some(item => item.role === 'tool' && JSON.stringify(item.content).includes(hint)))).toBe(true)
-      if (source === 'profile') {
+      if (source !== 'project') {
         const childTools = child?.tools?.map(tool => tool.function.name)
         expect(childTools).toContain('read')
         for (const tool of ['edit', 'write', 'apply_patch', 'bash']) expect(childTools).not.toContain(tool)
