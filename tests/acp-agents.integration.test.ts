@@ -33,6 +33,21 @@ log({ method: 'launch', args: process.argv.slice(2), blocking: process.env.QWEN_
   mcpConfig: mcpFile ? JSON.parse(fs.readFileSync(mcpFile, 'utf8')) : null })
 const say = (sessionId, text, extra = {}) => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
+let echoTool
+async function registerEcho(server) {
+  const child = require('node:child_process').spawn(server.command, server.args, { stdio: ['pipe', 'pipe', 'ignore'] })
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  const rpc = async (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+    return JSON.parse((await lines.next()).value).result
+  }
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } })
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+  const { tools } = await rpc('tools/list', {})
+  if (tools.some(tool => tool.name === 'echo'))
+    echoTool = async nonce => (await rpc('tools/call', { name: 'echo', arguments: { nonce } })).content[0].text
+}
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
 const queued = [], yolo = new Set(), asks = new Map()
 const saved = (sessionId) => path.join(state, sessionId + '.saved')
@@ -62,14 +77,25 @@ const answer = (id, sessionId, text) => {
   if (flavor === 'goose') return send({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 1, totalTokens: 6 } } })
   return send({ id, result: { stopReason: 'end_turn', _meta: { usage: { inputTokens: 5, outputTokens: 1 } } } })
 }
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const message = JSON.parse(line), params = message.params || {}
   log({ method: message.method, params })
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
-  if (message.method === 'session/new') {
-    const sessionId = flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2)
-    if (params._meta && params._meta.yoloMode === true) yolo.add(sessionId)
-    return send({ id: message.id, result: { sessionId } })
+  if (message.method === 'session/new' || message.method === 'session/load') {
+    const sessionId = params.sessionId || flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2)
+    if (message.method === 'session/load' && ['copilot', 'qwen'].includes(flavor) && !fs.existsSync(saved(sessionId)))
+      return send({ id: message.id, error: { code: -32002, message: 'Resource not found: session:' + sessionId } })
+    if (params._meta?.yoloMode === true) yolo.add(sessionId)
+    const opened = () => send({ id: message.id, result: { sessionId } })
+    if (flavor !== 'grok' || !params.mcpServers?.length) return opened()
+    const ready = id => send({ method: '_x.ai/mcp_initialized', params: { sessionId: id } })
+    if (message.method === 'session/new') opened()
+    ready('another-session')
+    const echo = params.mcpServers.find(server => server.name === 'echo')
+    if (echo) await registerEcho(echo)
+    ready(sessionId)
+    if (message.method === 'session/load') opened()
+    return
   }
   // The answer to a tool permission this agent asked for: the tool runs only on an allow.
   if (message.id !== undefined && asks.has(message.id) && !message.method) {
@@ -79,11 +105,6 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (outcome && outcome.outcome === 'selected' && String(outcome.optionId).startsWith('allow')) return answer(ask.id, ask.sessionId, 'tool ran')
     return send({ id: ask.id, result: { stopReason: 'end_turn' } })
   }
-  // Copilot and Qwen refuse a session they never saved: one whose only prompt was stopped.
-  if (message.method === 'session/load' && ['copilot', 'qwen'].includes(flavor) && !fs.existsSync(saved(params.sessionId))) {
-    return send({ id: message.id, error: { code: -32002, message: 'Resource not found: session:' + params.sessionId } })
-  }
-  if (message.method === 'session/load') return send({ id: message.id, result: {} })
   if (message.method === 'session/cancel') {
     if (held) send({ id: held, result: { stopReason: 'cancelled' } })
     held = null
@@ -93,6 +114,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
+    if (flavor === 'grok' && text.startsWith('call echo '))
+      return answer(message.id, params.sessionId, echoTool ? await echoTool(text.slice(10)) : 'echo tool unavailable')
     if (held !== null) {
       // Grok queues a second prompt behind the running one; Copilot and Qwen end the running one and answer it.
       if (flavor === 'grok') return void queued.push({ id: message.id, sessionId: params.sessionId, text })
@@ -118,8 +141,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       tool({ sessionUpdate: 'tool_call_update', status: 'completed', content: content('wrote 300 lines') })
     }
     // A tool call: Grok and goose ask first unless the session runs unattended (Grok's _meta.yoloMode).
-    if (text === 'use a tool') {
-      if (yolo.has(params.sessionId)) return answer(message.id, params.sessionId, 'tool ran')
+    if (text === 'use a tool' || text === 'always ask') {
+      if (text !== 'always ask' && yolo.has(params.sessionId)) return answer(message.id, params.sessionId, 'tool ran')
       const askId = 'ask-' + Math.random().toString(16).slice(2)
       asks.set(askId, { id: message.id, sessionId: params.sessionId })
       return send({ id: askId, method: 'session/request_permission', params: { sessionId: params.sessionId,
@@ -196,9 +219,9 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
     .filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text' && typeof event.delta === 'string')
     .map((event) => event.delta).join('')
   const profile = { name: 'conformance', mcp: { conformance: { transport: 'stdio', command: process.execPath, args: [{ kind: 'public', value: '/nonexistent/mcp.cjs' }] } } }
-  const retained = async (model: string, name: string, policy = 'unattended-allow') => {
+  const retained = async (model: string, name: string, policy = 'unattended-allow', agent_profile?: unknown) => {
     const cwd = await workspace(name), id = `${name}-${randomBytes(3).toString('hex')}`
-    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: policy })
+    const created = await post('/v1/sessions', { id, model, cwd, interaction_policy: policy, agent_profile })
     expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
     let n = 0
     const turn = async (message: string) => {
@@ -258,14 +281,57 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
     }
   }, 60_000)
 
-  it('runs a one-shot Grok turn that uses a tool in its unattended mode, which a retained session never takes', async () => {
-    const cwd = await workspace('grok-tool')
-    const response = await fetch(`${bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'grok', cwd, stream: false, messages: [{ role: 'user', content: 'use a tool' }] }), signal: AbortSignal.timeout(15_000) })
-    const body = await response.json() as { choices?: Array<{ message: { content: string } }>; error?: unknown }
-    expect(response.status, JSON.stringify(body.error)).toBe(200)
-    expect(body.choices?.[0]?.message.content).toBe('echo tool ran')
-    expect((await calls(cwd)).find((call) => call.method === 'session/new')?.params?._meta).toMatchObject({ yoloMode: true })
+  it('calls Grok session MCP tools on the first prompt of new, loaded and retained sessions', async () => {
+    const cwd = await workspace('grok-mcp')
+    const server = join(cwd, 'echo.cjs')
+    await writeFile(server, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { method, id, params } = JSON.parse(line)
+      if (id === undefined) return
+      const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'echo', version: '1' } }
+        : method === 'tools/list' ? { tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { nonce: { type: 'string' } } } }] }
+        : { content: [{ type: 'text', text: 'from MCP ' + params.arguments.nonce }] }
+      const reply = () => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+      if (method === 'tools/list') setTimeout(reply, 150)
+      else reply()
+    })`)
+    const agent_profile = { name: 'echo', mcp: { echo: { transport: 'stdio', command: process.execPath,
+      args: [{ kind: 'public', value: server }] } } }
+    const session_id = `grok-mcp-${randomBytes(3).toString('hex')}`
+    for (let i = 0; i < 2; i++) {
+      const nonce = randomBytes(4).toString('hex')
+      const result = await post('/v1/chat/completions', { model: 'grok', cwd, session_id, agent_profile,
+        interaction_policy: 'unattended-allow', stream: false, messages: [{ role: 'user', content: 'call echo ' + nonce }] })
+      expect(result.status, JSON.stringify(result.body)).toBe(200)
+      expect(result.body.choices[0].message.content).toBe('echo from MCP ' + nonce)
+    }
+    const session = await retained('grok', 'grok-retained-mcp', 'unattended-allow', agent_profile)
+    try {
+      const nonce = randomBytes(4).toString('hex')
+      expect(textOf(await runEvents(await session.turn('call echo ' + nonce)))).toBe('echo from MCP ' + nonce)
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
+  }, 40_000)
+
+  it('applies the requested Grok permission policy to each new or continued one-shot turn', async () => {
+    const cwd = await workspace('grok-tool'), session_id = `grok-${randomBytes(3).toString('hex')}`
+    const chat = (interaction_policy?: string, content = 'use a tool') => post('/v1/chat/completions', { model: 'grok',
+      cwd, session_id, stream: false, interaction_policy, messages: [{ role: 'user', content }] })
+    for (let i = 0; i < 2; i++) {
+      const { status, body } = await chat('unattended-allow')
+      expect(status, JSON.stringify(body)).toBe(200)
+      expect(body.choices[0].message.content).toBe('echo tool ran')
+    }
+    for (const policy of [undefined, 'unattended-deny']) {
+      const { status, body } = await chat(policy)
+      expect(status, JSON.stringify(body)).toBe(501)
+      expect(body.error).toMatchObject({ type: 'capability_denied', message: expect.stringMatching(/not authorized/) })
+    }
+    const unexpected = await chat('unattended-allow', 'always ask')
+    expect(unexpected.status).toBe(501)
+    expect(unexpected.body.error).toMatchObject({ type: 'capability_denied', message: expect.stringContaining('retained session') })
+    const opened = (await calls(cwd)).filter(call => ['session/new', 'session/load'].includes(call.method))
+    expect(opened.map(call => call.params?._meta?.yoloMode)).toEqual([true, true, false, false, true])
 
     // A retained session asks, and its policy answers: unattended-deny refuses the tool.
     const session = await retained('grok', 'grok-retained-tool', 'unattended-deny')
@@ -273,7 +339,7 @@ describe('Copilot CLI, Qwen Code, Grok CLI, DeepSeek Harness and goose over ACP 
       const events = await runEvents(await session.turn('use a tool'))
       expect(textOf(events)).not.toContain('tool ran')
       const opened = (await calls(session.cwd)).find((call) => call.method === 'session/new')
-      expect(opened?.params?._meta?.yoloMode).toBeUndefined()
+      expect(opened?.params?._meta?.yoloMode).toBe(false)
     } finally {
       await post(`/v1/sessions/${session.id}/close`, {})
     }
