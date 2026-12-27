@@ -43,11 +43,11 @@ describe('OpenCode retained permission modes', () => {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
 
-  const session = async (policy = 'unattended-allow', outputSchema?: Record<string, unknown>) => {
+  const session = async (policy = 'unattended-allow', outputSchema?: Record<string, unknown>, profile?: Record<string, unknown>) => {
     const id = `opencode-native-${++counter}`
     open.push(id)
     const cwd = await mkdtemp(join(root, 'work', 'session-'))
-    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy,
+    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy, agent_profile: profile,
       ...(outputSchema ? { provider_options: { outputSchema } } : {}) })
     expect(created.status, await created.clone().text()).toBeLessThan(300)
     return { id, cwd }
@@ -140,6 +140,33 @@ describe('OpenCode retained permission modes', () => {
     const result = await settle(await turn(id, 'recall'))
     expect(result.status).toBe('error')
     expect((await fixtureLog(cwd)).some(entry => entry.method === 'POST' && entry.path?.endsWith('/message'))).toBe(false)
+  }, 60_000)
+
+  it('refuses interpolation in a project agent before starting a restricted runner', async () => {
+    const { id, cwd } = await session('interactive', undefined, { name: 'reader', permissions: { edit: 'deny' } })
+    const dir = join(cwd, '.opencode', 'agent', 'review')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'label.md'), '---\nmode: subagent\ndescription: Review a label\n---\n{env:LABEL_FIXTURE_UNSET}\n')
+    const runId = id + '-label-run'
+    const response = await call('/v1/sessions/' + id + '/turns', {
+      message: 'Read the label.', run_id: runId, turn_id: runId, execution_id: runId,
+    })
+    const body = await response.json()
+    expect(response.status, JSON.stringify(body)).toBe(501)
+    expect(body).toMatchObject({ error: { type: 'capability_denied', message: expect.stringContaining('agent interpolation') } })
+    await expect(readFile(join(cwd, 'opencode-fixture.log'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('confirms the resolved agent permissions again before a restricted unattended prompt', async () => {
+    const { id, cwd } = await session('unattended-allow', undefined, {
+      name: 'review', harness: 'opencode', permissions: { edit: 'deny', bash: 'deny', task: 'deny' },
+    })
+    expect((await settle(await turn(id, 'remember plum'))).status).toBe('done')
+    await writeFile(join(cwd, 'agent-read-unavailable'), '')
+    const second = await settle(await turn(id, 'recall'))
+    expect(second.status).toBe('error')
+    const prompts = (await fixtureLog(cwd)).filter(entry => entry.method === 'POST' && entry.path?.endsWith('/message'))
+    expect(prompts).toHaveLength(1)
   }, 60_000)
 
 })

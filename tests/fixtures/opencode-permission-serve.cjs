@@ -124,6 +124,7 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { id: session.id, title: input.title, permission: input.permission })
   }
   if (req.method === 'GET' && url.pathname === '/agent') {
+    if (fs.existsSync(path.join(process.cwd(), 'agent-read-unavailable'))) return json(res, 503, { error: 'unavailable' })
     const config = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, 'utf8'))
     return json(res, 200, [{ name: 'build', permission: Object.entries(config.permission)
       .map(([permission, action]) => ({ permission, pattern: '*', action })) }])
