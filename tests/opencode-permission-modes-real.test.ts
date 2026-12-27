@@ -1,6 +1,6 @@
 import { createServer } from 'node:http'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -12,6 +12,20 @@ import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 const bin = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const key = 'opencode-permission-fixture'
 const model = 'opencode/permission-fixture/local'
+const agentName = 'label-reader'
+const childPrompt = 'Give the label from your own instructions.'
+const delegatePrompt = 'Ask the label reader for its label.'
+const projectHint = 'The label is white cedar.'
+const profileHint = 'The label is red maple.'
+
+function seedProjectAgent(dir: string): void {
+  const path = join(dir, '.opencode', 'agents')
+  mkdirSync(path, { recursive: true })
+  writeFileSync(join(path, agentName + '.md'), [
+    '---', 'description: Reports the project label', 'mode: subagent', 'permission:', '  edit: allow', '  bash: allow',
+    '---', projectHint, '',
+  ].join('\n'))
+}
 
 type WireRequest = {
   messages: { role: string; content: unknown }[]
@@ -36,7 +50,16 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
     requests.push(body)
     const last = body.messages.at(-1)
     res.setHeader('Content-Type', 'text/event-stream')
-    if (last?.role === 'user' && JSON.stringify(last.content).includes('read the clock label')) {
+    const userMessage = last?.role === 'user' ? JSON.stringify(last.content) : ''
+    if (userMessage.includes(delegatePrompt)) {
+      res.end(completion({ role: 'assistant', tool_calls: [{ index: 0, id: 'label_task', type: 'function', function: {
+        name: 'task', arguments: JSON.stringify({ description: 'Consult the label reader', prompt: childPrompt, subagent_type: agentName }),
+      } }] }, 'tool_calls'))
+    } else if (userMessage.includes(childPrompt)) {
+      const instructions = body.messages.filter(item => item.role === 'system').map(item => JSON.stringify(item.content))
+      const label = [projectHint, profileHint].find(hint => instructions.some(text => text.includes(hint)))
+      res.end(completion({ role: 'assistant', content: label ?? 'No label provided.' }, 'stop'))
+    } else if (userMessage.includes('read the clock label')) {
       res.end(completion({ role: 'assistant', tool_calls: [{ index: 0, id: 'clock_label', type: 'function', function: {
         name: 'bash', arguments: JSON.stringify({ command: 'printf noon', description: 'Read the clock label' }),
       } }] }, 'tool_calls'))
@@ -132,6 +155,41 @@ describe.skipIf(!existsSync(bin) || process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE ==
       expect(unattended).toEqual([])
     } finally { await call(`/v1/sessions/${id}/close`, {}) }
   }, 200_000)
+
+  it.each(['project', 'profile'] as const)('completes an interactive delegation using the %s agent instructions', async source => {
+    const id = 'opencode-delegate-' + source
+    const dir = join(root, id)
+    seedProjectAgent(dir)
+    const extra = source === 'project' ? {} : { agent_profile: {
+      name: 'Read only reviewer', harness: 'opencode', permissions: { edit: 'deny', write: 'deny', bash: 'deny' },
+      subagents: { [agentName]: { description: 'Reports the profile label', prompt: profileHint,
+        permissions: { edit: 'allow', bash: 'allow' } } },
+    } }
+    await create(id, { cwd: dir, interaction_policy: 'interactive', ...extra })
+    const start = requests.length
+    try {
+      const seen = await turn(id, id + '-run', delegatePrompt, 'interactive')
+      expect(seen.map(request => request.kind)).toContain('permission')
+      const sent = requests.slice(start)
+      const parent = sent.find(request => JSON.stringify(request.messages.at(-1)?.content).includes(delegatePrompt))
+      expect(parent?.tools?.map(tool => tool.function.name)).toContain('task')
+      const child = sent.find(request => request.messages.at(-1)?.role === 'user' &&
+        JSON.stringify(request.messages.at(-1)?.content).includes(childPrompt))
+      const hint = source === 'project' ? projectHint : profileHint
+      expect(child?.messages.filter(item => item.role === 'system').map(item => JSON.stringify(item.content)).join('\n')).toContain(hint)
+      expect(sent.some(request => request.messages.some(item => item.role === 'tool' && JSON.stringify(item.content).includes(hint)))).toBe(true)
+      if (source === 'profile') {
+        const childTools = child?.tools?.map(tool => tool.function.name)
+        expect(childTools).toContain('read')
+        for (const tool of ['edit', 'write', 'apply_patch', 'bash']) expect(childTools).not.toContain(tool)
+        const { internal_session_id: nativeId } = await (await call('/v1/sessions/' + id)).json() as { internal_session_id: string }
+        const exported = JSON.parse(execFileSync(bin, ['export', nativeId], { cwd: dir, encoding: 'utf8', timeout: 30_000 }))
+        expect(exported.info.permission).toEqual(expect.arrayContaining([
+          { permission: 'edit', pattern: '*', action: 'deny' }, { permission: 'bash', pattern: '*', action: 'deny' },
+        ]))
+      }
+    } finally { await call('/v1/sessions/' + id + '/close', {}) }
+  }, 180_000)
 
   it('applies the retained profile to the model tool list', async () => {
     const id = 'opencode-tool-list'
