@@ -32,6 +32,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { NativeSession } from './types.js'
 import { BackendError } from './types.js'
+import { AcpMcpReady } from './acp-mcp-ready.js'
 import { NativeChild } from './native-child.js'
 import type { Spawner } from '../executors/types.js'
 
@@ -125,6 +126,8 @@ function acpUsageCounts(value: unknown): AcpUsage | undefined {
  * append to the agent's system prompt (Grok, acp-agents.ts).
  */
 export interface AcpSessionControls {
+  /** Notification an agent emits when the opened session's MCP servers have settled. */
+  mcpReady?: string
   /** Boolean session metadata that selects the harness's unattended permission mode. */
   unattended?: string
   models?: boolean
@@ -197,6 +200,7 @@ export interface AcpNativeSessionOptions {
   capabilities: AgentEnvironmentCapabilities
   cwd: string
   mcpServers: Array<Record<string, unknown>>
+  mcpReady?: string
   /** An agent session id to continue; null creates one. */
   resumeSessionId: string | null
   /** How the agent takes input for its running turn, or null when it takes none. */
@@ -234,6 +238,7 @@ interface Permission {
 export class AcpNativeSession implements NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
   private readonly life: NativeChild
+  private readonly mcpReady?: AcpMcpReady
   private buffer = ''
   private nextRequest = 1
   private readonly requests = new Map<number, Waiter<unknown>>()
@@ -251,10 +256,12 @@ export class AcpNativeSession implements NativeSession {
 
   constructor(spawned: Awaited<ReturnType<Spawner>>, private readonly options: AcpNativeSessionOptions) {
     this.capabilities = options.capabilities
+    if (options.mcpReady && options.mcpServers.length) this.mcpReady = new AcpMcpReady(options.mcpReady)
     this.life = new NativeChild(spawned, {
       names: { process: `${options.name} acp`, session: `${options.name} native session` },
       onStdout: (chunk) => this.consume(chunk),
       onEnd: (error) => {
+        this.mcpReady?.end()
         for (const waiters of [this.readers.splice(0), [...this.requests.values()]]) for (const waiter of waiters) waiter.reject(error)
         this.requests.clear()
         this.permissions.clear()
@@ -290,6 +297,7 @@ export class AcpNativeSession implements NativeSession {
       opened = created
     }
     this.sessionId = sessionId
+    await this.mcpReady?.wait(sessionId, signal)
     if (setup?.config.length) {
       await applyAcpSessionConfig(this.options.name, (method, params) =>
         this.call(method, params, 'session configuration', this.options.requestTimeoutMs, signal), sessionId, opened, setup.config)
@@ -537,6 +545,7 @@ export class AcpNativeSession implements NativeSession {
   }
 
   private observe(message: Record<string, unknown>): void {
+    this.mcpReady?.observe(message)
     const method = typeof message.method === 'string' ? message.method : null
     const rpcId = typeof message.id === 'number' || typeof message.id === 'string' ? message.id : null
     if (!method && typeof rpcId === 'number') {

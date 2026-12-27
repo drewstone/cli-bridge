@@ -26,6 +26,7 @@
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { BackendHealth, ChatDelta, ChatMessage, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
+import { AcpMcpReady } from './acp-mcp-ready.js'
 import {
   AcpNativeSession, acpChunkUsage, acpPromptUsage, acpUsageSince, applyAcpSessionConfig,
   type AcpSessionControls, type AcpSessionSetup, type AcpSteer, type AcpUsage, type AcpUsageSource,
@@ -250,6 +251,7 @@ export class AcpBackend implements NativeSessionBackend {
       capabilities: acpNativeCapabilities(this.name, this.controls),
       cwd,
       mcpServers: mcp.inline,
+      mcpReady: this.controls.mcpReady,
       resumeSessionId: session?.internalId || null,
       ...(setup ? { setup } : {}),
       steer: this.steer,
@@ -305,6 +307,7 @@ export class AcpBackend implements NativeSessionBackend {
     // `{name, command, args, env:[{name,value}]}`.
     const mcp = this.mcpLaunch(req, session)
     const mcpServers = mcp.inline
+    const mcpReady = this.controls.mcpReady && mcpServers.length ? new AcpMcpReady(this.controls.mcpReady) : undefined
 
     const args = this.oneShotUnattendedPolicy && !unattended ? this.acpArgs : this.unattendedArgs
     const spawned = await this.spawner(this.bin, [...args, ...mcp.args], {
@@ -358,6 +361,7 @@ export class AcpBackend implements NativeSessionBackend {
         stdin,
         stdout,
         onMessage: (m: JsonRpcMessage) => {
+          mcpReady?.observe(m)
           // Before the prompt is sent, updates are the agent replaying a resumed session's history.
           if (m.method === 'session/update' && !prompting) return
           if (m.method === 'session/update') {
@@ -393,7 +397,7 @@ export class AcpBackend implements NativeSessionBackend {
             rpc.respondError(m.id, -32601, 'method not supported by cli-bridge ACP client')
           }
         },
-        onEnd: () => { streamEnded = true; wake?.() },
+        onEnd: () => { streamEnded = true; mcpReady?.end(); wake?.() },
       })
       const request = (method: string, params: unknown): Promise<unknown> =>
         rpc.request(method, params).catch((error: unknown) => {
@@ -412,6 +416,7 @@ export class AcpBackend implements NativeSessionBackend {
         const sessionId = await this.openSession(request, init?.agentCapabilities, session?.internalId || null, cwd, mcpServers, setup)
         acpSessionId = sessionId
         cancel = () => rpc.notify('session/cancel', { sessionId })
+        await mcpReady?.wait(sessionId, signal)
         if (signal.aborted) throw new BackendError(`${this.name} acp turn was cancelled`, 'aborted')
         push({ internal_session_id: sessionId })
         // A resumed session's totals already hold its earlier turns.

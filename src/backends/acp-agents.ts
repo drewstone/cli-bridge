@@ -25,6 +25,7 @@
  *   reports usage as `_meta.usage` on the prompt result, naming reasoning `reasoningTokens` and cache writes
  *   `cacheCreationTokens`. A second `session/prompt` waits behind the running one (`_x.ai/queue/changed`),
  *   so a steer cancels the running prompt first. `--always-approve` runs every tool without asking.
+ *   Grok 1.0.116 announces the opened session's MCP servers with `_x.ai/mcp_initialized`.
  * - DeepSeek Harness 0.2.2-rc.1 (`dsh --profile acp`) takes its provider route and model from a profile
  *   patch, such as `~/.dsh/cordis.patch.yml`, and mounts stdio and HTTP MCP servers from `session/new`.
  *   Its ACP answers carry no token counts (`usage_update` is context occupancy, `used` and `size`, and
@@ -79,7 +80,8 @@ export const acpAgentLaunch: Record<AcpHarnessName, AcpAgentLaunch> = {
     credentials: cursorEnvironment,
     // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.
     aliases: ['cursor'],
-    session: { models: true, unattended: 'yoloMode', prompt: { replace: 'systemPromptOverride', append: 'rules' } },
+    session: { models: true, unattended: 'yoloMode', mcpReady: '_x.ai/mcp_initialized',
+      prompt: { replace: 'systemPromptOverride', append: 'rules' } },
     steer: 'interrupt',
   },
 }
