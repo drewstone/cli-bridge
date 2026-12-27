@@ -855,6 +855,7 @@ export function materializeMcpServersForOpencode(
   profileTools?: Record<string, boolean> | null,
   reviewTools = false,
   deniedTools: readonly string[] = [],
+  usePermissionPlugin = reviewTools,
 ): MaterializedMcpConfig {
   const opencodeMcp: Record<string,
     | { type: 'local'; command: string[]; environment?: Record<string, string>; enabled?: boolean; timeout?: number }
@@ -932,13 +933,14 @@ export function materializeMcpServersForOpencode(
   }
   try {
     const pluginPath = join(root.path, 'permission-modes.mjs')
-    if (reviewTools) {
+    if (usePermissionPlugin) {
       copyFileSync(new URL('./opencode-permission-plugin.mjs', import.meta.url), pluginPath)
+      copyFileSync(new URL('./opencode-policy-config.mjs', import.meta.url), join(root.path, 'opencode-policy-config.mjs'))
       copyFileSync(new URL('./opencode-tool-selector.mjs', import.meta.url), join(root.path, 'opencode-tool-selector.mjs'))
       writePrivateJson(root.path, 'denied-tools.json', deniedTools)
     }
     const configPath = writePrivateJson(root.path, 'opencode.json', {
-      ...(reviewTools && { plugin: [pathToFileURL(pluginPath).href] }),
+      ...(usePermissionPlugin && { plugin: [pathToFileURL(pluginPath).href] }),
       $schema: 'https://opencode.ai/config.json',
       permission: headlessPermission,
       mcp: opencodeMcp,

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +15,8 @@ import { materializeMcpServersForOpencode, resolveMcpServers } from './profile-m
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
+import { MAX_ENV_VALUE_BYTES } from '../executors/host.js'
+import { OPENCODE_CONFIG_READ } from '../opencode-reads.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
@@ -116,9 +119,12 @@ export async function startOpencodeNativeSession(
     if (provisioned.flags.length > 0) {
       throw new BackendError(`opencode serve cannot apply profile launch flags: ${provisioned.flags.join(' ')}`, 'capability_denied')
     }
+    // A plugin waits for every active config directory's native dependency installation.
+    // Read an unrestricted project's effective policy before starting its server.
+    const readProjectPolicy = !options.standby && !profile && !!cwd && hasProjectConfigDirectory(cwd)
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools, !options.standby, denies.map(rule => rule.permission))
+      profile?.permissions, profile?.tools, !options.standby, denies.map(rule => rule.permission), !options.standby && !readProjectPolicy)
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))
@@ -128,6 +134,7 @@ export async function startOpencodeNativeSession(
     registerJailWritable(req.jailSpec, socketRoot.path)
     // The jail derives its toolchain paths from the spawned binary, which is node running the shim.
     registerJailReadable(req.jailSpec, opencodeInstallDir(), SERVE_SOCKET_SHIM,
+      ...(readProjectPolicy ? ['opencode-policy-config.mjs', 'opencode-tool-selector.mjs'].map(name => join(dirname(SERVE_SOCKET_SHIM), name)) : []),
       ...(req.jailSpec ? toolchainReadPaths(options.bin, req.jailSpec.projectDir) : []))
     const socketPath = join(socketRoot.path, 's')
     const password = randomBytes(24).toString('hex')
@@ -160,7 +167,8 @@ export async function startOpencodeNativeSession(
       if (options.standby || !(error instanceof BackendError)) throw error
       textOnlyAgent = error
     }
-    const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
+    const args = [SERVE_SOCKET_SHIM, socketPath,
+      ...(readProjectPolicy ? ['--review-project', String(MAX_ENV_VALUE_BYTES), ...OPENCODE_CONFIG_READ] : []), '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
     const invocation = { env, args, envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS, flags: provisioned.flags,
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }
     await admitNativeSubscription(req, invocation)
@@ -250,6 +258,16 @@ export async function startOpencodeNativeSession(
     }
     if (!sessionOwnsFiles) await cleanup()
     throw error
+  }
+}
+
+function hasProjectConfigDirectory(cwd: string): boolean {
+  let dir = cwd
+  for (;;) {
+    if (existsSync(join(dir, '.opencode'))) return true
+    const parent = dirname(dir)
+    if (dir === parent || existsSync(join(dir, '.git'))) return false
+    dir = parent
   }
 }
 
