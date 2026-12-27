@@ -2,11 +2,10 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentOutputSchema, canonicalCandidateDigest, nativeReasoningControl, type AgentEnvironmentCapabilities,
-  type AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { agentOutputSchema, canonicalCandidateDigest, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import type { HarnessRow, WireLaunch } from '@tangle-network/cli-agent-registry/harness-contracts/contract'
-import { warmOpenCodeServer } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
+import { readControl, record, warmOpenCodeServer } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
 import type { PermissionRule, Transport } from '@tangle-network/sdk-cli-runner/wire/types'
 import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
@@ -28,6 +27,7 @@ import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
+import { opencodeProfileDenies, opencodeReviewsEffects } from './opencode-permissions.js'
 import { opencodeDatabaseEnv } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
@@ -39,7 +39,7 @@ const SERVE_SOCKET_FOLLOW_STDIN_ENV = 'OPENCODE_SERVE_SOCKET_FOLLOW_STDIN'
 const READY_LINE = 'cli-bridge.opencode-serve'
 const READY_TIMEOUT_MS = 60_000
 const CONTROL_TIMEOUT_MS = 30_000
-/** opencode's question and plan tools wait on a person; a Bridge session has none to ask. */
+/** A stateless server has no retained interaction responder. */
 const UNATTENDED_TOOL_RULES: PermissionRule[] = ['question', 'plan_enter', 'plan_exit']
   .map((permission) => ({ permission, pattern: '*', action: 'deny' as const }))
 
@@ -112,11 +112,7 @@ export async function startOpencodeNativeSession(
   // A standby copies a turn the route already resolved to no jail.
   if (!options.standby) req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
-  const profile = resolveAgentProfile(req, session) as {
-    permissions?: Record<string, unknown>
-    tools?: Record<string, boolean>
-    model?: AgentProfileModelHints
-  } | null
+  const profile = resolveAgentProfile(req, session)
   // A retained session's server runs every model call at its profile's cap, as `opencode run` does. A standby's
   // environment carries its turn's own (`standbyStarter`), and its turn reports its own cap.
   const outputTokenCap = options.standby ? undefined : opencodeOutputTokenFlag(null, profile)
@@ -144,7 +140,7 @@ export async function startOpencodeNativeSession(
     }
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools)
+      profile?.permissions, profile?.tools, !options.standby)
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))
@@ -164,6 +160,7 @@ export async function startOpencodeNativeSession(
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
       ...outputTokenEnv,
       ...options.standby?.env,
+      ...(!options.standby && { OPENCODE_CLIENT: 'cli', OPENCODE_ENABLE_QUESTION_TOOL: 'true', OPENCODE_EXPERIMENTAL_PLAN_MODE: 'true' }),
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
       // The server stops with the Bridge: no run record names a server no turn has claimed.
@@ -221,6 +218,13 @@ export async function startOpencodeNativeSession(
     const http = { baseUrl: 'http://opencode', authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, socketPath }
     const ready = serverReady(spawned.child)
     ready.catch(() => {})
+    const denies = opencodeProfileDenies(profile)
+    const rules = options.standby ? [...denies, ...UNATTENDED_TOOL_RULES] : denies
+    const readSession = async (id: string, signal?: AbortSignal) => {
+      const info = record(await readControl(http, `/session/${encodeURIComponent(id)}`, signal))
+      if (info.id !== id) throw new BackendError('OpenCode could not confirm the native session identity', 'capability_denied')
+      return info
+    }
     const native = new LiveNativeSession(OPENCODE_LAUNCH, spawned, {
       name: 'opencode',
       capabilities: opencodeNativeCapabilities(),
@@ -228,7 +232,17 @@ export async function startOpencodeNativeSession(
       mcpServers: [],
       resumeSessionId: session?.internalId || null,
       http,
-      permission: UNATTENDED_TOOL_RULES,
+      ...(rules.length > 0 && { permission: rules }),
+      ...(!options.standby && { verifyOpenCodePolicy: async (id: string, signal: AbortSignal) => {
+        try {
+          const [agents, info] = await Promise.all([readControl(http, '/agent', signal, true), readSession(id, signal)])
+          if (opencodeReviewsEffects(agents, info.permission)) return
+        } catch {
+          signal.throwIfAborted()
+          throw new BackendError('OpenCode could not confirm the permission policy of this native session', 'capability_denied')
+        }
+        throw new BackendError('OpenCode cannot apply the requested review policy to every agent in this session', 'capability_denied')
+      } }),
       // A turn with `toolChoice: 'none'` runs as the text-only agent the launch bound, or is refused as `run` refuses it.
       toolChoiceNone: textOnlyAgent instanceof BackendError ? textOnlyAgent
         : { method: 'prompt', params: { control: 'agent', value: textOnlyAgent } },
@@ -248,7 +262,17 @@ export async function startOpencodeNativeSession(
     spawned = null
     sessionOwnsFiles = true
     const transport: Extract<Transport, { kind: 'http' }> = { kind: 'http', ...http, exited: new Promise(() => {}), kill: () => {} }
-    const openSession = async (opening?: AbortSignal): Promise<void> => await native.start(opening)
+    const openSession = async (opening?: AbortSignal): Promise<void> => {
+      await native.start(opening)
+      if (denies.length === 0) return
+      const id = native.providerSessionId()
+      const info = id && await readSession(id, opening)
+      const accepted = info && Array.isArray(info.permission) ? info.permission.map(record) : []
+      if (accepted.length !== rules.length || rules.some((rule, index) => {
+        const item = accepted[index]
+        return item?.permission !== rule.permission || item.pattern !== rule.pattern || item.action !== rule.action
+      })) throw new BackendError('OpenCode did not confirm the requested session permissions', 'capability_denied')
+    }
     try {
       await bounded(ready, 'opencode serve readiness', READY_TIMEOUT_MS, signal)
       if (options.standby || options.prestart) {
@@ -373,7 +397,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
     structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }

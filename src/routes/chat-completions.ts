@@ -29,6 +29,7 @@ import {
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../backends/registry.js'
+import { assertProfilePermissions } from '../backends/profile-permissions.js'
 import {
   RETAINED_EVENT_PAGE_SIZE,
   SessionExecutionAbortedError,
@@ -1019,15 +1020,23 @@ export function mountChatCompletions(
         nativeSessionId: () => (req.session_id ? deps.sessions.get(req.session_id, backend.name)?.internalId : null) || null,
       }, run)
       const profile = assertProfileRequestAuthority(req, session)
-      if (!(req.execution?.kind === 'sandbox' && backend.name !== 'sandbox')) {
+      const delegatedToSandbox = req.execution?.kind === 'sandbox' && backend.name !== 'sandbox'
+      if (!delegatedToSandbox) {
         req.jailSpec = hostRequestJail(req, backend.name, deps.jailEnv ?? process.env)
       }
-      releaseSubscription = await deps.admitSubscription?.(req, backend.name, run.signal)
-      if (backend.name === 'pi') assertPiOutputTokenRequest(req, profile)
       const sessionProfileBinding = exactSessionProfileBinding(req, session)
       if (session) {
         assertSessionProfileBinding(session, sessionProfileBinding)
       }
+      const dispatchBackend = delegatedToSandbox ? deps.registry.byName('sandbox') : backend
+      if (!dispatchBackend) {
+        throw new SandboxBackendUnavailableError(
+          'execution=sandbox requested but the sandbox backend is not registered. Set TANGLE_API_KEY/SANDBOX_API_KEY + SANDBOX_BASE_URL.',
+        )
+      }
+      assertProfilePermissions(dispatchBackend, profile, session?.internalId ? 'resume' : 'chat')
+      releaseSubscription = await deps.admitSubscription?.(req, backend.name, run.signal)
+      if (backend.name === 'pi') assertPiOutputTokenRequest(req, profile)
       // Record the same effective profile binding that owns this invocation.
       if (sessionProfileBinding) {
         recorder?.recordNode({
@@ -1050,13 +1059,7 @@ export function mountChatCompletions(
       }
 
       let makeSource: ((run: Run) => AsyncIterable<ChatDelta>) | null = null
-      if (req.execution?.kind === 'sandbox' && backend.name !== 'sandbox') {
-        const sandboxBackend = deps.registry.byName('sandbox')
-        if (!sandboxBackend) {
-          throw new SandboxBackendUnavailableError(
-            'execution=sandbox requested but the sandbox backend is not registered. Set TANGLE_API_KEY/SANDBOX_API_KEY + SANDBOX_BASE_URL.',
-          )
-        }
+      if (delegatedToSandbox) {
         const sandboxBackendType = harnessToSandboxBackendType(backend.name)
         // Stash the desired in-container backend type on metadata so
         // SandboxBackend.chat() picks it up. Same path as
@@ -1070,7 +1073,7 @@ export function mountChatCompletions(
           },
         }
         makeSource = (run) => backendChatWithDeadline(
-          sandboxBackend,
+          dispatchBackend,
           delegatedReq,
           session,
           run.signal,

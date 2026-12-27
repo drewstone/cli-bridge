@@ -326,6 +326,7 @@ export class WireBackend implements NativeSessionBackend {
       mcpServers: mcp.inline,
       resumeSessionId: session?.internalId || null,
       resumeMayBeUnsaved: session?.metadata?.first_turn_unfinished === true,
+      ...(mode.retained && this.launch.kind === 'droid-jsonrpc' ? { droidCallerInteractions: true } : {}),
       ...(calls.length > 0 ? { calls } : {}),
       ...(opening.setup ? { setup: opening.setup } : {}),
       ...(opening.controls.length > 0 ? { controls: opening.controls } : {}),
@@ -494,7 +495,7 @@ export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = 
   })),
   // Droid runs the custom models its own settings name (`~/.factory/settings.json` `customModels`), requested as
   // `factory-droids/custom:<id>`; the bare id runs Droid's default. Its home may be moved by FACTORY_HOME_OVERRIDE.
-  droid: { session: { models: true }, envPassthrough: ['FACTORY_HOME_OVERRIDE'] },
+  droid: { session: { models: true }, envPassthrough: ['FACTORY_HOME_OVERRIDE'], interactions: ['permission', 'question', 'plan'] },
   grok: {
     credentials: cursorEnvironment,
     // Cursor's CLI is this agent now: a `cursor/<model>` caller reaches the same backend.

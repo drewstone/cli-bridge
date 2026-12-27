@@ -22,10 +22,10 @@ index 6ea6755..eef3d7c 100644
  		return [{
  			...event,
 diff --git a/dist/wire/opencode-http.mjs b/dist/wire/opencode-http.mjs
-index a4f29c1..475de45 100644
+index a4f29c1..efd9cf6 100644
 --- a/dist/wire/opencode-http.mjs
 +++ b/dist/wire/opencode-http.mjs
-@@ -554,7 +554,7 @@ function nativeTurnFailure(raw, description) {
+@@ -554,7 +554,7 @@
  	const upstreamCode = upstreamErrorCode(data.responseBody);
  	const transportCode = upstreamTransportCode(raw);
  	const closedHop = upstreamClosedHop(raw);
@@ -34,7 +34,7 @@ index a4f29c1..475de45 100644
  	const reportedStatus = transportCode === "opencode_connection_reset" ? void 0 : statusCode;
  	const message = `${description} (${name}${reportedStatus === void 0 ? "" : ` ${reportedStatus}`})${upstreamCode === void 0 ? "" : ` (upstream code ${upstreamCode})`}${reason ? `: ${reason}` : ""}`;
  	return {
-@@ -563,6 +563,7 @@ function nativeTurnFailure(raw, description) {
+@@ -563,6 +563,7 @@
  			name,
  			data: {
  				message,
@@ -42,3 +42,68 @@ index a4f29c1..475de45 100644
  				...reportedStatus === void 0 ? {} : { statusCode: reportedStatus },
  				...upstreamCode === void 0 ? {} : { upstreamCode },
  				...transportCode === void 0 ? {} : { transportCode },
+@@ -1192,6 +1193,7 @@
+ 		this.control.controller.signal.removeEventListener("abort", this.onAbort);
+ 	}
+ 	async followEvents(eventBody, bridge, untilIdle = false) {
++		const questionTools = new Map();
+ 		let failure;
+ 		for await (const frame of streamSSEFrames(eventBody, { signal: this.streamController.signal })) {
+ 			if (!frame.data) continue;
+@@ -1203,10 +1205,23 @@
+ 			}
+ 			try {
+ 				const nativeEvent = record(parsed);
++				if (nativeEvent.type === "message.part.updated" && this.onInteraction) {
++					const part = record(record(nativeEvent.properties).part);
++					if (bridge.owns(part.sessionID) && (part.tool === "question" || part.tool === "plan_exit") && typeof part.messageID === "string" && typeof part.callID === "string") {
++						const key = JSON.stringify([part.sessionID, part.messageID, part.callID]);
++						const status = record(part.state).status;
++						if (status === "pending" || status === "running") questionTools.set(key, part.tool);
++						else questionTools.delete(key);
++					}
++				}
+ 				if (nativeEvent.type === "permission.asked" || nativeEvent.type === "question.asked") {
+ 					const ask = record(nativeEvent.properties);
+ 					if (bridge.owns(ask.sessionID)) {
+-						if (this.onInteraction) this.onInteraction(nativeEvent.type === "permission.asked" ? "permission" : "question", ask);
++						if (this.onInteraction) {
++							const ref = record(ask.tool);
++							const questionTool = ask.tool ? questionTools.get(JSON.stringify([ask.sessionID, ref.messageID, ref.callID])) : "question";
++							this.onInteraction(nativeEvent.type === "permission.asked" ? "permission" : "question", ask, questionTool);
++						}
+ 						else if (nativeEvent.type === "permission.asked") this.rejectNativeAsk(ask);
+ 					}
+ 				}
+@@ -1374,7 +1389,7 @@
+ 					state
+ 				});
+ 			}
+-		}, void 0, void 0, (kind, ask) => {
++		}, void 0, void 0, (kind, ask, questionTool) => {
+ 			const id = nonemptyString(ask.id);
+ 			if (!id) throw new Error("OpenCode interaction has no id");
+ 			const fields = (Array.isArray(ask.questions) ? ask.questions.map(record) : []).map((question, i) => ({
+@@ -1400,7 +1415,7 @@
+ 						toolName,
+ 						input: ask.patterns
+ 					} } : {},
+-					answerSpec: { fields }
++					...kind === "question" ? { answerSpec: { fields }, questions: ask.questions, questionTool } : {}
+ 				}
+ 			});
+ 		});
+@@ -1491,11 +1506,12 @@
+ 			if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value;
+ 			throw new Error("OpenCode question response is missing an answer");
+ 		}) };
+-		await requestWarmServer(this.server, `/${ask.kind}/${encodeURIComponent(id)}/${rejected ? "reject" : "reply"}`, {
++		const result = await requestWarmServer(this.server, `/${ask.kind}/${encodeURIComponent(id)}/${rejected ? "reject" : "reply"}`, {
+ 			method: "POST",
+ 			body,
+ 			timeoutMs: HTTP_CONTROL_TIMEOUT_MS
+ 		});
++		if (result !== true) throw new Error("OpenCode did not confirm the interaction response");
+ 		this.asks.delete(id);
+ 	}
+ 	async set(control, value) {

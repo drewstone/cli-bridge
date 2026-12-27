@@ -22,6 +22,7 @@ import {
   resolveAgentProfile,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
+import { materializedProfilePermissions } from './profile-permissions.js'
 import {
   codexMcpThreadConfig,
   materializeMcpServersForCodex,
@@ -125,6 +126,7 @@ function codexThread(readOnly: boolean, config?: Record<string, unknown>): Recor
 }
 
 export class CodexBackend implements NativeSessionBackend {
+  readonly profilePermissionRejection = materializedProfilePermissions('codex')
   readonly userHostConfiguration = true
   /** An isolated session's CODEX_HOME, with its thread store, is stateDir/sha256(session id) (`nativeHome`). */
   readonly nativeStatePerSession = 'isolated'

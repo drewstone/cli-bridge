@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { RetainedSessionError } from './types.js'
 import {
   snapshotAgentProfile,
   type AgentProfile,
@@ -270,6 +271,15 @@ export function snapshotRetainedAgentProfile(value: unknown): AgentProfile {
     }
   }
   return profile
+}
+
+export function storedRetainedAgentProfile(value: unknown): AgentProfile | undefined {
+  if (value === undefined) return undefined
+  try {
+    return snapshotRetainedAgentProfile(value)
+  } catch (error) {
+    throw new RetainedSessionError(error instanceof Error ? error.message : String(error), 409, 'unknown_session')
+  }
 }
 
 export function isBoundedJsonValue(value: unknown): boolean {

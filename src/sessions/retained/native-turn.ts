@@ -25,7 +25,7 @@ import {
   type StreamEvent,
   type ToolState,
 } from '@tangle-network/agent-interface'
-import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
+import { policyAllows, type InteractionPolicy, type NativeSession, type NativeTurnOptions } from '../../backends/types.js'
 import {
   piResponseIdentityDelta,
   type PiResponseIdentity,
@@ -59,7 +59,7 @@ export interface NativeTurnInput {
    * Who answers permission prompts. `unattended-allow` and `unattended-deny` make the Bridge
    * answer each one itself, so an unattended run gets what a one-shot turn already has.
    */
-  interactionPolicy: 'interactive' | 'unattended-deny' | 'unattended-allow'
+  interactionPolicy: InteractionPolicy
   /** Answer provider UI for the Bridge: what the turn did not admit is denied. */
   answerInteraction: (input: {
     run: Run
@@ -92,7 +92,7 @@ export async function* canonicalTurn(input: NativeTurnInput): AsyncIterable<{ ev
     : native instanceof LiveNativeSession ? native.wire === 'opencode-http' ? opencodeStep(input, native, deferAnswer)
       : liveStep(input, native, deferAnswer) : null
   try {
-    for await (const raw of native.turn(prompt, run.signal, input.toolChoice, input.turnOptions)) {
+    for await (const raw of native.turn(prompt, run.signal, input.toolChoice, { ...input.turnOptions, interactionPolicy: input.interactionPolicy })) {
       const event = recordValue(raw)
       if (!event) {
         yield { event: { type: 'raw', backend: backendName, event: raw } }
@@ -131,7 +131,7 @@ function admitInteraction(
   const byPolicy = input.interactionPolicy !== 'interactive'
   const requested = (input.interactions as Readonly<Record<string, boolean | undefined>>)[kind] === true
   if (byPolicy || !requested) {
-    const decision = byPolicy && input.interactionPolicy === 'unattended-allow' && kind !== 'question' ? 'allow' : 'deny'
+    const decision = policyAllows(input.interactionPolicy, kind) ? 'allow' : 'deny'
     deferAnswer(new Promise<void>((resolve, reject) => {
       setImmediate(() => {
         void input.answerInteraction({

@@ -50,6 +50,7 @@ const HARNESS = 'sandbox'
 const PREFIX = `${HARNESS}/`
 
 export class SandboxBackend implements Backend {
+  profilePermissionRejection(): undefined { return undefined }
   readonly name = HARNESS
   readonly defaultExecutionTimeoutMs: number
 

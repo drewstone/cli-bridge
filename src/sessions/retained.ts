@@ -15,6 +15,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { Backend, NativeRunnerCommand, NativeSession, NativeSessionBackend, NativeSessionControl } from '../backends/types.js'
 import type { BackendRegistry } from '../backends/registry.js'
+import { assertProfilePermissions } from '../backends/profile-permissions.js'
 import { boundedProbe, resolveRetainedHealthProbeTimeoutMs } from '../backends/health.js'
 import {
   type RetainedSessionRecord,
@@ -40,6 +41,7 @@ import {
   parseSafeRetainedRuntimeAttachments,
   parseSafePublicRecord,
   snapshotRetainedAgentProfile,
+  storedRetainedAgentProfile,
 } from './retained/contract.js'
 import { RetainedControl } from './retained/control.js'
 import { RetainedEvents } from './retained/events.js'
@@ -248,6 +250,7 @@ export class RetainedSessionService {
       healthProbeTimeoutMs: this.healthProbeTimeoutMs,
       signal,
     })
+    assertProfilePermissions(backend, profile, providerOptions?.nativeSessionId === undefined ? 'retained' : 'resume')
     if (providerOptions?.outputSchema !== undefined) {
       if (!agentOutputSchema.safeParse(providerOptions.outputSchema).success) {
         throw new RetainedSessionError(
@@ -484,6 +487,8 @@ export class RetainedSessionService {
     return await this.withIdleRunner(id, 'fork', async (record, session) => {
       if (!session.fork) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot fork its runner's session`, 501, 'capability_denied')
       if (this.store.getRetained(forkId)) throw new RetainedSessionError(`retained session ${JSON.stringify(forkId)} already exists`, 409, 'session_identity_conflict')
+      const backend = this.registry.byName(record.backend) ?? { name: record.backend }
+      assertProfilePermissions(backend, storedRetainedAgentProfile(record.metadata.agent_profile), 'resume')
       const { nativeSessionId } = await session.fork()
       let created: RetainedSessionRecord
       try {

@@ -18,6 +18,7 @@ import {
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
 import type { BackendRegistry } from '../../backends/registry.js'
+import { assertProfilePermissions } from '../../backends/profile-permissions.js'
 import type { Backend, ChatRequest, NativeSession } from '../../backends/types.js'
 import { RunAdmissionClosedError, RunIdentityConflictError, type Run, type RunRegistry } from '../../runs/registry.js'
 import { resolveHostAcquireDeadlineMs } from '../../executors/host.js'
@@ -43,7 +44,7 @@ import {
   parseSafeRetainedEnv,
   retainedExecutionSchema,
   retainedPublicRecordSchema,
-  snapshotRetainedAgentProfile,
+  storedRetainedAgentProfile,
   takeRuntimeCoordinationBearer,
   type RetainedExecution,
 } from './contract.js'
@@ -240,7 +241,7 @@ export class RetainedTurnRunner {
       if (!backend?.textOnlyTurnRejection || !isNativeBackend(backend)) {
         throw new RetainedSessionError('the selected native backend cannot enforce a text-only turn', 400, 'capability_denied')
       }
-      const refusal = backend.textOnlyTurnRejection(config.profile as AgentProfile | undefined)
+      const refusal = backend.textOnlyTurnRejection(config.profile)
       if (refusal) throw new RetainedSessionError(refusal, 400, 'capability_denied')
     }
     const runId = input.run_id!
@@ -264,7 +265,7 @@ export class RetainedTurnRunner {
             runId,
             executionId,
             model: retained.model,
-            profile: config.profile as AgentProfile | undefined,
+            profile: config.profile,
             ...(retained.cwd ? { cwd: retained.cwd } : {}),
             // A sandbox execution was refused above; retained turns run on the host.
             executionKind: 'host',
@@ -347,6 +348,8 @@ export class RetainedTurnRunner {
       )
     }
     const existingNative = existingControl?.session ?? null
+    assertProfilePermissions(backend, config.profile,
+      retained.internalId && !existingNative ? 'resume' : 'retained')
     // The session's runner ended, but a command it had started can outlive it, as on a host that is out of memory.
     const leftSomething = reopening && activeRun ? await activeRun.lostRunnerLeftSomething().catch((cause) => {
       console.error(`[cli-bridge] no new runner starts for retained session ${JSON.stringify(id)}:`, cause)
@@ -555,6 +558,7 @@ export class RetainedTurnRunner {
           const release = run.reserveNativeControlAttachment()
           try {
             const nativeSessionId = dead.providerSessionId()
+            assertProfilePermissions(backend, request.agent_profile, 'resume')
             await this.admitSubscription?.(request, backend.name, run.signal)
             runner = await startRunner({ ...this.state.require(id), internalId: nativeSessionId })
             // Losing the runner marked the session unknown; a close or another run in between wins.
@@ -709,7 +713,7 @@ export class RetainedTurnRunner {
       ...(config.runtimeCoordinationBearer ? { runtimeCoordinationBearer: config.runtimeCoordinationBearer } : {}),
       ...(config.context ? { context: config.context } : {}),
       ...(config.providerOptions ? { providerOptions: config.providerOptions } : {}),
-      ...(config.profile !== undefined ? { agent_profile: config.profile as ChatRequest['agent_profile'] } : {}),
+      ...(config.profile !== undefined ? { agent_profile: config.profile } : {}),
       ...(config.mcp ? { mcp: config.mcp as ChatRequest['mcp'] } : {}),
       ...(config.runtimeAttachments
         ? { runtime_attachments: { mcp: config.runtimeAttachments } as ChatRequest['runtime_attachments'] }
@@ -720,7 +724,6 @@ export class RetainedTurnRunner {
   }
 
   private requestConfig(record: RetainedSessionRecord, input: RetainedTurnInput): RetainedRequestConfig {
-    let profile = record.metadata.agent_profile
     let mcp = record.metadata.mcp
     if (record.metadata.mcp !== undefined) {
       try {
@@ -733,17 +736,7 @@ export class RetainedTurnRunner {
         )
       }
     }
-    if (record.metadata.agent_profile !== undefined) {
-      try {
-        profile = snapshotRetainedAgentProfile(record.metadata.agent_profile)
-      } catch (error) {
-        throw new RetainedSessionError(
-          error instanceof Error ? error.message : String(error),
-          409,
-          'unknown_session',
-        )
-      }
-    }
+    const profile = storedRetainedAgentProfile(record.metadata.agent_profile)
     // Attachments matter at native spawn only; like env, a turn value wins
     // over the persisted create value for the spawn this turn may trigger.
     let runtimeAttachments: Record<string, unknown> | undefined
@@ -849,7 +842,7 @@ interface RetainedRequestConfig {
   runtimeCoordinationBearer?: string
   context?: Record<string, unknown>
   providerOptions?: Record<string, unknown>
-  profile?: unknown
+  profile?: AgentProfile
   mcp?: Record<string, unknown>
   /** Runtime-owned MCP attachments; excluded from every identity digest. */
   runtimeAttachments?: Record<string, unknown>

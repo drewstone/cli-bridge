@@ -25,7 +25,7 @@ import { USAGE_ROWS, UsageDecodeError, decodeUsage, usageState, type UsageRow, t
 import { connectAcp, type AcpConnection, type AcpMcpServer, type AcpSession } from '@tangle-network/sdk-cli-runner/wire/acp'
 import { claudeStreamDriver } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import { codexAppServerDriver } from '@tangle-network/sdk-cli-runner/wire/codex-app-server'
-import { droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-jsonrpc'
+import { DROID_SETTINGS_METHOD, droidJsonRpcDriver } from '@tangle-network/sdk-cli-runner/wire/droid-jsonrpc'
 import { exoServeDriver } from '@tangle-network/sdk-cli-runner/wire/exo-serve'
 import { opencodeHttpDriver } from '@tangle-network/sdk-cli-runner/wire/opencode-http'
 import { piRpcDriver } from '@tangle-network/sdk-cli-runner/wire/pi-rpc'
@@ -41,6 +41,7 @@ import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.
 import { ClaudeChildTasks, type ChildTaskUpdate } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
 import { PLAN_ANSWER_SPEC, planDecision } from './claude-interactions.js'
+import { opencodeWireAnswer, opencodeWireForm } from './opencode-interactions.js'
 import { CODEX_IMPLEMENT_PLAN, codexQuestionAnswers, codexQuestionForm } from './codex-interactions.js'
 
 /** One agent's ACP launch, in the registry's shape. */
@@ -263,6 +264,8 @@ export interface OpenNativeSessionOptions {
   mcpServers: ReadonlyArray<Record<string, unknown>>
   /** The first turn's resolved controls, for a wire that takes its settings when its session opens (Droid). */
   calls?: SessionStart['calls']
+  /** Keep Droid's autonomy off while the retained session's policy or caller answers each interaction. */
+  droidCallerInteractions?: boolean
   /** An agent session id to continue; null opens a new one. */
   resumeSessionId: string | null
   /** The one turn `resumeSessionId` had was stopped, so an ACP agent that never saved it is given a new session. */
@@ -280,6 +283,7 @@ export interface OpenNativeSessionOptions {
   http?: { baseUrl: string; authorization?: string; socketPath?: string }
   /** Native permission rules a new session is created with, on a wire that fixes them then (OpenCode). */
   permission?: readonly PermissionRule[]
+  verifyOpenCodePolicy?: (sessionId: string, signal: AbortSignal) => Promise<void>
   /**
    * The turn control that runs a `toolChoice: 'none'` turn with no tools (OpenCode's text-only agent), or the
    * reason the launch cannot; without it the wire has no such turn and the choice is not applied.
@@ -439,10 +443,12 @@ export class LiveNativeSession implements NativeSession {
     const { name, cwd, mcpServers, resumeSessionId, setup, requestTimeoutMs } = this.options
     const opened: SessionStart = resumeSessionId ? { mode: this.options.fork ? 'fork' : 'resume', cwd, nativeSessionId: resumeSessionId }
       : { mode: 'new', cwd, ...(this.options.permission ? { permission: this.options.permission } : {}) }
+    const calls = [...(this.options.calls ?? [])]
+    if (this.options.droidCallerInteractions) calls.push({ method: DROID_SETTINGS_METHOD, params: { control: 'autonomy', value: 'off' } })
     const start: SessionStart = this.launch.kind === 'acp' ? opened : {
       ...opened,
       ...(mcpServers.length > 0 ? { mcpServers: mcpServers as unknown as NonNullable<SessionStart['mcpServers']> } : {}),
-      ...(this.options.calls?.length ? { calls: this.options.calls } : {}),
+      ...(calls.length ? { calls } : {}),
     }
     // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
     const session = (resumed: boolean) => ({ meta: resumed && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] })
@@ -519,8 +525,23 @@ export class LiveNativeSession implements NativeSession {
     const textOnly = toolChoice === 'none' ? this.options.toolChoiceNone : undefined
     if (textOnly instanceof BackendError) throw textOnly
     const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
+    if (this.options.droidCallerInteractions) {
+      turnControls.push(
+        { method: DROID_SETTINGS_METHOD, params: { control: 'autonomy', value: 'off' } },
+        { method: DROID_SETTINGS_METHOD, params: { control: `permissionMode.${options?.permissionMode ?? 'default'}` } },
+      )
+    }
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
+    if (this.options.verifyOpenCodePolicy && toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow') {
+      try {
+        await this.options.verifyOpenCodePolicy(live.nativeSessionId, signal)
+        signal.throwIfAborted()
+      } catch (error) {
+        this.turnState = null
+        throw error
+      }
+    }
     if (this.launch.kind === 'claude-stream') {
       try {
         await this.enterClaudeMode(live, options?.permissionMode)
@@ -676,6 +697,11 @@ export class LiveNativeSession implements NativeSession {
   private dialog(event: WireEvent): WireEvent {
     if (event.kind !== 'interaction' || (event.ask !== 'question' && event.ask !== 'plan')) return event
     const payload = (event.payload !== null && typeof event.payload === 'object' ? event.payload : {}) as Record<string, unknown>
+    if (event.ask === 'question' && this.launch.kind === 'opencode-http') {
+      const form = opencodeWireForm(payload)
+      this.dialogs.set(event.id, { ask: form?.kind === 'plan' ? 'plan' : 'question', payload })
+      return form ? { ...event, ask: form.kind === 'plan' ? 'plan' : 'question', payload: form } : { ...event, payload: {} }
+    }
     this.dialogs.set(event.id, { ask: event.ask, payload })
     if (event.ask === 'plan') return { ...event, payload: { ...payload, answerSpec: PLAN_ANSWER_SPEC } }
     const form = this.launch.kind === 'codex-app-server' ? codexQuestionForm(payload) : null
@@ -805,6 +831,12 @@ export class LiveNativeSession implements NativeSession {
       return
     }
     const asked = this.dialogs.get(id)
+    if (asked && this.launch.kind === 'opencode-http') {
+      const data = opencodeWireAnswer(asked.payload, response)
+      await live.respond(id, data ? { id, outcome: 'accepted', data } : { id, outcome: 'cancelled' })
+      if (this.dialogs.get(id) === asked) this.dialogs.delete(id)
+      return
+    }
     this.dialogs.delete(id)
     if (asked?.ask === 'plan' && this.decidePlan) return this.decidePlan(response)
     const feedback = typeof response.feedback === 'string' ? response.feedback : undefined

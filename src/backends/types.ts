@@ -27,6 +27,7 @@ import type {
   AgentProfile,
   AgentProfileMcpServer,
   ContextTransferRequest,
+  InteractionRequest,
   NativeContextBoundaryProof,
   ReasoningEffort,
   RequestedInteractions,
@@ -697,6 +698,8 @@ export interface BackendHealth {
   version?: string
 }
 
+export type ProfilePermissionPath = 'retained' | 'chat' | 'context-transfer' | 'resume'
+
 export interface Backend {
   readonly name: string
   /** Operator-selected fallback used only when `execution.timeoutMs` is absent. Zero/absent means no deadline. */
@@ -709,6 +712,7 @@ export interface Backend {
   readonly toolCallSpans?: boolean
   /** Both retained turns and ordinary completions enforce a no-tools request. */
   textOnlyTurnRejection?(profile?: AgentProfile | null): string | undefined
+  profilePermissionRejection?(profile: AgentProfile, path: ProfilePermissionPath): string | undefined
   /**
    * The stream yields provider_models when the provider reports serving a different model than requested.
    * Served as `modelReroutes` on `/v1/capabilities` only when the caller asks with `?include=modelReroutes`:
@@ -844,8 +848,16 @@ export interface NativeRunnerCommand {
   source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
 }
 
+/** Who answers the native runner's prompts during this retained turn. */
+export type InteractionPolicy = 'interactive' | 'unattended-deny' | 'unattended-allow'
+
+export function policyAllows(policy: InteractionPolicy, kind: InteractionRequest['kind']): boolean {
+  return policy === 'unattended-allow' && kind !== 'question'
+}
+
 /** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
 export interface NativeTurnOptions {
+  interactionPolicy?: InteractionPolicy
   /** Image files, handed to the runner as its own image input instead of a path the model must open. */
   images?: readonly { path: string; mediaType: string }[]
   /** `plan`: the runner plans and asks before it changes anything. Absent or `default`: an ordinary turn. */
