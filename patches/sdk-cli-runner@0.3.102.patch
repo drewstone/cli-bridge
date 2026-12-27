@@ -107,3 +107,163 @@ index a4f29c1..efd9cf6 100644
  		this.asks.delete(id);
  	}
  	async set(control, value) {
+diff --git a/dist/wire/exo-serve.mjs b/dist/wire/exo-serve.mjs
+--- a/dist/wire/exo-serve.mjs
++++ b/dist/wire/exo-serve.mjs
+@@ -97,8 +97,6 @@
+ 	running;
+ 	/** Each open approval, by its id: the turn that asked it and that turn's session. */
+ 	approvals = /* @__PURE__ */ new Map();
+-	/** Each submitted turn's Exo session id, which an approval answer names. */
+-	turnSessions = /* @__PURE__ */ new Map();
+ 	constructor(transport, start) {
+ 		this.transport = transport;
+ 		this.start = start;
+@@ -154,7 +152,9 @@
+ 			cancelled: false,
+ 			failures: /* @__PURE__ */ new Map(),
+ 			streamedText: false,
+-			streamedReasoning: false
++			streamedReasoning: false,
++			pendingTools: /* @__PURE__ */ new Set(),
++			hasOutput: false
+ 		};
+ 		this.running = running;
+ 		const onAbort = () => {
+@@ -207,14 +207,14 @@
+ 	}
+ 	async respond(interactionId, reply) {
+ 		const asked = this.approvals.get(interactionId);
+-		if (!asked) throw new UnsupportedOnWire("permission", "no-drivable-surface", `exo asked no approval ${interactionId} on this thread`);
++		if (!asked || !this.running || this.running.current !== asked.turnId || this.running.currentEnded) throw new UnsupportedOnWire("permission", "no-drivable-surface", `exo asked no approval ${interactionId} on this thread`);
+ 		await this.call("POST", `${this.threadPath()}/turn/${asked.turnId}/approval-response`, {
+ 			session_id: asked.sessionId,
+ 			approval_id: interactionId,
+-			approved: reply.outcome === "accepted",
++			approved: reply.outcome === "accepted" && reply.data?.grant === "allow_once",
+ 			allow_for_tool: false
+ 		});
+-		this.approvals.delete(interactionId);
++		if (this.approvals.get(interactionId) === asked) this.approvals.delete(interactionId);
+ 	}
+ 	async set(control) {
+ 		throw new UnsupportedOnWire(control === "model" ? "model-select" : control === "effort" ? "effort" : "permission-modes", "no-drivable-surface", `exo fixes the ${control} in the agent definition its service runs: the caller re-opens the session`);
+@@ -270,15 +270,21 @@
+ 		const turnId = str(turn?.id);
+ 		if (!turnId || !EXO_ID.test(turnId)) throw new Error("exo accepted a turn without a usable id");
+ 		const sessionId = str(turn?.session_id);
+-		if (sessionId) this.turnSessions.set(turnId, sessionId);
+-		return turnId;
++		if (!sessionId || !EXO_ID.test(sessionId)) throw new Error("exo accepted a turn without a usable session id");
++		return { turnId, sessionId };
+ 	}
+ 	/** The submitted turn now carries the prompt; a steer's supersedes the one before it. */
+-	adopt(running, turnId, steer) {
++	adopt(running, { turnId, sessionId }, steer) {
+ 		if (this.running !== running) return;
+ 		if (steer && running.current) running.superseded.add(running.current);
+ 		running.current = turnId;
++		running.sessionId = sessionId;
+ 		running.currentEnded = false;
++		running.hasOutput = false;
++		running.streamedText = false;
++		running.streamedReasoning = false;
++		running.pendingTools.clear();
++		this.approvals.clear();
+ 		if (running.cancelled) this.call("POST", `${this.threadPath()}/turn/${turnId}/cancel`, {}).catch(() => {});
+ 		for (const event of running.early.splice(0)) this.observe(event);
+ 		this.submitted(running);
+@@ -293,7 +299,11 @@
+ 	finish(running) {
+ 		if (this.running !== running) return;
+ 		this.running = void 0;
+-		const failure = running.failures.get(running.current ?? "") ?? running.failures.get("");
++		const failure = running.failures.get(running.current ?? "") ?? running.failures.get("")
++			?? (this.approvals.size ? "the turn ended before its tool approval was answered" : void 0)
++			?? (running.pendingTools.size ? "the turn ended before Exo reported the tool result" : void 0)
++			?? (!running.hasOutput ? "the turn ended without an assistant message or tool result" : void 0);
++		this.approvals.clear();
+ 		running.events.push(running.cancelled ? {
+ 			kind: "stop",
+ 			reason: "cancelled"
+@@ -323,6 +333,11 @@
+ 			if (type === "tool_requested" || type === "tool_result") this.emit(running, data, turnId);
+ 			return;
+ 		}
++		if (event.session_id !== running.sessionId) {
++			this.transport.kill("SIGTERM");
++			this.ended("exo sent an event for the active turn without its matching session id");
++			return;
++		}
+ 		if (type === "error" && !running.failures.has(turnId)) running.failures.set(turnId, (str(data.message) ?? "exo error").slice(0, 500));
+ 		if (type === "turn_ended") {
+ 			if (running.posting > 0) running.currentEnded = true;
+@@ -333,7 +348,19 @@
+ 	}
+ 	/** The wire events of one Exo event of the prompt. */
+ 	emit(running, data, turnId) {
+-		const push = (event) => running.events.push(event);
++		const push = (event) => {
++			if (turnId === running.current) {
++				if (event.kind === "text" || event.kind === "reasoning") running.hasOutput = true;
++				if (event.kind === "tool") {
++					if (event.phase === "start") running.pendingTools.add(event.id);
++					if (event.phase === "result") {
++						running.pendingTools.delete(event.id);
++						running.hasOutput = true;
++					}
++				}
++			}
++			running.events.push(event);
++		};
+ 		switch (str(data.type)) {
+ 			case "lingua_stream_chunk": {
+ 				const chunk = record(data.chunk);
+@@ -370,6 +397,7 @@
+ 					}] : Array.isArray(entry.content) ? entry.content : [];
+ 					for (const part of parts) {
+ 						const item = record(part);
++						if (item?.type === "tool_call" && typeof item.tool_call_id === "string") running.pendingTools.add(item.tool_call_id);
+ 						const text = str(item?.text);
+ 						if (!text) continue;
+ 						if (item?.type === "text" && !running.streamedText) push({
+@@ -426,17 +454,26 @@
+ 				return;
+ 			}
+ 			case "custom": {
+-				if (data.event_type !== APPROVAL_REQUESTED) return;
+ 				const payload = record(data.payload);
+ 				const approvalId = str(payload?.approval_id);
+-				const sessionId = this.turnSessions.get(turnId);
+-				if (!approvalId || !sessionId) return;
++				if (data.event_type === "agent_runtime.approval_response") {
++					if (approvalId && typeof payload.approved === "boolean") this.approvals.delete(approvalId);
++					return;
++				}
++				if (data.event_type !== APPROVAL_REQUESTED) return;
++				const request = record(payload?.request);
++				const toolName = str(request?.function_name);
++				if (!approvalId || !toolName) {
++					this.transport.kill("SIGTERM");
++					this.ended("exo requested a tool approval without a usable id or tool name");
++					return;
++				}
++				if (this.approvals.has(approvalId)) return;
++				const sessionId = running.sessionId;
+ 				this.approvals.set(approvalId, {
+ 					turnId,
+ 					sessionId
+ 				});
+-				const request = record(payload?.request);
+-				const toolName = str(request?.function_name) ?? "tool";
+ 				push({
+ 					kind: "interaction",
+ 					id: approvalId,
+@@ -449,7 +486,6 @@
+ 							toolName,
+ 							...request?.arguments === void 0 ? {} : { input: request.arguments }
+ 						},
+-						answerSpec: { fields: [] },
+ 						allowedOutcomes: ["accepted", "declined"]
+ 					}
+ 				});

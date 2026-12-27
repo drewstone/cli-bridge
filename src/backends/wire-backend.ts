@@ -182,7 +182,7 @@ function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined
  * refused, since a one-shot turn has no one to answer it. The session is closed when the turn ends.
  */
 export async function* liveChat(native: LiveNativeSession, prompt: string, signal: AbortSignal, name: string, wire: string,
-  turn?: { options?: NativeTurnOptions; inspect?: (event: WireEvent) => void; unattendedPermission?: boolean }): AsyncIterable<ChatDelta> {
+  turn?: { options?: NativeTurnOptions; inspect?: (event: WireEvent) => void; project?: (event: WireEvent) => ChatDelta | undefined; unattendedPermission?: boolean }): AsyncIterable<ChatDelta> {
   try {
     const id = native.providerSessionId()
     if (id) yield { internal_session_id: id }
@@ -191,7 +191,8 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
       if (record.type === LIVE_WIRE_EVENT) {
         const event = record.event as WireEvent
         turn?.inspect?.(event)
-        // Reasoning, plans and tool calls stay off the OpenAI content stream.
+        const projected = turn?.project?.(event)
+        if (projected) yield projected
         if (event.kind === 'text' && event.delta) yield { content: event.delta }
         else if (event.kind === 'interaction') {
           // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.

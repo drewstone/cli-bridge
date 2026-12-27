@@ -8,8 +8,8 @@
  * outside a session gets a root of its own, removed after it. The root holds the agent definition the
  * service runs (`exo/agent.md`, the row's `{privateRoot}/exo/agent.md`): its model (`exo/<model>` or `EXO_MODEL`), the route `EXO_MODEL_BASE_URL`, a
  * vault credential holding `EXO_MODEL_API_KEY` for the process's life, and the turn's MCP servers by URL.
- * Exo takes MCP servers by URL only, so the Bridge serves stdio servers by URL (mcp-url-relay.ts) and lets
- * each one's tools run without asking (`permission_policy: always_allow`). A session's relay URLs are
+ * Exo takes MCP servers by URL only, so the Bridge serves stdio servers by URL (mcp-url-relay.ts) and asks
+ * on retained turns; an ordinary chat keeps its mounted tools' one-shot policy. A session's relay URLs are
  * derived from its id, so they stay the same for a later process: Exo refuses a thread whose MCP
  * destinations changed.
  */
@@ -22,6 +22,7 @@ import { promisify } from 'node:util'
 import type { ChildProcess } from 'node:child_process'
 import type { AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { WireEvent } from '@tangle-network/sdk-cli-runner/wire/types'
 import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
 import type { BackendHealth, ChatDelta, ChatRequest, NativeSession, NativeSessionBackend } from './types.js'
 import { BackendError } from './types.js'
@@ -92,6 +93,7 @@ export interface ExoBackendOptions {
 
 export class ExoBackend implements NativeSessionBackend {
   readonly name = 'exo'
+  readonly toolCallSpans = true
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
   private readonly spawner: Spawner
@@ -110,9 +112,7 @@ export class ExoBackend implements NativeSessionBackend {
   }
 
   nativeCapabilities(): AgentEnvironmentCapabilities {
-    // Exo runs its tools without asking (its row's permission cell is unproven, and its wire is not ACP's), so it
-    // offers no interactions, as before it moved onto the shared driver.
-    return acpNativeCapabilities(this.name, {}, EXO_ROW, [])
+    return acpNativeCapabilities(this.name, {}, EXO_ROW, ['permission'])
   }
 
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
@@ -120,7 +120,7 @@ export class ExoBackend implements NativeSessionBackend {
     resolvePromptMessages(req, session, this.name)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    return await this.open(req, session, signal, signal)
+    return await this.open(req, session, true, signal)
   }
 
   /** One turn on its own process, continuing the Bridge session's thread when it has one. */
@@ -136,11 +136,24 @@ export class ExoBackend implements NativeSessionBackend {
     // The run's cancel reaches the session, which cancels Exo's turn before stopping it; the spawner would only kill it.
     // The service holds the root's lock until it exits; closing the session stops it before the turn ends, so the
     // session's next turn starts a service on the same root.
-    yield* liveChat(await this.open(req, session, signal), prompt, signal, this.name, EXO_LAUNCH.kind)
+    const tools = new Map<string, string>()
+    const project = (event: WireEvent): ChatDelta | undefined => {
+      if (event.kind === 'reasoning') return { reasoning: event.delta }
+      if (event.kind !== 'tool') return
+      if (event.phase === 'start') {
+        tools.set(event.id, event.name)
+        return { tool_calls: [{ id: event.id, name: event.name, arguments: JSON.stringify(event.input ?? {}) }] }
+      }
+      const name = tools.get(event.id)
+      if (event.phase !== 'result' || !name) return
+      tools.delete(event.id)
+      const output = typeof event.output === 'string' ? event.output : JSON.stringify(event.output ?? null)
+      return { tool_results: [{ id: event.id, name, ...(event.isError ? { status: 'error', error: output } : { status: 'completed', output }) }] }
+    }
+    yield* liveChat(await this.open(req, session, false, signal), prompt, signal, this.name, EXO_LAUNCH.kind, { project })
   }
 
-  /** `stopOn` ends the process with that signal; without it the session's own abort does. */
-  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<LiveNativeSession> {
+  private async open(req: ChatRequest, session: SessionRecord | null, retained: boolean, signal?: AbortSignal): Promise<LiveNativeSession> {
     const model = this.modelOf(req.model) ?? process.env.EXO_MODEL
     const baseUrl = process.env.EXO_MODEL_BASE_URL
     if (!model || !baseUrl || !process.env[EXO_KEY_ENV]) {
@@ -176,13 +189,14 @@ export class ExoBackend implements NativeSessionBackend {
       // JSON strings are YAML scalars, so no value can break the front matter.
       await writeFile(file, [
         '---', 'harness: basic', 'model:', `  name: ${JSON.stringify(model)}`, `  base_url: ${JSON.stringify(baseUrl)}`, `  credential: ${credential}`,
+        ...(retained ? ['permission_policy:', '  type: always_ask'] : []),
         ...(served ? ['mcp_servers:', ...Object.entries(served.urls).flatMap(([name, url]) => [
-          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', '      type: always_allow'])] : []),
+          '  - type: url', `    name: ${JSON.stringify(name)}`, `    url: ${JSON.stringify(url)}`, '    permission_policy:', `      type: ${retained ? 'always_ask' : 'always_allow'}`])] : []),
         '---', '', 'You are a coding agent working in this directory.', '',
       ].join('\n'), { mode: 0o600 })
       const args = EXO_LAUNCH.args.map((arg) => arg.replaceAll('{privateRoot}', () => root))
       spawned = await this.spawner(this.opts.bin, args, {
-        ...(stopOn ? { signal: stopOn } : {}), stdio: ['ignore', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: EXO_ENV_KEYS,
+        ...(retained && signal ? { signal } : {}), stdio: ['ignore', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: EXO_ENV_KEYS,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),

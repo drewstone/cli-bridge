@@ -32,5 +32,6 @@ overrides:
 # The opencode-http part is not in 0.3.164: the provider's own words when OpenCode records its error as JSON, from
 # agent-container's fix/opencode-provider-reason. The Bridge also uses the native question fields and tool
 # identity for retained question and plan dialogs, and waits for OpenCode to acknowledge each answer.
+# The Exo driver binds approval replies to the native turn and reports incomplete turns to the Bridge.
 patchedDependencies:
   '@tangle-network/sdk-cli-runner@0.3.102': patches/sdk-cli-runner@0.3.102.patch
