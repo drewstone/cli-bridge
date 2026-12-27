@@ -1,6 +1,7 @@
 import {
   chmodSync,
   closeSync,
+  copyFileSync,
   constants as fsConstants,
   existsSync,
   fchmodSync,
@@ -15,6 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type {
@@ -851,6 +853,9 @@ export function materializeMcpServersForOpencode(
   specs: Record<string, McpServerSpec> | null,
   callerPermissions?: Record<string, unknown> | null,
   profileTools?: Record<string, boolean> | null,
+  reviewTools = false,
+  deniedTools: readonly string[] = [],
+  usePermissionPlugin = reviewTools,
 ): MaterializedMcpConfig {
   const opencodeMcp: Record<string,
     | { type: 'local'; command: string[]; environment?: Record<string, string>; enabled?: boolean; timeout?: number }
@@ -893,6 +898,12 @@ export function materializeMcpServersForOpencode(
     plan_exit: 'allow',
     question: 'allow',
   }
+  if (reviewTools) {
+    headlessPermission.bash = 'ask'
+    headlessPermission.edit = 'ask'
+    headlessPermission.write = 'ask'
+    headlessPermission.task = 'ask'
+  }
   // The caller's agent_profile.permissions override the headless defaults —
   // an explicit `deny` is load-bearing (the search benchmark's no-web arm
   // sets webfetch:'deny' to remove native web). Without this, the hardcoded
@@ -901,7 +912,7 @@ export function materializeMcpServersForOpencode(
   if (callerPermissions && typeof callerPermissions === 'object') {
     for (const [key, value] of Object.entries(callerPermissions)) {
       if (value === 'allow' || value === 'ask' || value === 'deny') {
-        headlessPermission[key] = value
+        if (!reviewTools || headlessPermission[key] !== 'ask' || value !== 'allow') headlessPermission[key] = value
       }
     }
   }
@@ -921,7 +932,15 @@ export function materializeMcpServersForOpencode(
     try { root.cleanup() } catch { /* The startup reaper retries the registered root. */ }
   }
   try {
+    const pluginPath = join(root.path, 'permission-modes.mjs')
+    if (usePermissionPlugin) {
+      copyFileSync(new URL('./opencode-permission-plugin.mjs', import.meta.url), pluginPath)
+      copyFileSync(new URL('./opencode-policy-config.mjs', import.meta.url), join(root.path, 'opencode-policy-config.mjs'))
+      copyFileSync(new URL('./opencode-tool-selector.mjs', import.meta.url), join(root.path, 'opencode-tool-selector.mjs'))
+      writePrivateJson(root.path, 'denied-tools.json', deniedTools)
+    }
     const configPath = writePrivateJson(root.path, 'opencode.json', {
+      ...(usePermissionPlugin && { plugin: [pathToFileURL(pluginPath).href] }),
       $schema: 'https://opencode.ai/config.json',
       permission: headlessPermission,
       mcp: opencodeMcp,

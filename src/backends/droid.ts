@@ -24,6 +24,8 @@ import { versionHealth } from './health.js'
 import { flattenMessages } from './content.js'
 import { resolvePromptMessages } from './profile-prompt.js'
 import { resolveMcpServers } from './profile-mcp.js'
+import { resolveAgentProfile } from './profile-support.js'
+import { assertProfilePermissions } from './profile-permissions.js'
 
 /** Bound on every session request; a turn itself has none. */
 const REQUEST_TIMEOUT_CAP_MS = 60_000
@@ -41,6 +43,7 @@ export class DroidBackend implements NativeSessionBackend {
   readonly name = 'factory-droids'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
+  readonly nativePlanMode = true
   private readonly alias = 'droid'
   private readonly spawner: Spawner
 
@@ -66,12 +69,15 @@ export class DroidBackend implements NativeSessionBackend {
     resolvePromptMessages(req, session, this.name)
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    return await this.open(req, session, signal, signal)
+    return await this.open(req, session, true, signal)
   }
 
   /** One turn on its own process, continuing the Bridge session's Droid session when it has one. */
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     assertModeSupported(this.name, req.mode ?? 'byob', ['byob'])
+    if (req.interaction_policy || Object.keys(req.interactions ?? {}).length > 0) {
+      throw new BackendError('factory-droids needs a retained session for the requested interaction policy', 'capability_denied')
+    }
     if ((req.env && Object.keys(req.env).length > 0) || req.effort || req.temperature !== undefined || req.max_tokens !== undefined
       || req.messages.some((message) => typeof message.content !== 'string' && message.content !== null)) {
       throw new BackendError(`${this.name} takes text turns, native resume and MCP; `
@@ -80,7 +86,7 @@ export class DroidBackend implements NativeSessionBackend {
     const prompt = flattenMessages(resolvePromptMessages(req, session, this.name))
     signal.throwIfAborted()
     // The run's cancel reaches the session, which interrupts Droid before stopping it; the spawner would only kill it.
-    const native = await this.open(req, session, signal)
+    const native = await this.open(req, session, false, signal)
     try {
       yield { internal_session_id: native.providerSessionId()! }
       let text = '', message: unknown, usage: DroidUsage = {}, failure: string | null = null
@@ -117,13 +123,15 @@ export class DroidBackend implements NativeSessionBackend {
     return null
   }
 
-  /** `stopOn` ends the process with that signal; without it the session's own abort does. */
-  private async open(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, stopOn?: AbortSignal): Promise<DroidNativeSession> {
+  /** A retained process lets the caller answer each turn. A one-shot chat owns its unattended process. */
+  private async open(req: ChatRequest, session: SessionRecord | null, retained: boolean, signal?: AbortSignal): Promise<DroidNativeSession> {
+    assertProfilePermissions(this, resolveAgentProfile(req, session), retained ? 'retained' : 'chat')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? process.cwd())!
     const mcpServers = droidMcpServers(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
     const spawned = await this.spawner(this.opts.bin,
-      ['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc', '--skip-permissions-unsafe', '--cwd', cwd], {
-        ...(stopOn ? { signal: stopOn } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env: process.env, envPassthroughKeys: ['FACTORY_HOME_OVERRIDE'],
+      ['exec', '--input-format', 'stream-jsonrpc', '--output-format', 'stream-jsonrpc',
+        ...(retained ? [] : ['--skip-permissions-unsafe']), '--cwd', cwd], {
+        ...(retained && signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env: process.env, envPassthroughKeys: ['FACTORY_HOME_OVERRIDE'],
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -137,6 +145,7 @@ export class DroidBackend implements NativeSessionBackend {
     }
     const native = new DroidNativeSession(spawned, {
       capabilities: droidNativeCapabilities(),
+      callerInteractions: retained,
       cwd,
       modelId: this.modelOf(req.model),
       mcpServers,
@@ -167,8 +176,7 @@ export function droidTurnUsage(counts: DroidUsage): NonNullable<ChatDelta['usage
 
 /**
  * What a Droid session proves: continuation in one process and across processes, input for a running turn,
- * and MCP servers from the profile. Droid runs unattended, so it raises no interactions; its system-prompt
- * parameters are not wired, so no prompt intent, instructions or tool controls are offered.
+ * MCP servers from the profile, and turn-bound permission, plan and question requests.
  */
 export function droidNativeCapabilities(): AgentEnvironmentCapabilities {
   const generic = genericCliBridgeCapabilities('factory-droids')
@@ -186,6 +194,8 @@ export function droidNativeCapabilities(): AgentEnvironmentCapabilities {
     },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
+      secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
 }

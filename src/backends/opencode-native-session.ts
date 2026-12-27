@@ -20,9 +20,11 @@ import {
   type AgentEnvironmentCapabilities,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import type { NativeSession } from './types.js'
+import type { NativeSession, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
 import { NativeChild } from './native-child.js'
+import { opencodeQuestionAnswers, opencodeQuestionForm } from './opencode-interactions.js'
+import { opencodeConfirmsPolicy, type OpenCodeDenyRule } from './opencode-permissions.js'
 import type { Spawner } from '../executors/types.js'
 
 /** Bridge-made event ending a turn; opencode never sends this type. */
@@ -42,7 +44,7 @@ const FIRST_PROMPT_READS = ['/agent', '/command', '/experimental/tool/ids', '/ls
   '/vcs', '/file/status', '/find/file?query=a&dirs=false', '/config']
 /** How long `warm` waits for each of those reads. */
 const WARM_READ_TIMEOUT_MS = 5_000
-/** opencode's question and plan tools wait on a person; a Bridge session has none to ask. */
+/** Stateless servers have no retained interaction responder. */
 const UNATTENDED_TOOL_RULES = ['question', 'plan_enter', 'plan_exit']
   .map((permission) => ({ permission, pattern: '*', action: 'deny' }))
 
@@ -58,6 +60,8 @@ export interface OpencodeNativeSessionOptions {
   authorization: string
   model: OpencodeModelRef | null
   textOnlyAgent: string | BackendError
+  stateless?: boolean
+  denies: OpenCodeDenyRule[]
   outputSchema?: Record<string, unknown>
   variant?: string
   /** opencode session to continue; a new one is created when absent. */
@@ -109,6 +113,8 @@ export class OpencodeNativeSession implements NativeSession {
   /** The newest message id seen; opencode's ids sort in creation order. */
   private lastMessageId: string | null = null
   private readonly permissions = new Set<string>()
+  private readonly questions = new Map<string, ReturnType<typeof opencodeQuestionForm>>()
+  private readonly questionTools = new Map<string, string>()
   private events: ClientRequest | null = null
   private connected: Waiter<void> | null = null
   private turnState: ActiveTurn | null = null
@@ -129,6 +135,8 @@ export class OpencodeNativeSession implements NativeSession {
         for (const reader of this.readers.splice(0)) reader.reject(error)
         for (const admission of this.turnState?.admissions.splice(0) ?? []) admission.reject(error)
         this.permissions.clear()
+        this.questions.clear()
+        this.questionTools.clear()
         this.events?.destroy()
       },
       cleanup: options.cleanup,
@@ -213,18 +221,28 @@ export class OpencodeNativeSession implements NativeSession {
   /** Create the opencode session, or find the one to continue. */
   async openSession(): Promise<void> {
     const resume = this.options.resumeSessionId
+    const { denies } = this.options
+    const rules = this.options.stateless ? [...denies, ...UNATTENDED_TOOL_RULES] : denies
     const response = resume
       ? await this.call('GET', `/session/${encodeURIComponent(resume)}`)
-      : await this.call('POST', '/session', { title: 'cli-bridge', permission: UNATTENDED_TOOL_RULES })
-    const id = record(parseJson(response.text))?.id
+      : await this.call('POST', '/session', { title: 'cli-bridge', ...(rules.length > 0 && { permission: rules }) })
+    const info = record(parseJson(response.text))
+    const id = info?.id
     if (response.status !== 200 || typeof id !== 'string' || (resume && id !== resume)) {
       throw new BackendError(`opencode serve did not ${resume ? 'find' : 'create'} the session: HTTP ${response.status}`, 'upstream')
+    }
+    if (denies.length > 0) {
+      const accepted = Array.isArray(info?.permission) ? info.permission.map(record) : []
+      if (accepted.length !== rules.length || rules.some((rule, index) => {
+        const item = accepted[index]
+        return item?.permission !== rule.permission || item.pattern !== rule.pattern || item.action !== rule.action
+      })) throw new BackendError('OpenCode did not confirm the requested session permissions', 'capability_denied')
     }
     this.sessionID = id
     this.family.add(id)
   }
 
-  async *turn(prompt: string, signal: AbortSignal, toolChoice?: 'none'): AsyncIterable<unknown> {
+  async *turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown> {
     if (this.life.closed || !this.sessionID) throw new BackendError('opencode native session is closed', 'upstream')
     if (this.turnState) throw new BackendError('opencode native session already has an active turn', 'upstream')
     const agent = toolChoice === 'none' ? this.options.textOnlyAgent : undefined
@@ -239,6 +257,21 @@ export class OpencodeNativeSession implements NativeSession {
     const onAbort = (): void => { void this.abort().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
+      const review = toolChoice !== 'none' && options?.interactionPolicy !== 'unattended-allow'
+      if (!this.options.stateless && (this.options.denies.length > 0 || review)) {
+        const [agents, session] = await Promise.all([
+          this.call('GET', '/agent'),
+          this.call('GET', `/session/${encodeURIComponent(this.sessionID)}`),
+        ])
+        const info = record(parseJson(session.text))
+        if (session.status !== 200 || !info || info.id !== this.sessionID) {
+          throw new BackendError('OpenCode could not confirm the permission policy of this native session', 'capability_denied')
+        }
+        if (agents.status !== 200 || !opencodeConfirmsPolicy(parseJson(agents.text), info.permission, this.options.denies, review)) {
+          throw new BackendError('OpenCode cannot apply the requested review policy to every agent in this session', 'capability_denied')
+        }
+      }
+      signal.throwIfAborted()
       await this.postPrompt(prompt, turn.agent)
       await turn.promptAdmitted
       while (true) {
@@ -311,8 +344,19 @@ export class OpencodeNativeSession implements NativeSession {
     return this.abortInFlight
   }
 
-  /** Answer one `permission.asked`; resolves when opencode accepts the reply. */
+  pendingQuestion(id: string): ReturnType<typeof opencodeQuestionForm> { return this.questions.get(id) }
+
+  /** Resolve the native prompt only after its reply has been accepted. */
   async respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void> {
+    if (!this.life.closed && this.questions.has(id)) {
+      const answers = opencodeQuestionAnswers(this.questions.get(id), record(response.answers))
+      const action = answers ? 'reply' : 'reject'
+      const result = await this.call('POST', `/question/${encodeURIComponent(id)}/${action}`, answers ? { answers } : {})
+      if (result.status !== 200 || parseJson(result.text) !== true)
+        throw new BackendError(`opencode refused the question response: HTTP ${result.status}`, 'upstream')
+      this.questions.delete(id)
+      return
+    }
     if (this.life.closed || !this.permissions.has(id))
       throw new BackendError('opencode has no pending permission request with this id', 'capability_denied')
     const reply = response.value === 'allow_once' ? 'once' : 'reject'
@@ -391,10 +435,31 @@ export class OpencodeNativeSession implements NativeSession {
     if (event.type === 'session.created' && info && typeof info.parentID === 'string' && this.family.has(info.parentID)
       && typeof info.id === 'string') this.family.add(info.id)
     if (!session || !this.family.has(session)) return
+    const part = record(props.part)
+    if (event.type === 'message.part.updated' && part?.type === 'tool' && typeof part.messageID === 'string' &&
+      typeof part.callID === 'string' && (part.tool === 'question' || part.tool === 'plan_exit')) {
+      const key = JSON.stringify([session, part.messageID, part.callID])
+      const state = record(part.state)?.status
+      if (state === 'pending' || state === 'running') this.questionTools.set(key, part.tool)
+      else this.questionTools.delete(key)
+    }
+    if (event.type === 'question.asked' && typeof props.id === 'string') {
+      const call = record(props.tool)
+      const tool = call ? this.questionTools.get(JSON.stringify([session, call.messageID, call.callID])) : 'question'
+      this.questions.set(props.id, opencodeQuestionForm(tool, props.questions))
+    }
+    if ((event.type === 'question.replied' || event.type === 'question.rejected') && typeof props.requestID === 'string') {
+      this.questions.delete(props.requestID)
+    }
     if (event.type === 'permission.asked' && typeof props.id === 'string') this.permissions.add(props.id)
     if (event.type === 'permission.replied' && typeof props.requestID === 'string') this.permissions.delete(props.requestID)
-    if (session !== this.sessionID && event.type !== 'permission.asked') return
+    const asked = event.type === 'permission.asked' || event.type === 'question.asked'
+    if (session !== this.sessionID && !asked) return
     const turn = this.turnState
+    if (asked && (!turn?.started || turn.settling) && typeof props.id === 'string') {
+      void this.respondToNativeInteraction(props.id, { cancelled: true }).catch(() => this.abort())
+      return
+    }
     if (event.type === 'message.updated' && info && typeof info.id === 'string') {
       const fresh = !this.knownMessages.has(info.id)
       this.knownMessages.add(info.id)

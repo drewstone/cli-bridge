@@ -324,6 +324,7 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
 
   async function turn({ request, projectConfig, session = null }: TurnOptions): Promise<ChatDelta[]> {
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 90_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
     // The bait the observer incident named: an unrelated AGENTS.md the model
     // tried to edit with its ambient tool, plus a project-layer config —
@@ -754,6 +755,7 @@ describe.skipIf(!ENABLED)('a real opencode text-only tool-surface turn', () => {
       metadata: {},
     }
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 90_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const deltas: ChatDelta[] = []
     for await (const delta of backend.chat({
       mode: 'byob',

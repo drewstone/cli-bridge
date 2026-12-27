@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { canonicalCandidateDigest, interactionResponseCommandDigest, type InteractionResponse } from '@tangle-network/agent-interface'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 import { LinuxBwrapJail } from '../src/jail/linux-bwrap.js'
 
@@ -55,26 +56,26 @@ for (const variant of [
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })
 
-  const session = async (policy = 'unattended-allow', outputSchema?: Record<string, unknown>) => {
+  const session = async (policy = 'unattended-allow', outputSchema?: Record<string, unknown>, profile?: Record<string, unknown>) => {
     const id = `opencode-native-${++counter}`
     open.push(id)
     const cwd = await mkdtemp(join(root, 'work', 'session-'))
-    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy,
+    const created = await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: policy, agent_profile: profile,
       ...(outputSchema ? { provider_options: { outputSchema } } : {}) })
     expect(created.status, await created.clone().text()).toBeLessThan(300)
     return { id, cwd }
   }
 
-  const turn = async (id: string, message: string) => {
+  const turn = async (id: string, message: string, interactions?: Record<string, boolean>) => {
     const turnId = `${id}-turn-${++counter}`
-    const response = await call(`/v1/sessions/${id}/turns`, { message, turn_id: turnId, run_id: `${turnId}-run`, execution_id: `${turnId}-execution` })
+    const response = await call(`/v1/sessions/${id}/turns`, { message, interactions, turn_id: turnId, run_id: `${turnId}-run`, execution_id: `${turnId}-execution` })
     const body = await response.json() as Event
     expect(response.status, JSON.stringify(body)).toBeLessThan(300)
     return String(body.run.id)
   }
 
   /** A run's canonical events until its terminal status, then its terminal snapshot. */
-  const settle = async (runId: string) => {
+  const settle = async (runId: string, answer?: (request: Event) => InteractionResponse) => {
     const events: Event[] = []
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), 45_000)
@@ -98,6 +99,16 @@ for (const variant of [
           try { event = JSON.parse(line.slice(5)) } catch { continue }
           const inner = event.event ?? event
           events.push(inner)
+          if (inner.type === 'interaction' && answer) {
+            const request = inner.request
+            const binding = { ...request.binding, requestDigest: request.requestDigest }
+            const response = answer(request)
+            const sent = await call(`/v1/runs/${encodeURIComponent(runId)}/interactions/${encodeURIComponent(request.id)}/respond`, {
+              operationId: canonicalCandidateDigest({ binding, response }), binding, response,
+              commandDigest: interactionResponseCommandDigest({ binding, response }),
+            })
+            expect(sent.status, await sent.clone().text()).toBeLessThan(300)
+          }
           if (inner.type === 'status' && ['completed', 'failed', 'cancelled'].includes(inner.status)) break reading
         }
       }
@@ -121,6 +132,21 @@ for (const variant of [
   const fixtureLog = async (cwd: string) => (await readFile(join(cwd, 'opencode-fixture.log'), 'utf8'))
     .trim().split('\n').map((line) => JSON.parse(line) as Event)
 
+  it('refuses interpolation in a project agent before starting a restricted runner', async () => {
+    const { id, cwd } = await session('interactive', undefined, { name: 'reader', permissions: { edit: 'deny' } })
+    const dir = join(cwd, '.opencode', 'agent', 'review')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'label.md'), '---\nmode: subagent\ndescription: Review a label\n---\n{env:LABEL_FIXTURE_UNSET}\n')
+    const runId = id + '-label-run'
+    const response = await call('/v1/sessions/' + id + '/turns', {
+      message: 'Read the label.', run_id: runId, turn_id: runId, execution_id: runId,
+    })
+    const body = await response.json()
+    expect(response.status, JSON.stringify(body)).toBe(501)
+    expect(body).toMatchObject({ error: { type: 'capability_denied', message: expect.stringContaining('agent interpolation') } })
+    await expect(readFile(join(cwd, 'opencode-fixture.log'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   it('continues the native session across turns, with the model, usage and the server password', async () => {
     const { id, cwd } = await session()
     const first = await settle(await turn(id, 'remember kiwi-417'))
@@ -143,11 +169,10 @@ for (const variant of [
 
     const requests = await fixtureLog(cwd)
     expect(requests.filter((entry) => entry.method).every((entry) => entry.authorized)).toBe(true)
-    // One server, one opencode session, created unattended (question and plan tools denied), two prompts.
+    // Both turns use the same OpenCode server and session.
     expect(requests.filter((entry) => entry.listening)).toHaveLength(1)
     const created = requests.filter((entry) => entry.method === 'POST' && entry.path === '/session')
     expect(created).toHaveLength(1)
-    expect(created[0]!.body.permission).toEqual(expect.arrayContaining([{ permission: 'question', pattern: '*', action: 'deny' }]))
     const prompts = requests.filter((entry) => entry.path?.endsWith('/prompt_async'))
     expect(prompts.map((entry) => entry.body.model)).toEqual([{ providerID: 'fixture', modelID: 'm' }, { providerID: 'fixture', modelID: 'm' }])
   }, 60_000)
@@ -195,6 +220,41 @@ for (const variant of [
     const refused = await settle(await turn(denied.id, 'write denied.txt'))
     expect(refused.text).toBe('REFUSED')
     expect((await fixtureLog(denied.cwd)).find((entry) => entry.path?.startsWith('/permission/'))?.body).toEqual({ reply: 'reject' })
+  }, 60_000)
+
+  it('delivers question and plan answers to an interactive session', async () => {
+    const { id } = await session('interactive')
+    const asked = await settle(await turn(id, 'ask', { question: true }), request => {
+      expect(request.kind).toBe('question')
+      expect(request.answerSpec.fields[0]).toMatchObject({ label: 'Choose a color', options: [{ value: 'Blue' }] })
+      return { id: request.id, outcome: 'accepted', data: { [request.answerSpec.fields[0].name]: ['Blue'] } }
+    })
+    expect(asked.text).toBe('Blue')
+    const planned = await settle(await turn(id, 'plan', { plan: true }), request => {
+      expect(request.kind).toBe('plan')
+      return { id: request.id, outcome: 'accepted', data: { decision: ['approve'] } }
+    })
+    expect(planned.text).toBe('Yes')
+  }, 60_000)
+
+  it('requires the native session policy before admitting a reviewed prompt', async () => {
+    const { id, cwd } = await session('interactive')
+    await writeFile(join(cwd, 'session-read-unavailable'), '')
+    const result = await settle(await turn(id, 'recall'))
+    expect(result.status).toBe('error')
+    expect((await fixtureLog(cwd)).some(entry => entry.path?.endsWith('/prompt_async'))).toBe(false)
+  }, 60_000)
+
+  it('confirms the resolved agent permissions again before a restricted unattended prompt', async () => {
+    const { id, cwd } = await session('unattended-allow', undefined, {
+      name: 'review', harness: 'opencode', permissions: { edit: 'deny', bash: 'deny', task: 'deny' },
+    })
+    expect((await settle(await turn(id, 'remember plum'))).status).toBe('done')
+    await writeFile(join(cwd, 'agent-read-unavailable'), '')
+    const second = await settle(await turn(id, 'recall'))
+    expect(second.status).toBe('error')
+    const prompts = (await fixtureLog(cwd)).filter(entry => entry.path?.endsWith('/prompt_async'))
+    expect(prompts).toHaveLength(1)
   }, 60_000)
 
   it('cancels a running turn and stops the server', async () => {

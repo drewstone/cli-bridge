@@ -1,8 +1,9 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities, type AgentProfileModelHints } from '@tangle-network/agent-interface'
+import { agentOutputSchema, nativeReasoningControl, type AgentEnvironmentCapabilities } from '@tangle-network/agent-interface'
 import type { ChatRequest, NativeSession, RetainedLaunchCapture } from './types.js'
 import { BackendError } from './types.js'
 import { OpencodeNativeSession, type OpencodeModelRef } from './opencode-native-session.js'
@@ -14,6 +15,8 @@ import { materializeMcpServersForOpencode, resolveMcpServers } from './profile-m
 import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { hostRequestJail } from '../jail/host-request.js'
 import { toolchainReadPaths } from '../jail/linux-paths.js'
+import { MAX_ENV_VALUE_BYTES } from '../executors/host.js'
+import { OPENCODE_CONFIG_READ } from '../opencode-reads.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { retainedNativeCapture } from '../executors/retained-native-capture.js'
 import { resolveSpawnerCwd, type ExecutorSlot, type Spawner } from '../executors/types.js'
@@ -22,9 +25,11 @@ import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { overlayOpencodeTextOnlyToolSurface } from './opencode-text-only.js'
-import { opencodeDatabaseEnv } from './opencode-database.js'
+import { opencodeDatabaseEnv, opencodeDelegationDatabase } from './opencode-database.js'
 import { openCodeCodingPlanLaunch, opencodePlanParentEnv } from './opencode-coding-plan.js'
 import { prepareOpencodePluginPackage } from './opencode-plugin-deps.js'
+import { opencodeDelegatesWithDenials, opencodeProfileDenies } from './opencode-permissions.js'
+import { importOpenCodeProjectAgents } from './opencode-project-agents.js'
 
 const SERVE_SOCKET_SHIM = fileURLToPath(new URL('./opencode-serve-socket.mjs', import.meta.url))
 /** Read by the shim: stop the server when the Bridge's end of its stdin closes. */
@@ -37,6 +42,7 @@ export interface OpencodeNativeStartOptions {
   jailEnv?: NodeJS.ProcessEnv
   /** The installed OpenCode's version, so its plugin package can be in place before it starts. */
   version?: string
+  stateDir?: string
   /** Start a server for one stateless turn that has not arrived yet (opencode-standby.ts). */
   standby?: OpencodeStandbyLaunch
   /**
@@ -82,11 +88,8 @@ export async function startOpencodeNativeSession(
   // A standby copies a turn the route already resolved to no jail.
   if (!options.standby) req.jailSpec ??= hostRequestJail(req, 'opencode', options.jailEnv ?? process.env)
   const variant = nativeReasoningControl('opencode', resolveRequestedReasoningEffort(req, session), spec ?? undefined)
-  const profile = resolveAgentProfile(req, session) as {
-    permissions?: Record<string, unknown>
-    tools?: Record<string, boolean>
-    model?: AgentProfileModelHints
-  } | null
+  const profile = resolveAgentProfile(req, session)
+  const denies = opencodeProfileDenies(profile)
   // A retained session's server runs every model call at its profile's cap, as `opencode run` does. A standby's
   // environment carries its turn's own (`standbyStarter`), and its turn reports its own cap.
   const outputTokenCap = options.standby ? undefined : opencodeOutputTokenFlag(null, profile)
@@ -107,14 +110,21 @@ export async function startOpencodeNativeSession(
     const provisioned = provisionProfileWorkspace(req, session, 'opencode', cwd,
       profileExecutionIdentity(req, session, 'opencode', variant))
     if (provisioned.cleanup) cleanups.push(() => provisioned.cleanup?.())
+    if (!options.standby && opencodeDelegatesWithDenials(denies)) {
+      const protectedModel = req.subscriptionAdmission || req.protectedModelCredential ? spec : undefined
+      await importOpenCodeProjectAgents(profile, cwd, provisioned.env.OPENCODE_CONFIG_DIR, protectedModel)
+    }
     options.standby?.prepareConfigDir(provisioned.env.OPENCODE_CONFIG_DIR)
     // opencode's plan carries launch flags only for an `--agent` binding cli-bridge never asks for; `serve` takes none.
     if (provisioned.flags.length > 0) {
       throw new BackendError(`opencode serve cannot apply profile launch flags: ${provisioned.flags.join(' ')}`, 'capability_denied')
     }
+    // A plugin waits for every active config directory's native dependency installation.
+    // Read an unrestricted project's effective policy before starting its server.
+    const readProjectPolicy = !options.standby && !profile && !!cwd && hasProjectConfigDirectory(cwd)
     const mcp = materializeMcpServersForOpencode(
       resolveMcpServers(req, session, { backend: 'opencode', privateMcpConfig: true }),
-      profile?.permissions, profile?.tools)
+      profile?.permissions, profile?.tools, !options.standby, denies.map(rule => rule.permission), !options.standby && !readProjectPolicy)
     if (mcp) {
       cleanups.push(() => mcp.cleanup())
       registerJailReadable(req.jailSpec, dirname(mcp.configPath))
@@ -124,16 +134,22 @@ export async function startOpencodeNativeSession(
     registerJailWritable(req.jailSpec, socketRoot.path)
     // The jail derives its toolchain paths from the spawned binary, which is node running the shim.
     registerJailReadable(req.jailSpec, opencodeInstallDir(), SERVE_SOCKET_SHIM,
+      ...(readProjectPolicy ? ['opencode-policy-config.mjs', 'opencode-tool-selector.mjs'].map(name => join(dirname(SERVE_SOCKET_SHIM), name)) : []),
       ...(req.jailSpec ? toolchainReadPaths(options.bin, req.jailSpec.projectDir) : []))
     const socketPath = join(socketRoot.path, 's')
     const password = randomBytes(24).toString('hex')
+    const databaseGeneration = !options.standby && opencodeDelegatesWithDenials(denies) ? randomUUID() : undefined
+    const database = databaseGeneration
+      ? { OPENCODE_DB: opencodeDelegationDatabase(req, session, options.stateDir, databaseGeneration) }
+      : opencodeDatabaseEnv(req, session)
     const env: NodeJS.ProcessEnv = {
       ...opencodePlanParentEnv(req, spec),
       ...provisioned.env,
-      ...opencodeDatabaseEnv(req, session),
+      ...database,
       ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
       ...outputTokenEnv,
       ...options.standby?.env,
+      ...(!options.standby && { OPENCODE_CLIENT: 'cli', OPENCODE_ENABLE_QUESTION_TOOL: 'true', OPENCODE_EXPERIMENTAL_PLAN_MODE: 'true' }),
       OPENCODE_SERVER_USERNAME: 'opencode',
       OPENCODE_SERVER_PASSWORD: password,
       // The server stops with the Bridge: no run record names a server no turn has claimed.
@@ -151,7 +167,8 @@ export async function startOpencodeNativeSession(
       if (options.standby || !(error instanceof BackendError)) throw error
       textOnlyAgent = error
     }
-    const args = [SERVE_SOCKET_SHIM, socketPath, '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
+    const args = [SERVE_SOCKET_SHIM, socketPath,
+      ...(readProjectPolicy ? ['--review-project', String(MAX_ENV_VALUE_BYTES), ...OPENCODE_CONFIG_READ] : []), '--', options.bin, 'serve', '--port', '0', '--hostname', '127.0.0.1']
     const invocation = { env, args, envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS, flags: provisioned.flags,
       cwd: cwd ?? process.cwd(), model: req.model, executor: options.spawner.executionEnvironment }
     await admitNativeSubscription(req, invocation)
@@ -172,6 +189,7 @@ export async function startOpencodeNativeSession(
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
       ...(options.standby || capture ? { nativeStore: 'opencode' as const } : {}),
+      ...(databaseGeneration && { opencodeDatabaseGeneration: databaseGeneration }),
       envPassthroughKeys: OPENCODE_ENV_PASSTHROUGH_KEYS,
       cwd,
       env: codingPlan?.env ?? env,
@@ -191,6 +209,8 @@ export async function startOpencodeNativeSession(
     const native = new OpencodeNativeSession(spawned, {
       capabilities: opencodeNativeCapabilities(),
       textOnlyAgent,
+      stateless: Boolean(options.standby),
+      denies,
       outputSchema,
       socketPath,
       authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
@@ -241,6 +261,16 @@ export async function startOpencodeNativeSession(
   }
 }
 
+function hasProjectConfigDirectory(cwd: string): boolean {
+  let dir = cwd
+  for (;;) {
+    if (existsSync(join(dir, '.opencode'))) return true
+    const parent = dirname(dir)
+    if (dir === parent || existsSync(join(dir, '.git'))) return false
+    dir = parent
+  }
+}
+
 /** `<provider>/<model>` as opencode's prompt body names it. */
 function opencodeModelRef(spec: string): OpencodeModelRef {
   const slash = spec.indexOf('/')
@@ -258,7 +288,7 @@ export function opencodeNativeCapabilities(): AgentEnvironmentCapabilities {
     structuredOutput: { jsonSchema: true },
     sessions: { continue: true, list: true, messages: true },
     nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
-    interactions: { kinds: ['permission'], answerFieldTypes: ['select'], responseScopes: ['interaction'],
+    interactions: { kinds: ['permission', 'question', 'plan'], answerFieldTypes: ['select', 'text'], responseScopes: ['interaction'],
       secretAnswers: false, concurrentRequests: false, replay: true, responseIdempotency: true },
     workspace: { ...generic.workspace, read: true, write: true, exec: true, git: true },
   }
