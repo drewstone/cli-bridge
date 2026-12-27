@@ -216,7 +216,7 @@ sh scripts/install-harness.sh all
 
 `grok` and `cursor-agent` run one binary since Cursor's switch to Grok Build: Grok's agent-host
 (2.0.13 measured, `grok --version` prints `[unified]`). The Bridge drives it as one ACP backend,
-`grok agent stdio` ([acp-agents.ts](src/backends/acp-agents.ts)). Enable `BRIDGE_BACKENDS=grok`
+`grok agent stdio` ([wire-backend.ts](src/backends/wire-backend.ts)). Enable `BRIDGE_BACKENDS=grok`
 (`cursor` is accepted as the same backend) and set `GROK_BIN` when `grok` is not on `PATH`.
 
 Send `grok/<model>`; `cursor/<model>` is an alias for existing callers. `grok` keeps the agent's
@@ -236,9 +236,10 @@ reading in `CURSOR_PLAN_READING_FILE` shows room.
 An AgentProfile reaches the agent through its own session controls: `prompt.appendSystemPrompt`
 and `prompt.instructions` become `session/new` `_meta.rules` (appended to Grok's system prompt),
 `prompt.systemPrompt` becomes `_meta.systemPromptOverride`, and MCP servers go inline in
-`session/new`. A resumed session keeps its rules. One-shot turns open their session with
-`_meta.yoloMode: true` (what `--always-approve` did before Grok's ACP launch lost it); retained
-sessions never do, and answer permission requests by their interaction policy. The Bridge never
+`session/new`. A resumed session keeps its rules. To authorize unattended tools on a host Grok
+chat request, send `"interaction_policy": "unattended-allow"`. Each new or continued one-shot
+turn applies that request's policy. If Grok still asks for permission, the turn returns a refusal.
+Retained sessions answer permission requests by their interaction policy. The Bridge never
 passes `GROK_FOLDER_TRUST`, which turns Grok's folder-trust gate off, so a workspace's own Grok
 configuration loads only where the user trusted that folder. A steer cancels the
 running prompt and sends the steer as the turn's next prompt, since Grok queues a second prompt.
@@ -289,7 +290,7 @@ Extra fields this bridge accepts beyond vanilla OpenAI:
 - `runtime_attachments`: platform MCP endpoints mounted outside the bound profile (see [Runtime attachments](#runtime-attachments))
 - `run_id`: caller-owned durable job id (also accepted as `X-Run-Id`)
 - `execution`: execution location plus an optional caller-owned `timeoutMs` process deadline
-- `interactions` and `interaction_policy`: parsed with the shared interaction contract; one-shot chat rejects a non-empty posture or policy with `501 capability_denied` before durable admission because response-bound interactions require a retained native session
+- Use `interactions` on a retained session to receive and answer requests. Host Grok one-shot chat accepts the `unattended-allow` and `unattended-deny` values of `interaction_policy`. Other one-shot routes reject explicit interaction policies with `501 capability_denied`.
 - `tool_choice`: the standard OpenAI field, accepted as `'none'` or `'auto'`. `'none'` is the
   explicit text-inference request with standard semantics — the model makes no tool calls at
   all: the turn's model requests carry zero tools, ambient action tools and caller-bound MCP

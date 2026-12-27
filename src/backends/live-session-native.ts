@@ -34,6 +34,7 @@ import { ControlRefusedOnWire, UnsupportedOnWire, type ContentBlock, type LiveSe
 import { readFile } from 'node:fs/promises'
 import type { NativeRunnerCommand, NativeSession, NativeSessionControl, NativeTurnOptions } from './types.js'
 import { BackendError } from './types.js'
+import { AcpMcpReady } from './acp-mcp-ready.js'
 import { NativeChild, publicErrorText, redactedStderrTail } from './native-child.js'
 import type { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import type { SpawnResult } from '../executors/types.js'
@@ -107,6 +108,8 @@ export interface AcpSessionControls {
 /** What a session opens with: `_meta` for `session/new`, then each config option, in order. */
 export interface AcpSessionSetup {
   meta?: Record<string, unknown>
+  /** Turn-scoped metadata reapplied on session/load and session/resume. */
+  resumeMeta?: Record<string, unknown>
   config: Array<{ id: string; value: string }>
 }
 
@@ -262,6 +265,7 @@ export interface OpenNativeSessionOptions {
    * session opens (Droid), the shared client's `SessionMcpServer`s.
    */
   mcpServers: ReadonlyArray<Record<string, unknown>>
+  mcpReadyMethod?: string
   /** The first turn's resolved controls, for a wire that takes its settings when its session opens (Droid). */
   calls?: SessionStart['calls']
   /** Keep Droid's autonomy off while the retained session's policy or caller answers each interaction. */
@@ -358,6 +362,7 @@ interface TurnState {
 export class LiveNativeSession implements NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
   readonly outputSchemaDigest?: string
+  private mcpReady?: AcpMcpReady
   private readonly life: NativeChild
   private readonly transport: Transport
   private connection: AcpConnection | null = null
@@ -409,11 +414,14 @@ export class LiveNativeSession implements NativeSession {
     if (launch.kind === 'acp' && launch.usage === 'session-store' && !options.usageSource) {
       throw new Error(`${options.name} reports its usage in its session store, and the Bridge has no reader for it`)
     }
+    if (launch.kind === 'acp' && options.mcpReadyMethod && options.mcpServers.length) this.mcpReady = new AcpMcpReady(options.mcpReadyMethod)
     this.usageRow = launch.kind === 'acp' ? usageRowFor(launch) : options.usageRow ?? null
     this.life = new NativeChild(spawned, {
       names: { process: `${options.name} ${launch.kind}`, session: `${options.name} native session` },
-      onStdout: launch.kind === 'claude-stream' || launch.kind === 'codex-app-server' ? (chunk) => this.readWire(chunk) : () => {},
-      onEnd: () => { this.connection?.close() },
+      onStdout: (chunk) => {
+        if (this.mcpReady || launch.kind === 'claude-stream' || launch.kind === 'codex-app-server') this.readWire(chunk)
+      },
+      onEnd: () => { this.mcpReady?.end(); this.connection?.close() },
       cleanup: options.cleanup,
       ...(options.publicStderr ? { publicStderr: options.publicStderr } : {}),
     })
@@ -450,8 +458,9 @@ export class LiveNativeSession implements NativeSession {
       ...(mcpServers.length > 0 ? { mcpServers: mcpServers as unknown as NonNullable<SessionStart['mcpServers']> } : {}),
       ...(calls.length ? { calls } : {}),
     }
-    // ACP's `_meta` belongs to `session/new` only; another wire's settings apply to a continued session too (Codex's thread).
-    const session = (resumed: boolean) => ({ meta: resumed && this.launch.kind === 'acp' ? {} : { ...setup?.meta }, configOptions: [...(setup?.config ?? [])] })
+    // Keep the session's original prompt on ACP resume. Reapply only metadata scoped to this launch.
+    const session = (resumed: boolean) => ({ meta: { ...(resumed && this.launch.kind === 'acp' ? setup?.resumeMeta : setup?.meta) },
+      configOptions: [...(setup?.config ?? [])] })
     const launch = this.launch
     const opening = launch.kind !== 'acp' ? openDriver(launch, this.transport, start, session(!!resumeSessionId)) : (async () => {
       const connection = this.connection = await connectAcp(this.transport, { timeoutMs: requestTimeoutMs })
@@ -480,6 +489,10 @@ export class LiveNativeSession implements NativeSession {
     try {
       const live = await Promise.race([opening, aborted])
       this.live = live
+      if (this.mcpReady && live.nativeSessionId) {
+        try { await this.mcpReady.wait(live.nativeSessionId, signal) }
+        finally { this.mcpReady = undefined; this.wireLine = '' }
+      }
       this.routeServerRequests(live)
       if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
       for (const { control, value } of this.options.controls ?? []) await Promise.race([live.set(control, value), aborted])
@@ -946,7 +959,7 @@ export class LiveNativeSession implements NativeSession {
     return this.childUpdates.splice(0).map((task) => ({ type: LIVE_CHILD_TASK, task }))
   }
 
-  /** Claude's and Codex's lines, read beside the driver for what it does not carry. */
+  /** Native notifications the shared driver does not surface. */
   private readWire(chunk: string): void {
     this.wireLine += chunk
     if (this.wireLine.length > WIRE_LINE_MAX && !this.wireLine.includes('\n')) {
@@ -966,7 +979,8 @@ export class LiveNativeSession implements NativeSession {
       let record: unknown
       try { record = JSON.parse(text) } catch { continue }
       if (!record || typeof record !== 'object') continue
-      if (this.launch.kind === 'claude-stream') this.readClaudeRecord(record as Record<string, unknown>)
+      if (this.mcpReady) this.mcpReady.observe(record as Record<string, unknown>)
+      else if (this.launch.kind === 'claude-stream') this.readClaudeRecord(record as Record<string, unknown>)
       else this.readCodexRecord(record as Record<string, unknown>)
     }
   }

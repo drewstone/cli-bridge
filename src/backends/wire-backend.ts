@@ -51,11 +51,10 @@ export interface WireAgentHooks {
   usageSource?: AcpUsageSource
   /** Operator variables the agent reads beyond its launch's. */
   envPassthrough?: string[]
-  /**
-   * `session/new` `_meta` that runs a one-shot turn in the agent's own unattended mode, for an ACP agent whose
-   * launch has no unattended argument (Grok's `yoloMode`). A retained session never carries it.
-   */
-  unattendedMeta?: Record<string, unknown>
+  /** ACP boolean metadata that binds native unattended consent to the launch (Grok's yoloMode). */
+  unattendedPermissionKey?: string
+  /** ACP notification that the opened session's inline MCP tools have settled. */
+  mcpReadyMethod?: string
   /** Variables the Bridge sets for a retained session only, so the agent's asks reach the session's policy (goose's `GOOSE_MODE`). */
   retainedEnv?: Record<string, string>
   /** The interaction kinds a retained session offers, where ACP's permission request alone would claim too much (goose). */
@@ -183,7 +182,7 @@ function chatUsage(usage: LiveUsage | undefined): ChatDelta['usage'] | undefined
  * refused, since a one-shot turn has no one to answer it. The session is closed when the turn ends.
  */
 export async function* liveChat(native: LiveNativeSession, prompt: string, signal: AbortSignal, name: string, wire: string,
-  turn?: { options?: NativeTurnOptions; inspect?: (event: WireEvent) => void }): AsyncIterable<ChatDelta> {
+  turn?: { options?: NativeTurnOptions; inspect?: (event: WireEvent) => void; unattendedPermission?: boolean }): AsyncIterable<ChatDelta> {
   try {
     const id = native.providerSessionId()
     if (id) yield { internal_session_id: id }
@@ -197,6 +196,11 @@ export async function* liveChat(native: LiveNativeSession, prompt: string, signa
         else if (event.kind === 'interaction') {
           // A one-shot turn has no retained interaction contract: answering would fabricate the user's approval.
           await native.respondToNativeInteraction(event.id, { cancelled: true }).catch(() => {})
+          if (event.ask === 'permission' && turn?.unattendedPermission !== undefined) {
+            const detail = turn.unattendedPermission ? 'requested permission in unattended mode; a retained session is required to answer'
+              : 'unattended permission was not authorized for this one-shot turn'
+            throw new BackendError(`${name} ${detail}`, 'capability_denied')
+          }
           throw new BackendError(`${name} ${event.ask} requests require a retained native session; cli-bridge cannot answer this request safely`,
             'capability_denied')
         }
@@ -230,6 +234,7 @@ interface SessionOpening {
 export class WireBackend implements NativeSessionBackend {
   readonly name: string
   readonly defaultExecutionTimeoutMs: number
+  readonly oneShotUnattendedPolicy: boolean
   readonly nativeModes = ['byob'] as const
   private readonly aliases: string[]
   private readonly bin: string
@@ -255,6 +260,7 @@ export class WireBackend implements NativeSessionBackend {
     const native = (opts.row ?? (HARNESS_ROWS as Readonly<Record<string, HarnessRow>>)[opts.name])?.env.native ?? []
     this.envPassthroughKeys = [...new Set([...(launch.envPassthrough ?? []), ...native, ...(hooks.envPassthrough ?? []),
       ...Object.keys(this.env), ...Object.keys(hooks.retainedEnv ?? {})])].filter((key) => !WITHHELD_HOST_ENV.includes(key))
+    this.oneShotUnattendedPolicy = !!hooks.unattendedPermissionKey
     this.hooks = hooks
     this.controls = hooks.session ?? {}
     this.mcp = mcpRoute(launch)
@@ -289,14 +295,17 @@ export class WireBackend implements NativeSessionBackend {
   async *chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
     const prompt = renderPrompt(resolvePromptMessages(req, session, this.name))
     // The turn's signal cancels through the agent, then stops the process; it is not the spawn's.
-    const native = await this.open(req, session, [...this.launch.args, ...(this.launch.unattendedArgs ?? [])], { retained: false })
-    yield* liveChat(native, prompt, signal, this.name, this.launch.kind)
+    const unattendedPermission = this.oneShotUnattendedPolicy ? req.interaction_policy === 'unattended-allow' : undefined
+    const extraArgs = unattendedPermission === false ? [] : this.launch.unattendedArgs ?? []
+    const native = await this.open(req, session, [...this.launch.args, ...extraArgs], { retained: false },
+      this.oneShotUnattendedPolicy ? signal : undefined)
+    yield* liveChat(native, prompt, signal, this.name, this.launch.kind, { unattendedPermission })
   }
 
   /**
    * Spawn the agent with `args` under the turn's cwd, environment and jail, and open its session. A one-shot turn
    * (`retained: false`) runs in the agent's own unattended mode: its launch's unattended arguments, or its
-   * {@link WireAgentHooks.unattendedMeta}; a retained session runs with neither, so its policy answers each ask.
+   * {@link WireAgentHooks.unattendedPermissionKey} when explicitly allowed; a retained session runs with neither, so its policy answers each ask.
    */
   private async open(req: ChatRequest, session: SessionRecord | null, args: string[], mode: { retained: boolean },
     signal?: AbortSignal): Promise<LiveNativeSession> {
@@ -306,7 +315,7 @@ export class WireBackend implements NativeSessionBackend {
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     const mcp = this.mcpLaunch(req, session)
     const spawned = await this.spawner(this.bin, [...filledArgs(args, cwd), ...mcp.args], {
-      ...(signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: this.envPassthroughKeys,
+      ...(mode.retained && signal ? { signal } : {}), stdio: ['pipe', 'pipe', 'pipe'], cwd, env, envPassthroughKeys: this.envPassthroughKeys,
       ...(req.session_id ? { sessionId: req.session_id } : {}),
       ...(req.jailSpec ? { jail: req.jailSpec } : {}),
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
@@ -324,6 +333,7 @@ export class WireBackend implements NativeSessionBackend {
       capabilities: this.nativeCapabilities(),
       cwd,
       mcpServers: mcp.inline,
+      mcpReadyMethod: this.hooks.mcpReadyMethod,
       resumeSessionId: session?.internalId || null,
       resumeMayBeUnsaved: session?.metadata?.first_turn_unfinished === true,
       ...(mode.retained && this.launch.kind === 'droid-jsonrpc' ? { droidCallerInteractions: true } : {}),
@@ -389,7 +399,9 @@ export class WireBackend implements NativeSessionBackend {
     const prompt = resolveAgentProfile(req, session)?.prompt
     const append = [prompt?.appendSystemPrompt, ...(prompt?.instructions ?? [])]
       .filter((text): text is string => typeof text === 'string' && text.trim().length > 0)
-    const meta: Record<string, unknown> = { ...(retained ? {} : this.hooks.unattendedMeta) }
+    const permissionKey = this.hooks.unattendedPermissionKey
+    const permissionMeta = permissionKey ? { [permissionKey]: !retained && req.interaction_policy === 'unattended-allow' } : undefined
+    const meta: Record<string, unknown> = { ...permissionMeta }
     if (typeof prompt?.systemPrompt === 'string' && this.controls.prompt?.replace) meta[this.controls.prompt.replace] = prompt.systemPrompt
     if (append.length > 0 && this.controls.prompt?.append) meta[this.controls.prompt.append] = append.join('\n\n')
     const config = [
@@ -397,7 +409,8 @@ export class WireBackend implements NativeSessionBackend {
       ...(effort ? [{ id: 'reasoning_effort', value: effort }] : []),
     ]
     const hasMeta = Object.keys(meta).length > 0
-    return { controls: [], ...(hasMeta || config.length > 0 ? { setup: { ...(hasMeta ? { meta } : {}), config } } : {}) }
+    if (!hasMeta && !config.length) return { controls: [] }
+    return { controls: [], setup: { ...(hasMeta ? { meta } : {}), ...(permissionMeta ? { resumeMeta: permissionMeta } : {}), config } }
   }
 
   /**
@@ -502,9 +515,9 @@ export const wireAgentHooks: Partial<Record<WireHarnessName, WireAgentHooks>> = 
     aliases: ['cursor'],
     // Grok's row does not yet say how its ACP session takes a model, an effort or a prompt.
     session: { models: true, prompt: { replace: 'systemPromptOverride', append: 'rules' } },
-    // Its row's ACP launch has no unattended argument; a one-shot turn runs as `--always-approve` did before
-    // (registry 0.15.618), with the row's `permissionMode.bypass` hook (sdk-provider-cli-base grok `yoloMode: true`).
-    unattendedMeta: { yoloMode: true },
+    // Its ACP launch selects native unattended permission with session metadata, including on load.
+    unattendedPermissionKey: 'yoloMode',
+    mcpReadyMethod: '_x.ai/mcp_initialized',
   },
   goose: {
     // goose's default mode, `auto`, runs every tool without asking (its row). A retained session runs in `approve`,
