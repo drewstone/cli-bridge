@@ -27,18 +27,15 @@ it.skipIf(!bin)('runs an unrestricted formatting command using Droid’s adverti
     const result = body.messages.find(message => message.role === 'tool')
     if (result && isTurn) results.push(JSON.stringify(result.content))
     const ask = isTurn && tool && !result
-    const fields: Record<string, unknown> = {
+    const args = {
+      summary: 'Print a formatting sample',
       command: "printf '%s%s' format passed",
       riskLevel: 'low',
-      riskLevelReason: 'This command only prints text to standard output.',
-      timeout: 10,
-      run_in_background: false,
     }
     let delta: unknown = { role: 'assistant', content: 'Done' }
     if (ask) {
       required = tool.function.parameters.required ?? []
       properties = Object.keys(tool.function.parameters.properties)
-      const args = Object.fromEntries(Object.entries(fields).filter(([key]) => properties.includes(key)))
       submitted = Object.keys(args)
       delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'call_format', type: 'function', function: {
         name: tool.function.name, arguments: JSON.stringify(args),
@@ -84,8 +81,8 @@ it.skipIf(!bin)('runs an unrestricted formatting command using Droid’s adverti
     expect(events.ok).toBe(true)
     await events.text()
     console.info('Droid Execute schema and call fields', { required, properties, submitted })
-    expect(required).toBeDefined()
-    expect(required!.filter(key => !submitted.includes(key))).toEqual([])
+    expect(required?.toSorted()).toEqual(['command', 'riskLevel', 'summary'])
+    expect(submitted.toSorted()).toEqual(required?.toSorted())
     expect(results.join('\n')).toContain('formatpassed')
   } finally {
     try {
