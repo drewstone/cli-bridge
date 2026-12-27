@@ -32,6 +32,21 @@ log({ method: 'launch', args: process.argv.slice(2), blocking: process.env.QWEN_
 const say = (sessionId, text, extra = {}) => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'm-' + Math.random().toString(16).slice(2), ...extra } } })
 let unattended = false
+let echoTool
+async function registerEcho(server) {
+  const child = require('node:child_process').spawn(server.command, server.args, { stdio: ['pipe', 'pipe', 'ignore'] })
+  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  const rpc = async (method, params) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n')
+    return JSON.parse((await lines.next()).value).result
+  }
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } })
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+  const { tools } = await rpc('tools/list', {})
+  if (tools.some(tool => tool.name === 'echo'))
+    echoTool = async nonce => (await rpc('tools/call', { name: 'echo', arguments: { nonce } })).content[0].text
+}
 let total = { inputTokens: 0, outputTokens: 0 }, dsh = { u: 0, o: 0, r: 0 }, held = null
 const queued = []
 const answer = (id, sessionId, text) => {
@@ -57,13 +72,23 @@ const answer = (id, sessionId, text) => {
   }
   return send({ id, result: { stopReason: 'end_turn', _meta: { usage: { inputTokens: 5, outputTokens: 1 } } } })
 }
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const message = JSON.parse(line), params = message.params || {}
   log({ method: message.method, params })
   if (message.method === 'initialize') return send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
   if (message.method === 'session/new' || message.method === 'session/load') {
     unattended = params._meta?.yoloMode === true
-    return send({ id: message.id, result: { sessionId: params.sessionId || flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2) } })
+    const sessionId = params.sessionId || flavor + '-' + Date.now() + '-' + Math.random().toString(16).slice(2)
+    const opened = () => send({ id: message.id, result: { sessionId } })
+    if (flavor !== 'grok' || !params.mcpServers?.length) return opened()
+    const ready = id => send({ method: '_x.ai/mcp_initialized', params: { sessionId: id } })
+    if (message.method === 'session/new') opened()
+    ready('another-session')
+    const echo = params.mcpServers.find(server => server.name === 'echo')
+    if (echo) await registerEcho(echo)
+    ready(sessionId)
+    if (message.method === 'session/load') opened()
+    return
   }
   if (message.method === 'session/cancel') {
     if (held) send({ id: held, result: { stopReason: 'cancelled' } })
@@ -74,6 +99,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.method === 'session/prompt') {
     const text = params.prompt[0].text
+    if (flavor === 'grok' && text.startsWith('call echo '))
+      return answer(message.id, params.sessionId, echoTool ? await echoTool(text.slice(10)) : 'echo tool unavailable')
     if (flavor === 'grok' && (text === 'needs permission' && !unattended || text === 'always ask'))
       return send({ id: 499, method: 'session/request_permission', params: { sessionId: params.sessionId,
         toolCall: { kind: 'other', title: 'fixture' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
@@ -225,6 +252,38 @@ describe('Copilot CLI, Qwen Code, Grok CLI and DeepSeek Harness over ACP through
       .toEqual([true, true, false, false, true])
     expect(log.filter((call) => ['session/new', 'session/load'].includes(call.method)).map((call) => call.params?._meta?.yoloMode))
       .toEqual([true, true, false, false, true])
+  }, 40_000)
+
+  it('calls Grok session MCP tools on the first prompt of new, loaded and retained sessions', async () => {
+    const cwd = await workspace('grok-mcp')
+    const server = join(cwd, 'echo.cjs')
+    await writeFile(server, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { method, id, params } = JSON.parse(line)
+      if (id === undefined) return
+      const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'echo', version: '1' } }
+        : method === 'tools/list' ? { tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { nonce: { type: 'string' } } } }] }
+        : { content: [{ type: 'text', text: 'from MCP ' + params.arguments.nonce }] }
+      const reply = () => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+      if (method === 'tools/list') setTimeout(reply, 150)
+      else reply()
+    })`)
+    const agent_profile = { name: 'echo', mcp: { echo: { transport: 'stdio', command: process.execPath,
+      args: [{ kind: 'public', value: server }] } } }
+    const session_id = `grok-mcp-${randomBytes(3).toString('hex')}`
+    for (let i = 0; i < 2; i++) {
+      const nonce = randomBytes(4).toString('hex')
+      const result = await post('/v1/chat/completions', { model: 'grok', cwd, session_id, agent_profile,
+        interaction_policy: 'unattended-allow', stream: false, messages: [{ role: 'user', content: 'call echo ' + nonce }] })
+      expect(result.status, JSON.stringify(result.body)).toBe(200)
+      expect(result.body.choices[0].message.content).toBe('echo from MCP ' + nonce)
+    }
+    const session = await retained('grok', 'grok-retained-mcp', agent_profile)
+    try {
+      const nonce = randomBytes(4).toString('hex')
+      expect(textOf(await runEvents(await session.turn('call echo ' + nonce)))).toBe('echo from MCP ' + nonce)
+    } finally {
+      await post(`/v1/sessions/${session.id}/close`, {})
+    }
   }, 40_000)
 
   it.each(['grok', 'hermes'])('refuses restricted %s profiles before chat or retained launch', async (model) => {
