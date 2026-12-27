@@ -1022,6 +1022,24 @@ describe('retained Agent Interface sessions', () => {
     expect(missing.status).toBe(400)
   })
 
+  it('requires a permission mode commitment before admitting a restricted profile', async () => {
+    fixture = setup(new FakeNativeBackend(undefined, 'example'))
+    const created = await fixture.app.request('/v1/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: 'restricted',
+        model: 'example/test',
+        agent_profile: { name: 'restricted', permissions: { edit: 'deny' } },
+      }),
+    })
+    expect(created.status).toBe(501)
+    expect(await json(created)).toMatchObject({
+      error: { type: 'capability_denied', message: expect.stringMatching(/example.*permissions/) },
+    })
+    const listed = await fixture.app.request('/v1/sessions')
+    expect((await json(listed)).data).toEqual([])
+  })
+
   it.each(['opencode', 'claude-code', 'codex', 'kimi-code'])('reports the generic durable capability contract for ready %s routes', async (backendName) => {
     fixture = setup(new OneShotBackend(backendName))
     const response = await fixture.app.request(`/v1/capabilities?model=${encodeURIComponent(`${backendName}/test`)}`)
