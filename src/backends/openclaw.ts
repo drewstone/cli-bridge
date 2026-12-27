@@ -16,7 +16,7 @@
  * - MCP servers come only from config (`mcp.servers`), so a request's servers ride a per-run copy of
  *   the operator's config, named by OPENCLAW_CONFIG_PATH.
  *
- * Model ids: `openclaw` runs the config's default model; `openclaw/<model>` passes `--model <model>`
+ * Model ids: `openclaw` and `openclaw/default` run the config's default model; `openclaw/<model>` passes `--model <model>`
  * (`openclaw/tangle/tangle/canary-echo` → the config's `tangle` provider, model `tangle/canary-echo`).
  */
 
@@ -73,6 +73,13 @@ export class OpenclawBackend implements NativeSessionBackend {
     return model === this.name || model.startsWith(`${this.name}/`)
   }
 
+  /** `--model <model>` for a named model; nothing when the config's default model is asked for. */
+  private modelArgs(route: string): string[] {
+    if (!this.matches(route)) throw new BackendError(`backend openclaw cannot serve model "${route}"`, 'not_configured')
+    const model = route.slice(this.name.length + 1)
+    return model && model !== 'default' ? ['--model', model] : []
+  }
+
   async health(signal?: AbortSignal): Promise<BackendHealth> {
     return versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
   }
@@ -83,13 +90,10 @@ export class OpenclawBackend implements NativeSessionBackend {
 
   /**
    * A retained session on a Gateway of its own (openclaw-native-session.ts): OpenClaw steers a
-   * running turn only through its Gateway. The session runs the config's default model; its MCP
-   * servers join its own copy of the operator's config.
+   * running turn only through its Gateway. Each turn selects the session's model and its MCP
+   * servers come from its own copy of the operator's config.
    */
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal): Promise<NativeSession> {
-    if (req.model !== this.name) {
-      throw new BackendError(`a retained openclaw session runs the model its config names; request model "${this.name}"`, 'not_configured')
-    }
     resolvePromptMessages(req, session, this.name)
     const cwd = req.cwd ?? session?.cwd ?? process.cwd()
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
@@ -101,6 +105,7 @@ export class OpenclawBackend implements NativeSessionBackend {
       capabilities: openclawNativeCapabilities(this.name),
       cwd,
       sessionKey: openclawSessionId(req.session_id, session?.internalId),
+      modelArgs: this.modelArgs(req.model),
       mcpServers: resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }),
       spawn: {
         ...(req.session_id ? { sessionId: req.session_id } : {}),
@@ -128,8 +133,7 @@ export class OpenclawBackend implements NativeSessionBackend {
       : messages.map((m) => (m.role === 'user' ? contentToText(m.content) : `[${m.role}] ${contentToText(m.content)}`)).join('\n\n')
     if (!message.trim()) throw new BackendError('backend openclaw received no message text', 'parse_error')
     const sessionId = openclawSessionId(req.session_id, session?.internalId)
-    const model = req.model === this.name ? null : req.model.slice(`${this.name}/`.length)
-    const args = ['agent', '--local', '--json', '--session-id', sessionId, ...(model ? ['--model', model] : []), '--message-file', '-']
+    const args = ['agent', '--local', '--json', '--session-id', sessionId, ...this.modelArgs(req.model), '--message-file', '-']
 
     const overlay = openclawConfigOverlay(resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true }))
     if (overlay) registerJailReadable(req.jailSpec, overlay.dir)

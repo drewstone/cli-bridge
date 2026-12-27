@@ -65,6 +65,8 @@ export interface OpenclawNativeSessionOptions {
   cwd: string
   /** The OpenClaw session every call of this Bridge session names with `--session-id`. */
   sessionKey: string
+  /** `--model <model>` for a named model, or empty for the Gateway's configured default. */
+  modelArgs: readonly string[]
   mcpServers: Record<string, McpServerSpec> | null
   /** Spawn settings every process of the session shares: jail, lineage, admission. */
   spawn: Pick<SpawnOpts, 'jail' | 'lineageEnv' | 'sessionId' | 'acquireDeadlineMs'>
@@ -207,7 +209,7 @@ export class OpenclawNativeSession implements NativeSession {
 
   /** One `openclaw agent --json` call on the session; its answer is queued into the turn. */
   private async call(state: TurnState, message: string, steerOperation?: string): Promise<void> {
-    const spawned = await this.spawn(['agent', '--json', '--session-id', this.options.sessionKey, '--message-file', '-'])
+    const spawned = await this.spawn(['agent', '--json', '--session-id', this.options.sessionKey, ...this.options.modelArgs, '--message-file', '-'])
     state.calls.add(spawned)
     const stderr = new BoundedDiagnosticBuffer()
     spawned.child.stderr?.on('data', (chunk) => { stderr.append(chunk) })
