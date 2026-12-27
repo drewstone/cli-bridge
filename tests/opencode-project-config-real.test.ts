@@ -20,6 +20,7 @@ import { describe, expect, it } from 'vitest'
 import { materializeMcpServersForOpencode } from '../src/backends/profile-mcp.js'
 import { provisionProfileWorkspace } from '../src/backends/profile-support.js'
 import type { ChatRequest } from '../src/backends/types.js'
+import { prepareOpencodePluginPackage } from '../src/backends/opencode-plugin-deps.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
 const ENABLED = existsSync(BIN) && process.env.CLI_BRIDGE_SKIP_REAL_OPENCODE !== '1'
@@ -65,8 +66,11 @@ function seedProjectLayer(cwd: string): void {
   )
 }
 
+/** The Bridge prepares OpenCode's plugin package before each turn; without it OpenCode's own installer takes a minute. */
+const version = (): string => spawnSync(BIN, ['--version'], { encoding: 'utf8' }).stdout.trim()
+
 describe.skipIf(!ENABLED)('a real opencode process started for an AgentProfile', () => {
-  it('resolves only the profile config, instructions, subagents and tools', () => {
+  it('resolves only the profile config, instructions, subagents and tools', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'opencode-real-'))
     const xdg = mkdtempSync(join(tmpdir(), 'opencode-real-xdg-'))
     const req = profileRequest(cwd)
@@ -84,6 +88,7 @@ describe.skipIf(!ENABLED)('a real opencode process started for an AgentProfile',
         ...provisioned.env,
         ...(mcp ? { OPENCODE_CONFIG: mcp.configPath } : {}),
       }
+      await prepareOpencodePluginPackage(version(), env)
       const debug = (args: string[]): Record<string, unknown> => {
         const run = spawnSync(BIN, args, { cwd, env, encoding: 'utf8', timeout: 180_000 })
         if (run.status !== 0) throw new Error(`opencode ${args.join(' ')} exited ${run.status}: ${run.stderr?.slice(0, 400)}`)
@@ -117,7 +122,7 @@ describe.skipIf(!ENABLED)('a real opencode process started for an AgentProfile',
     }
   }, 240_000)
 
-  it('scopes a profile that generates no config of its own', () => {
+  it('scopes a profile that generates no config of its own', async () => {
     // A manager whose only declared tools are coordination tools arrives with
     // no instructions, no prompt addition, no tools and no permissions, so the
     // materializer emits no `opencode.json`. Scoping has to be a property of
@@ -148,6 +153,7 @@ describe.skipIf(!ENABLED)('a real opencode process started for an AgentProfile',
         XDG_CACHE_HOME: join(xdg, 'cache'),
         ...provisioned.env,
       }
+      await prepareOpencodePluginPackage(version(), env)
       const debug = (args: string[]): Record<string, unknown> => {
         const run = spawnSync(BIN, args, { cwd, env, encoding: 'utf8', timeout: 180_000 })
         if (run.status !== 0) throw new Error(`opencode ${args.join(' ')} exited ${run.status}: ${run.stderr?.slice(0, 400)}`)

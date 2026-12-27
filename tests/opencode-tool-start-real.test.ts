@@ -123,6 +123,7 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
   it('reports native shell outcomes even when command output looks like a failure', async () => {
     const cwd = mkdtempSync(join(scratch, 'exit-'))
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 90_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const req = { cwd, mode: 'byob', model: 'opencode/probe/m', messages: [{ role: 'user', content: 'Check shell outcomes' }] } as ChatRequest
     const calls = new Map<string, string>()
     const results: NonNullable<ChatDelta['tool_results']> = []
@@ -180,6 +181,7 @@ describe.skipIf(!ENABLED)('a real opencode tool call', () => {
   it('reports the call while the tool runs and its outcome when it ends, once each', async () => {
     const cwd = mkdtempSync(join(scratch, 'cwd-'))
     const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 300_000, spawner: hostSpawner })
+    await backend.health() // reads the version that lets it prepare OpenCode's plugin package
     const req: ChatRequest = {
       cwd,
       session_id: 'tool-start-real',
