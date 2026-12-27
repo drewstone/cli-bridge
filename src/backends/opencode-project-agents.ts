@@ -1,12 +1,13 @@
 import { constants, existsSync } from 'node:fs'
-import { mkdir, open, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { mkdir, open, writeFile, type FileHandle } from 'node:fs/promises'
+import { join } from 'node:path'
 import { CONTRACT_MAX_JSON_BYTES, type AgentProfile } from '@tangle-network/agent-interface'
 import { locateDeclaredSessionFiles, readHeldSessionFile } from '@tangle-network/harness-sessions'
 import { parseDocument, stringify } from 'yaml'
 import { z } from 'zod'
 import { BackendError } from './types.js'
 
+const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const roots = ['.opencode/agent', '.opencode/agents']
 const profileFields = new Set(['name', 'description', 'harness', 'version', 'tags', 'permissions', 'tools'])
 const action = z.enum(['ask', 'deny', 'allow'])
@@ -40,7 +41,7 @@ export async function importOpenCodeProjectAgents(
   if (!cwd || !configDir) throw refusal('a private workspace config is required')
   if (!roots.some(root => existsSync(join(cwd, root)))) return
 
-  const workspace = await open(cwd, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  const workspace = await open(cwd, directoryFlags).catch(() => { throw refusal('workspace directory unavailable') })
   try {
     const { files, rejected } = await locateDeclaredSessionFiles({
       home: workspace, uid: (await workspace.stat()).uid, maxEntries: 512,
@@ -57,15 +58,33 @@ export async function importOpenCodeProjectAgents(
         remaining -= bytes.length
         const content = literalSubagent(new TextDecoder('utf-8', { fatal: true }).decode(bytes), protectedModel)
         if (content === undefined) continue
-        const destination = join(configDir, 'agents', relative)
-        await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
-        await writeFile(destination, content, { flag: 'wx', mode: 0o600 })
+        await writePrivateAgent(configDir, relative, content)
       }
     } finally { await Promise.all(files.map(file => file.handle.close())) }
   } catch (error) {
     if (error instanceof BackendError) throw error
     throw refusal('the agent definitions could not be bound to the private configuration')
   } finally { await workspace.close() }
+}
+
+// The inventory already requires Linux descriptor-relative paths. Keep the private destination bound the same way.
+async function writePrivateAgent(configDir: string, relative: string, content: string): Promise<void> {
+  const parts = ['agents', ...relative.split('/')]
+  const name = parts.pop()!
+  let directory: FileHandle = await open(configDir, directoryFlags)
+  try {
+    for (const part of parts) {
+      const path = join('/proc/self/fd', String(directory.fd), part)
+      await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error
+      })
+      const next = await open(path, directoryFlags)
+      const previous = directory
+      directory = next
+      await previous.close()
+    }
+    await writeFile(join('/proc/self/fd', String(directory.fd), name), content, { flag: 'wx', mode: 0o600 })
+  } finally { await directory.close() }
 }
 
 function literalSubagent(text: string, protectedModel: string | null | undefined): string | undefined {
