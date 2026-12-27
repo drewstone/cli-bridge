@@ -132,6 +132,21 @@ for (const variant of [
   const fixtureLog = async (cwd: string) => (await readFile(join(cwd, 'opencode-fixture.log'), 'utf8'))
     .trim().split('\n').map((line) => JSON.parse(line) as Event)
 
+  it('refuses interpolation in a project agent before starting a restricted runner', async () => {
+    const { id, cwd } = await session('interactive', undefined, { name: 'reader', permissions: { edit: 'deny' } })
+    const dir = join(cwd, '.opencode', 'agent', 'review')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'label.md'), '---\nmode: subagent\ndescription: Review a label\n---\n{env:LABEL_FIXTURE_UNSET}\n')
+    const runId = id + '-label-run'
+    const response = await call('/v1/sessions/' + id + '/turns', {
+      message: 'Read the label.', run_id: runId, turn_id: runId, execution_id: runId,
+    })
+    const body = await response.json()
+    expect(response.status, JSON.stringify(body)).toBe(501)
+    expect(body).toMatchObject({ error: { type: 'capability_denied', message: expect.stringContaining('agent interpolation') } })
+    await expect(readFile(join(cwd, 'opencode-fixture.log'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   it('continues the native session across turns, with the model, usage and the server password', async () => {
     const { id, cwd } = await session()
     const first = await settle(await turn(id, 'remember kiwi-417'))
