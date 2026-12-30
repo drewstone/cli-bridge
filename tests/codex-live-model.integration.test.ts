@@ -29,7 +29,9 @@ beforeAll(async () => {
   for (const name of ['CODEX_TANGLE_ROUTER_URL', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN']) vi.stubEnv(name, '')
   bridge = await startServer({
     config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
-      BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex', CODEX_BIN: bin }), port: 0 },
+      BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex', CODEX_BIN: bin,
+      // Codex forks only a session on the user's own Codex home; every other session here is isolated, as by default.
+      BRIDGE_HOST_CONFIGURATION: 'user' }), port: 0 },
     cwd: root, quiet: true, handleSignals: false,
   })
 }, 60_000)
@@ -55,7 +57,7 @@ const call = async (path: string, body?: unknown) => {
 const open = async (model: string, rest: Record<string, unknown> = {}, folder = 'session-') => {
   const id = `live-model-${++counter}`
   const cwd = await mkdtemp(join(root, 'work', folder))
-  const created = await call('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow', ...rest })
+  const created = await call('/v1/sessions', { id, model, cwd, interaction_policy: 'unattended-allow', host_configuration: 'isolated', ...rest })
   expect(created.status, JSON.stringify(created.body)).toBeLessThan(300)
   opened.push(id)
 
@@ -72,6 +74,12 @@ const open = async (model: string, rest: Record<string, unknown> = {}, folder = 
     const selected = await call(`/v1/sessions/${id}/controls`, { model })
     expect(selected.status, JSON.stringify(selected.body)).toBe(200)
   }
+  const fork = async () => {
+    const child = `${id}-fork`
+    const forked = await call(`/v1/sessions/${id}/fork`, { id: child })
+    expect(forked.status, JSON.stringify(forked.body)).toBe(201)
+    opened.push(child)
+  }
   const launches = async () => (await log()).filter((entry) => entry.launched)
   /** Ends the runner between turns; the thread stays in its Codex home, so the next turn continues it in a new process. */
   const loseRunner = async () => {
@@ -82,7 +90,7 @@ const open = async (model: string, rest: Record<string, unknown> = {}, folder = 
     process.kill(pid, 'SIGKILL')
     await vi.waitFor(() => { expect(() => process.kill(pid, 0)).toThrow() }, { timeout: 5_000 })
   }
-  return { id, turn, select, launches, loseRunner }
+  return { id, turn, select, fork, launches, loseRunner }
 }
 
 /** `turn/start` has a `model` field and no `control` or `value`: Codex ignores a field it does not know. */
@@ -118,9 +126,21 @@ it.each([
 it('names the current model when a turn changes the plan mode', async () => {
   const session = await open(`codex/${CHOSEN}`)
   const planning = await session.turn({ provider_options: { permissionMode: 'plan' } })
-  expect(planning.collaborationMode).toMatchObject({ mode: 'plan', settings: { model: CHOSEN } })
+  expect(planning.collaborationMode.mode).toBe('plan')
+  expect(planning.collaborationMode.settings.model).toBe(CHOSEN)
   await session.select(LATER)
-  expect((await session.turn()).collaborationMode).toMatchObject({ mode: 'default', settings: { model: LATER } })
+  const { collaborationMode } = await session.turn()
+  expect(collaborationMode.mode).toBe('default')
+  expect(collaborationMode.settings.model).toBe(LATER)
+}, 60_000)
+
+it('names its own model and effort in plan mode after the session was forked', async () => {
+  const session = await open(`codex/${CHOSEN}`, { host_configuration: 'user' })
+  await session.turn()
+  await session.fork()
+  const { collaborationMode } = await session.turn({ provider_options: { permissionMode: 'plan' } })
+  expect(collaborationMode.settings.model).toBe(CHOSEN)
+  expect(collaborationMode.settings.reasoning_effort).toBeNull()
 }, 60_000)
 
 it('launches through the Router with the whole route as its model', async () => {
@@ -131,8 +151,7 @@ it('launches through the Router with the whole route as its model', async () => 
   const settings = (launch!.argv as string[]).filter((_, at, argv) => argv[at - 1] === '-c')
   expect(settings).toEqual(expect.arrayContaining(['model_provider = "tangle-router"', 'model = "tangle/canary-echo"']))
   expect(settings.filter((setting) => /^model\s*=/u.test(setting))).toEqual(['model = "tangle/canary-echo"'])
-  // The turn repeats the launch's route; it never names a different model.
-  expect(turn.model ?? 'tangle/canary-echo').toBe('tangle/canary-echo')
+  expect(named(turn)).toEqual(only('tangle/canary-echo'))
 }, 60_000)
 
 it('names no model when the session chose none', async () => {

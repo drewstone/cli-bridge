@@ -257,6 +257,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       }
       return reply({ thread: { id: params.threadId }, model: 'fixture-model', reasoningEffort: null })
     }
+    case 'thread/fork': {
+      // The answer names the fork's own model and effort, which need not be this thread's.
+      const id = randomUUID()
+      threads.set(id, { ...threads.get(params.threadId) })
+      reply({ thread: { id, forkedFromId: params.threadId }, model: 'fork-model', reasoningEffort: 'low' })
+      return notify('thread/started', { thread: { id } })
+    }
     case 'turn/start': {
       if (active) return refuse('a turn is already running')
       const turnId = randomUUID()

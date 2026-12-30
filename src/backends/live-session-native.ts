@@ -963,10 +963,11 @@ export class LiveNativeSession implements NativeSession {
   }
 
   private readCodexRecord({ method, params, result }: Record<string, unknown>): void {
-    // The answer that opened the thread names its model and effort.
+    // The answer that opens the thread names its model and effort. Once it is open, an answer with a thread is a
+    // fork's, whose model and effort are not this thread's.
     if (result !== null && typeof result === 'object') {
       const { thread: opened, model, reasoningEffort } = result as Record<string, unknown>
-      if (opened && typeof model === 'string') Object.assign(this.codexThread, { model, effort: typeof reasoningEffort === 'string' ? reasoningEffort : null })
+      if (!this.live && opened && typeof model === 'string') Object.assign(this.codexThread, { model, effort: typeof reasoningEffort === 'string' ? reasoningEffort : null })
       return
     }
     const thread = this.live?.nativeSessionId
