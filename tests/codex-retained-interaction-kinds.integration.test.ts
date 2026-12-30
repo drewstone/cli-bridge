@@ -17,7 +17,7 @@ const BEARER = 'codex-retained-interaction-kinds'
 const MODEL = 'codex/tangle/canary-echo'
 const FIXTURE = join(import.meta.dirname, 'fixtures', 'codex-app-server.cjs')
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
-const PLAN_MODE = { mode: 'plan', settings: { model: 'fixture-model', reasoning_effort: null, developer_instructions: null } }
+const PLAN_MODE = { mode: 'plan', settings: { model: 'tangle/canary-echo', reasoning_effort: null, developer_instructions: null } }
 
 type Event = Record<string, any>
 type Answer = { outcome: 'accepted' | 'declined'; data?: Record<string, unknown> }

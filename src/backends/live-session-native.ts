@@ -287,9 +287,9 @@ export interface OpenNativeSessionOptions {
   toolChoiceNone?: { method: string; params: unknown } | BackendError
   /** Open by forking `resumeSessionId` instead of continuing it. */
   fork?: boolean
-  /** What each turn's prompt carries for the row's controls (Codex's model, a `turn/start` field). */
+  /** What each turn's prompt carries beside its text (OpenCode's output schema). */
   turnControls?: Array<{ method: string; params: unknown }>
-  /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort). */
+  /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort); a later `set` replaces them. */
   controls?: Array<{ control: NativeSessionControl; value: string }>
   /** The digest of the output schema the session was launched with; a turn's end must carry a value for it. */
   outputSchemaDigest?: string
@@ -476,15 +476,20 @@ export class LiveNativeSession implements NativeSession {
       this.live = live
       this.routeServerRequests(live)
       if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
-      for (const { control, value } of this.options.controls ?? []) await Promise.race([live.set(control, value), aborted])
+      for (const { control, value } of this.options.controls ?? []) {
+        await Promise.race([live.set(control, value), aborted])
+        this.recordSet(control, value)
+      }
     } catch (error) {
       if (error instanceof BackendError) throw error
       const detail = acpErrorDetail(error)
-      // A config option or model the agent refused is the request's, and no prompt was sent.
+      // A config option or model the agent refused is the request's, and no prompt was sent. Codex only keeps its
+      // model for the next turn, so whatever failed here is not the model's doing.
+      const controls = launch.kind === 'codex-app-server' ? [] : this.options.controls ?? []
       const asked = [...(setup?.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`) ?? []),
-        ...(this.options.controls?.map(({ control, value }) => `${control} ${JSON.stringify(value)}`) ?? [])].join(', ') || 'session setup'
+        ...controls.map(({ control, value }) => `${control} ${JSON.stringify(value)}`)].join(', ') || 'session setup'
       if (error instanceof UnsupportedOnWire || error instanceof ControlRefusedOnWire
-        || ((setup?.config.length || this.options.afterOpen || this.options.controls?.length) && /config|option|model|mode|effort/iu.test(detail))) {
+        || ((setup?.config.length || this.options.afterOpen || controls.length) && /config|option|model|mode|effort/iu.test(detail))) {
         throw new BackendError(`${name} refused the session's ${asked}: ${this.publicDetail(detail)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
@@ -546,7 +551,7 @@ export class LiveNativeSession implements NativeSession {
           next = null
           stop = undefined
           this.codexThread.plan = null
-          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode, turnControls)] }, signal)
+          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode)] }, signal)
           for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
             yield* state.steered.splice(0)
             yield* this.childFrames()
@@ -628,15 +633,13 @@ export class LiveNativeSession implements NativeSession {
    * The mode parameter of a Codex turn. Codex keeps a thread's mode until a turn names another, so a turn names it
    * only when it differs from the thread's: a thread never asked to plan never sends the parameter.
    */
-  private collaboration(mode: TurnMode, turnControls: ReadonlyArray<{ params: unknown }>): Array<{ method: string; params: unknown }> {
+  private collaboration(mode: TurnMode): Array<{ method: string; params: unknown }> {
     const thread = this.codexThread
     if (this.launch.kind !== 'codex-app-server' || mode === thread.mode) return []
-    const named = Object.assign({}, ...turnControls.map(({ params }) => params)) as { model?: string; effort?: string }
-    const model = named.model ?? thread.model
-    if (!model) throw new BackendError(`${this.options.name} did not name the thread model, which a change of collaboration mode needs`, 'upstream')
+    if (!thread.model) throw new BackendError(`${this.options.name} did not name the thread model, which a change of collaboration mode needs`, 'upstream')
     thread.mode = mode
     return [{ method: 'turn/start', params: { collaborationMode: { mode,
-      settings: { model, reasoning_effort: named.effort ?? thread.effort, developer_instructions: null } } } }]
+      settings: { model: thread.model, reasoning_effort: thread.effort, developer_instructions: null } } } }]
   }
 
   /**
@@ -837,6 +840,10 @@ export class LiveNativeSession implements NativeSession {
 
   async set(control: NativeSessionControl, value: string): Promise<void> {
     await this.control(`set ${control}`, (live) => live.set(control, value))
+    this.recordSet(control, value)
+  }
+
+  private recordSet(control: NativeSessionControl, value: string): void {
     if (control === 'mode') {
       this.claudeWire.mode = value
       this.modeBeforePlan = null

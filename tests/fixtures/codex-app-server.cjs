@@ -242,6 +242,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize': return reply({ userAgent: 'fixture/0.169.0', codexHome: home, platformFamily: 'unix', platformOs: 'linux' })
     case 'initialized': return undefined
     case 'thread/start': {
+      if (path.basename(process.cwd()).startsWith('broken-config-')) return refuse('failed to load config: invalid model table')
       const id = randomUUID()
       threads.set(id, { memory: null, mode: 'default', planned: null })
       reply({ thread: { id, cwd: params.cwd }, model: 'fixture-model', reasoningEffort: null })
