@@ -20,8 +20,9 @@ import {
   nativeContextContinuationTurnDigest,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
+import { RetainedSessionService } from '../src/sessions/retained.js'
 import { SessionStore } from '../src/sessions/store.js'
 
 const BEARER = 'claude-retained-observed-boundary'
@@ -53,8 +54,12 @@ readline.createInterface({ input: process.stdin }).on('line', (raw) => {
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'queued' })
   emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'started' })
   emit({ type: 'user', uuid: id('u'), parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text }] } })
-  finish('RAN ' + text)
-  emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'completed' })
+  const answer = () => {
+    finish('RAN ' + text)
+    emit({ type: 'command_lifecycle', command_uuid: message.uuid, state: 'completed' })
+  }
+  if (text.startsWith('slow ')) setTimeout(answer, 3000)
+  else answer()
   // The turn Claude Code starts by itself when a background task ends after the caller's turn.
   if (text === 'wake') setTimeout(() => {
     system('init', { model: 'claude-sonnet', permissionMode: 'default' })
@@ -101,6 +106,21 @@ describe('retained Claude session: a continuation that names the boundary the ru
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     throw new Error(`timed out waiting for ${what}`)
+  }
+
+  /** Holds the next `count` continuations at the door of the session service, then lets all in at once. */
+  const letInTogether = (count: number): (() => void) => {
+    const enter = RetainedSessionService.prototype.continueNative
+    const waiting: Array<() => void> = []
+    const door = vi.spyOn(RetainedSessionService.prototype, 'continueNative').mockImplementation(
+      function (this: RetainedSessionService, ...request: Parameters<typeof enter>) {
+        return new Promise<Awaited<ReturnType<typeof enter>>>((resolve, reject) => {
+          waiting.push(() => { enter.apply(this, request).then(resolve, reject) })
+          if (waiting.length === count) for (const go of waiting) go()
+        })
+      },
+    )
+    return () => door.mockRestore()
   }
 
   /** A native continuation of `source`'s run that expects `expected`, as the Agent Interface defines it. */
@@ -240,7 +260,7 @@ describe('retained Claude session: a continuation that names the boundary the ru
 
     // What a Bridge leaves when its host goes down at that moment: the operation, and no run under its id.
     await bridge.close()
-    const lost = continuation('operation-over-restart', 'third', source, source)
+    const lost = continuation('operation-over-restart', 'slow third', source, source)
     const store = new SessionStore(join(root, 'state'))
     try {
       const known = store.getRetainedControlOperation('operation-before-restart')
@@ -251,21 +271,27 @@ describe('retained Claude session: a continuation that names the boundary the ru
     } finally {
       store.close()
     }
-    bridge = await start()
+    // The runner answers after three seconds, so a retry that queued for its own turn would give up first and
+    // store its failure as the operation's outcome, over the run that succeeds.
+    vi.stubEnv('BRIDGE_RETAINED_INPUT_QUEUE_TIMEOUT_MS', '1000')
+    bridge = await start().finally(() => vi.unstubAllEnvs())
 
     try {
-      // Two callers retry at once: one run, and the same answer for both.
+      // Two callers retry, and both have read "nothing ran" before either starts the run: one run, one answer.
+      const reopen = letInTogether(2)
       const retries = await Promise.all([lost, lost].map(async (request) => await call(`/v1/sessions/${id}/continue`, request)))
+        .finally(reopen)
       for (const again of retries) {
         const body = await again.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
         expect(again.status, JSON.stringify(body)).toBe(200)
         expect(['accepted', 'replayed']).toContain(body.acknowledgement.status)
-        expect(body.result?.text).toContain('RAN third')
+        expect(body.result?.text).toContain('RAN slow third')
       }
       // Asked for once more, it answers with the run it had, and the runner hears nothing new.
-      const replayed = await (await call(`/v1/sessions/${id}/continue`, lost)).json() as { acknowledgement: Acknowledgement }
+      const replayed = await (await call(`/v1/sessions/${id}/continue`, lost)).json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
       expect(replayed.acknowledgement.status).toBe('replayed')
-      expect(turnsReceived()).toEqual(['turn "first"', 'turn "second"', 'turn "third"'])
+      expect(replayed.result?.text).toContain('RAN slow third')
+      expect(turnsReceived()).toEqual(['turn "first"', 'turn "second"', 'turn "slow third"'])
     } finally {
       await call(`/v1/sessions/${id}/close`, {})
     }
