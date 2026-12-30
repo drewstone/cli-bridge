@@ -53,6 +53,7 @@ install_gemini() {
 install_pi() {
   # Qualified by tests/pi-native-handled-real.test.ts: older RPC versions
   # do not distinguish a handled prompt from an accepted model run.
+  # tests/runtime-consumer/package.json pins the same version: the tests run what this installs.
   npm install -g @earendil-works/pi-coding-agent@1.0.2
 }
 

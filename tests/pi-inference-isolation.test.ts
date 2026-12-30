@@ -43,6 +43,7 @@ import type { Spawner } from '../src/executors/types.js'
 import { scopedHostSpawner } from '../src/executors/scoped-host.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 import { parseSafeRetainedEnv } from '../src/sessions/retained/contract.js'
+import { piBin, piReadPaths } from './real-pi.js'
 
 const tempDirs: string[] = []
 
@@ -153,18 +154,8 @@ function tempDir(prefix: string): string {
   return dir
 }
 
-function resolvePiBin(): string | null {
-  const configured = process.env.PI_BIN?.trim()
-  if (configured && existsSync(configured)) return configured
-  try {
-    const found = execFileSync('which', ['pi'], { encoding: 'utf8' }).trim()
-    return found && existsSync(found) ? found : null
-  } catch {
-    return null
-  }
-}
-
-const realPiBin = resolvePiBin()
+// Pi runs only on Linux: it requires a bubblewrap fs-jail.
+const linux = process.platform === 'linux'
 const realPiMcpAdapterDir = join(
   process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), '.pi', 'agent'),
   'npm',
@@ -283,7 +274,7 @@ describe('Pi inference credential isolation', () => {
 
   // Reads /proc/self/environ to prove what a descendant actually inherits. /proc exists only on
   // Linux, which is also the only platform where pi runs at all: it requires a bubblewrap fs-jail.
-  it.skipIf(process.platform !== 'linux')('starts from an allowlist, so ambient provider aliases never reach a child or descendant', () => {
+  it.skipIf(!linux)('starts from an allowlist, so ambient provider aliases never reach a child or descendant', () => {
     const childEnv = piToolProcessEnvironment({
       HOME: '/home/test',
       PATH: process.env.PATH,
@@ -1589,7 +1580,7 @@ describe('Pi inference credential isolation', () => {
     }
     spawner.executionEnvironment = 'host'
     const backend = new PiBackend({
-      bin: realPiBin ?? 'pi',
+      bin: piBin,
       timeoutMs: 0,
       spawner,
       transportResolver: async () => {
@@ -1612,7 +1603,7 @@ describe('Pi inference credential isolation', () => {
       throw new Error('must not spawn')
     }
     const backend = new PiBackend({
-      bin: realPiBin ?? 'pi',
+      bin: piBin,
       timeoutMs: 0,
       spawner,
       transportResolver: async () => {
@@ -1683,7 +1674,7 @@ describe('Pi inference credential isolation', () => {
     )).rejects.not.toThrow(leaked)
   })
 
-  it.skipIf(!realPiBin || !realPiMcpAdapterAvailable)(
+  it.skipIf(!linux || !realPiMcpAdapterAvailable)(
     'loads request MCP from the installed adapter in a real read-confined Pi run',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-mcp-')
@@ -1726,7 +1717,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 30_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => fixtureTransport({
@@ -1752,6 +1743,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           mcp: {
             mcpServers: {
@@ -1771,7 +1763,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!linux)(
     'lowers a profile model cap in real Pi traffic without mutating the operator catalog',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-cap-')
@@ -1843,7 +1835,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 30_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: createPiInferenceTransportResolver({
@@ -1866,6 +1858,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -1898,7 +1891,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!linux)(
     'confines a real Pi Bash turn to its workspace and exact persistent session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-isolation-')
@@ -1947,7 +1940,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 60_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -1993,6 +1986,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2073,6 +2067,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-resumed'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
         }
         delete resumedRequest.profile_materialization_receipt
@@ -2109,7 +2104,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!linux)(
     'persists an interrupted native first turn before resuming the exact Pi session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-interrupt-cwd-')
@@ -2157,7 +2152,7 @@ describe('Pi inference credential isolation', () => {
       if (!address || typeof address === 'string') throw new Error('fake upstream did not listen')
 
       const backend = new PiBackend({
-        bin: realPiBin!,
+        bin: piBin,
         timeoutMs: 0,
         spawner: scopedHostSpawner,
         transportResolver: async ({ provider, model }) => fixtureTransport({
@@ -2184,6 +2179,7 @@ describe('Pi inference credential isolation', () => {
           root: join(cwd, '.agent-home-first'),
           projectDir: cwd,
           readConfine: true,
+          extraReadablePaths: piReadPaths,
         },
       }
       const firstController = new AbortController()
@@ -2241,6 +2237,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-second'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
         }
         const resumedSession: SessionRecord = {
@@ -2273,7 +2270,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!linux)(
     'records and refuses an extra model request made directly by a real Pi Bash tool',
     async () => {
       const cwd = tempDir('cli-bridge-pi-proxy-bypass-')
@@ -2308,7 +2305,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 40_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -2337,6 +2334,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2393,7 +2391,7 @@ describe('Pi inference credential isolation', () => {
     50_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!linux)(
     'rejects a wrong-model request from a real Pi Bash tool and preserves failure evidence',
     async () => {
       const cwd = tempDir('cli-bridge-pi-wrong-model-')
@@ -2428,7 +2426,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 40_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -2457,6 +2455,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2504,17 +2503,17 @@ describe('Pi inference credential isolation', () => {
     50_000,
   )
 
-  it.skipIf(process.env.CLI_BRIDGE_REAL_PI_ROUTER_TESTS !== '1' || !realPiBin)(
+  it.skipIf(process.env.CLI_BRIDGE_REAL_PI_ROUTER_TESTS !== '1' || !linux)(
     'preserves prompt-cache usage through real Pi and Tangle Router DeepSeek V4 Flash',
     async () => {
       const cwd = tempDir('cli-bridge-pi-router-cache-')
       const sourceSessionDir = tempDir('cli-bridge-pi-router-sessions-')
       const backend = new PiBackend({
-        bin: realPiBin!,
+        bin: piBin,
         timeoutMs: 0,
         spawner: scopedHostSpawner,
         transportResolver: createPiInferenceTransportResolver({
-          bin: realPiBin!,
+          bin: piBin,
           sessionDir: sourceSessionDir,
         }),
       })
@@ -2544,6 +2543,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-first'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: profile,
         }
@@ -2583,6 +2583,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-second'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: profile,
         }
