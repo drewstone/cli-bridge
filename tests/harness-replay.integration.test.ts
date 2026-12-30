@@ -136,6 +136,46 @@ it('persists native final output and usage, replays exact suffixes, and binds re
   }
 }, 15000)
 
+it('settles a json_object run on the last JSON of its final message, and never skips later JSON to an earlier answer', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-final-json-'))
+  const bin = join(root, 'native.cjs')
+  await writeFile(bin, nativeProcess)
+  await chmod(bin, 0o755)
+  const server = await startServer(root, bin)
+  const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``
+  const [draft, answer] = [{ approved: false }, { approved: true, body: 'Use:\n```ts\nx()\n```' }]
+  const refused = undefined
+  const messages: Array<[string, unknown]> = [
+    [`The answer follows.\n\n${json(answer)}\n\nThat covers the review.`, answer],
+    [`Draft:\n${json(draft)}\nCorrected:\n${json(answer)}\nDone.`, answer],
+    [`Reasons first.\n\`\`\`\n${JSON.stringify(answer)}\n\`\`\``, answer],
+    [`Reasons first.\n\n${JSON.stringify(answer)}`, answer],
+    [`${json(draft)}\nCorrected:\n${JSON.stringify(answer)}`, refused],
+    [`${json(draft)}\nCorrected:\n\`\`\`json\n{"approved":`, refused],
+    ['{"approved":1e999}', refused],
+    ['[1]', refused],
+  ]
+  try {
+    for (const [index, [message, expected]] of messages.entries()) {
+      await writeFile(join(root, 'native-case.json'), JSON.stringify([
+        { type: 'system', subtype: 'init', session_id: 'final-json-session' },
+        { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
+        { type: 'result', subtype: 'success', session_id: 'final-json-session', result: message,
+          usage: { input_tokens: 1, output_tokens: 1 } },
+      ]))
+      const response = await dispatch(server.url, { model: 'claude-code/protocol-fixture', cwd: root, mode: 'byob', stream: true,
+        messages: [{ role: 'user', content: 'final JSON' }], response_format: { type: 'json_object' }, run_id: `final-json-${index}` })
+      const text = await response.text()
+      expect(frames(text).filter((frame) => Object.hasOwn(frame, 'final_output')).map((frame) => frame.final_output), message)
+        .toEqual(expected === refused ? [] : [expected])
+      if (expected === refused) expect(text, message).toContain('Harness completed without a final JSON object')
+    }
+  } finally {
+    await server.stop()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 60_000)
+
 it('refuses rotated and expired replay cursors after an actual native process completes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-native-cursor-'))
   const bin = join(root, 'native.cjs')
