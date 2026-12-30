@@ -1,28 +1,32 @@
 /**
  * The Pi every machine tests: 1.0.2, the version scripts/install-harness.sh installs, pinned in
- * tests/runtime-consumer/package.json so that no `pnpm` script finds it on PATH. A missing Pi fails the test file that
- * needs it, and no variable names another: a user's own Pi or prime-agent is never started.
+ * tests/runtime-consumer/package.json and, with its checksum, in pnpm-lock.yaml. `pnpm install` fetches it before any
+ * test; neither it nor its sibling packages have install scripts, and pnpm-workspace.yaml allows none of theirs.
  *
- * Pi starts only where the network is closed, and this file tries the network instead of believing a setting. On an open
- * one `piRuns` is false and `piBin` names nothing that exists, and `inClosedNetwork` runs the test file once more in a
- * box that has 127.0.0.1 and nothing else. Where no box opens, that test is skipped as NOT RUN, and vitest.config.ts
- * counts those files at the end; the release check (tools/affected-tests.mjs) sets CLI_BRIDGE_REQUIRE_CLOSED_NETWORK=1,
- * and there it fails.
+ * Pi is a real agent program, so a test starts it in one place only: a box (bwrap) with 127.0.0.1 and no other network,
+ * an empty home, no variable of the caller, and no file of the machine but system programs, Node, this checkout's code
+ * and its packages. `inClosedNetwork` runs the calling test file in it. A box that does not open or close fails the
+ * file. macOS and Windows have no such box: there the file says NOT RUN, and vitest.config.ts counts those files.
  */
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createSocket } from 'node:dgram'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
+import { homedir, networkInterfaces } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { it } from 'vitest'
 
-process.env.PI_OFFLINE = '1' // no catalog refresh, version check, package update or tool download
-process.env.PI_TELEMETRY = '0' // no install report
-delete process.env.PI_BIN
-delete process.env.PRIME_BIN
-
-const pinned = fileURLToPath(new URL(
-  './runtime-consumer/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js', import.meta.url))
+const root = fileURLToPath(new URL('..', import.meta.url))
+const pinned = join(root, 'tests/runtime-consumer/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js')
 if (!existsSync(pinned)) throw new Error(`The tests need Pi, and ${pinned} does not exist. Run pnpm install.`)
+
+/** Whether a test may start Pi here: only inside the box. */
+export const piRuns = process.env.CLI_BRIDGE_PI_BOX === '1'
+/** The pinned Pi itself, for the one test a person switches on by hand to talk to a paid model. */
+export const pinnedPi = realpathSync(pinned)
+export const piBin = piRuns ? pinnedPi : '/NOT-RUN-needs-a-closed-network/pi'
+/** What a read jail must show beside Pi's own directory: the tree of its dependencies, in pnpm's shared store `links/`. */
+export const piReadPaths = [/^(.*?\/(?:links|node_modules))\//u.exec(pinnedPi)?.[1]].filter((path) => path !== undefined)
 
 /** Whether the kernel has no route to `address`. A UDP `connect` looks the route up and sends nothing. */
 const unreachable = (type: 'udp4' | 'udp6', address: string) => new Promise<boolean>((resolve) => {
@@ -31,31 +35,46 @@ const unreachable = (type: 'udp4' | 'udp6', address: string) => new Promise<bool
   const answer = (error?: NodeJS.ErrnoException) => resolve(['ENETUNREACH', 'EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(error?.code ?? ''))
   socket.on('error', answer).connect(443, address, (error?: Error) => { socket.close(); answer(error) })
 })
-const closed = await unreachable('udp4', '1.1.1.1') && await unreachable('udp6', '2606:4700:4700::1111')
 
-/** Whether a test may start Pi here. */
-export const piRuns = process.platform === 'linux' && closed
-/** The pinned Pi itself, for the one test a person switches on by hand to talk to a paid model. */
-export const pinnedPi = realpathSync(pinned)
-export const piBin = piRuns ? pinnedPi : '/NOT-RUN-needs-a-closed-network/pi'
-/** What a read jail must show beside Pi's own directory: the tree of its dependencies, in pnpm's shared store `links/`. */
-export const piReadPaths = [/^(.*?\/(?:links|node_modules))\//u.exec(pinnedPi)?.[1]].filter((path) => path !== undefined)
+// The box is tried, not believed: a test file that finds one of these does not load, and fails.
+if (piRuns) {
+  const wrong = [
+    ...await unreachable('udp4', '1.1.1.1') && await unreachable('udp6', '2606:4700:4700::1111') ? [] : ['a way out of the network'],
+    ...Object.keys(networkInterfaces()).filter((name) => name !== 'lo').map((name) => `the network device ${name}`),
+    ...readdirSync(homedir()).map((name) => `${name} in the home`),
+    ...Object.keys(process.env).filter((name) => /KEY|TOKEN|SECRET|PASSWORD|_BIN$/u.test(name) && name !== 'OPENCODE_BIN').map((name) => `the variable ${name}`),
+    ...(process.env.PATH ?? '').split(delimiter).flatMap((dir) => ['pi', 'prime-agent'].map((name) => join(dir, name))).filter(existsSync),
+  ]
+  if (wrong.length) throw new Error(`Pi does not start: its box has ${wrong.join(', ')}.`)
+}
 
-const BOX = ['--dev-bind', '/', '/', '--unshare-net', '--die-with-parent', '--setenv', 'CLI_BRIDGE_IN_CLOSED_NETWORK', '1']
+const box = () => [
+  '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-net', '--die-with-parent', '--clearenv',
+  '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/tmp/home',
+  ...['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc/ld.so.cache', '/etc/alternatives', '/etc/passwd', '/etc/group']
+    .flatMap((path) => ['--ro-bind-try', path, path]),
+  ...(process.execPath.startsWith('/nix/store/') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
+  ...[process.execPath, ...piReadPaths.filter((path) => !path.startsWith(root)),
+    ...['package.json', 'tsconfig.json', 'vitest.config.ts', 'src', 'tests'].map((name) => join(root, name))]
+    .flatMap((path) => ['--ro-bind', path, path]),
+  '--bind', join(root, 'node_modules'), join(root, 'node_modules'), // Vitest writes its own cache there.
+  ...Object.entries({ CLI_BRIDGE_PI_BOX: '1', HOME: '/tmp/home', TMPDIR: '/tmp', LANG: 'C.UTF-8', NO_COLOR: '1',
+    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+    PI_OFFLINE: '1', PI_TELEMETRY: '0', // no catalog refresh, version check, download or install report even tried
+    CLI_BRIDGE_REQUIRE_REAL_PI: '1', CLI_BRIDGE_REQUIRE_LANDLOCK: '1', // a missing jail fails too
+  }).flatMap(([name, value]) => ['--setenv', name, value]),
+  '--chdir', root,
+]
 
-/** Call once in every file that starts Pi, with its `import.meta.url`. */
+/** Call once in every file that starts Pi, with its `import.meta.url`: runs that file in the box, where its Pi tests are on. */
 export function inClosedNetwork(url: string): void {
   if (piRuns) return
-  if (process.env.CLI_BRIDGE_IN_CLOSED_NETWORK) throw new Error('The box without a network still has a way out.')
-  const opens = process.env.CLI_BRIDGE_REQUIRE_CLOSED_NETWORK === '1' || spawnSync('bwrap', [...BOX, 'true']).status === 0
-  it.skipIf(!opens)(opens ? 'passes with Pi, in a box without a network' : 'NOT RUN: needs a closed network', async () => {
-    const { CLI_BRIDGE_REAL_PI_ROUTER_TESTS: _paid, ...env } = process.env
-    const root = fileURLToPath(new URL('..', import.meta.url))
-    const output = await new Promise<string>((resolve, reject) => {
-      execFile('bwrap', [...BOX, process.execPath, 'node_modules/vitest/vitest.mjs', 'run', fileURLToPath(url)],
-        { cwd: root, env: { ...env, NO_COLOR: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 590_000, killSignal: 'SIGKILL' },
+  const linux = process.platform === 'linux'
+  it.skipIf(!linux)(linux ? 'passes with Pi, in a box without a network' : 'NOT RUN: needs a closed network', async () => {
+    console.log(await new Promise<string>((resolve, reject) => {
+      execFile('bwrap', [...box(), process.execPath, 'node_modules/vitest/vitest.mjs', 'run', '--reporter=verbose', fileURLToPath(url)],
+        { maxBuffer: 64 * 1024 * 1024, timeout: 590_000, killSignal: 'SIGKILL' },
         (error, stdout, stderr) => error ? reject(new Error(`${error.message}\n${stdout}\n${stderr}`)) : resolve(stdout))
-    })
-    console.log(output)
+    }))
   }, 600_000)
 }
