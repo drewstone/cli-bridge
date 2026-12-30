@@ -254,11 +254,14 @@ describe('retained Claude session: a continuation that names the boundary the ru
     bridge = await start()
 
     try {
-      const again = await call(`/v1/sessions/${id}/continue`, lost)
-      const body = await again.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
-      expect(again.status, JSON.stringify(body)).toBe(200)
-      expect(body.acknowledgement.status).toBe('accepted')
-      expect(body.result?.text).toContain('RAN third')
+      // Two callers retry at once: one run, and the same answer for both.
+      const retries = await Promise.all([lost, lost].map(async (request) => await call(`/v1/sessions/${id}/continue`, request)))
+      for (const again of retries) {
+        const body = await again.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
+        expect(again.status, JSON.stringify(body)).toBe(200)
+        expect(['accepted', 'replayed']).toContain(body.acknowledgement.status)
+        expect(body.result?.text).toContain('RAN third')
+      }
       // Asked for once more, it answers with the run it had, and the runner hears nothing new.
       const replayed = await (await call(`/v1/sessions/${id}/continue`, lost)).json() as { acknowledgement: Acknowledgement }
       expect(replayed.acknowledgement.status).toBe('replayed')
