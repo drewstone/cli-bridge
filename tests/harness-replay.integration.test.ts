@@ -179,6 +179,18 @@ for (const specimen of [
   { name: 'partial native token receipt', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 11, output_tokens: 13 } },
   { name: 'absent native usage becomes an explicit estimate', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: null },
   { name: 'observed zero is measured', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+  { name: "a subagent's calls count beside the main conversation's", models: ['actual-provider-a'], observed: ['actual-provider-a'],
+    // Totals of a recorded turn with one subagent (agent-sdk's harness-sessions fixture claude-stream/agent.jsonl).
+    main: { input_tokens: 6, cache_read_input_tokens: 47_005, cache_creation_input_tokens: 24_306, output_tokens: 695 },
+    byModel: {
+      'actual-provider-a': { inputTokens: 6, cacheReadInputTokens: 47_005, cacheCreationInputTokens: 24_306, outputTokens: 695 },
+      'actual-provider-b': { inputTokens: 4, cacheReadInputTokens: 19_954, cacheCreationInputTokens: 20_615, outputTokens: 386 },
+    },
+    usage: { input_tokens: 10, cache_read_input_tokens: 66_959, cache_creation_input_tokens: 44_921, output_tokens: 1081 } },
+  { name: 'a turn that ends in two results keeps both', models: ['actual-provider-a'], observed: ['actual-provider-a'],
+    earlier: { 'actual-provider-a': { inputTokens: 6, cacheReadInputTokens: 47_005, cacheCreationInputTokens: 24_306, outputTokens: 1_364 } },
+    byModel: { 'actual-provider-a': { inputTokens: 4, cacheReadInputTokens: 19_954, cacheCreationInputTokens: 20_615, outputTokens: 99 } },
+    usage: { input_tokens: 10, cache_read_input_tokens: 66_959, cache_creation_input_tokens: 44_921, output_tokens: 1_463 } },
 ]) {
   it(`preserves provider evidence through actual Claude child, HTTP and SQLite replay: ${specimen.name}`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'bridge-provider-evidence-'))
@@ -192,8 +204,10 @@ for (const specimen of [
       { type: 'system', subtype: 'init', session_id: 'evidence-session', model: 'init-is-not-an-observation' },
       ...specimen.models.map((model) => ({ type: 'assistant', isApiErrorMessage: specimen.apiError,
         message: { id: 'same-provider-message', model, usage: { input_tokens: 999, output_tokens: 999 }, content: [{ type: 'text', text: 'fixture text' }] } })),
+      ...(specimen.earlier ? [{ type: 'result', subtype: 'success', session_id: 'evidence-session', result: 'first', usage: nativeUsage, model_usage_since_last_result: specimen.earlier }] : []),
       { type: 'result', subtype: 'success', session_id: 'evidence-session', result: 'fixture text',
-        ...(nativeUsage === null ? {} : { usage: nativeUsage }),
+        ...(nativeUsage === null ? {} : { usage: specimen.main ?? nativeUsage }),
+        ...(specimen.byModel ? { model_usage_since_last_result: specimen.byModel } : {}),
         ...(specimen.cost === undefined ? {} : { total_cost_usd: specimen.cost }) },
     ]))
     const body = { model: 'claude-code/requested-only', cwd: root, mode: 'byob', stream: true,
