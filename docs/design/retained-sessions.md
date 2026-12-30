@@ -174,7 +174,7 @@ Each text part and other bounded string still accepts at most 16,384 characters,
 
 Canonical raw provider events use Agent Interface's 1 MiB serialized JSON content bound.
 This preserves long provider message echoes in the retained event log while keeping finite JSON and structural limits.
-A tool's error, output or arguments, or a raw frame that does not fit the contract is cut where the event is numbered (`src/runs/fit-event.ts`): it keeps its start and end and says how long it was, and the run goes on. A tool's arguments are cut only when the event does not fit without that. A text or reasoning part longer than an event keeps its start, and its deltas carry all of it.
+A tool's error, output or arguments, or a raw frame that does not fit the contract is cut where the event is numbered (`src/runs/fit-event.ts`): it keeps its start and end and says how long it was, and the run goes on. A tool's arguments are cut only when the event does not fit without that. Text or reasoning longer than an event goes on in a further part, so none of it is cut.
 
 The `parts` union accepts strict `text`, `file`, and `image` records with bounded `filename`, `mediaType`, `url`, `path`, and `content` fields where the part type permits them.
 

@@ -30,7 +30,7 @@ import {
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
-import { growText, type OpenText } from '../../runs/fit-event.js'
+import { growPart, type OpenPart } from '../../runs/fit-event.js'
 import type { Run } from '../../runs/registry.js'
 import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
@@ -169,7 +169,7 @@ function settledStatus(failure: string | null): StreamEvent {
  * one text part with that call's usage; the settle frame ends the turn with the first failure.
  */
 function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
+  const { backendName } = input
   return (event) => {
     const type = String(event.type ?? '')
     if (type === OPENCLAW_TURN_SETTLED) {
@@ -179,7 +179,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
     const text = typeof event.text === 'string' ? event.text : ''
     const usage = recordValue(event.usage)
     return [
-      ...(text ? textEvents('text', sessionId, run.id, { index: input.content.next++, text: '' }, text) : []),
+      ...(text ? textEvents('text', input, { index: input.content.next++, text: '' }, text) : []),
       ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
         freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
         cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
@@ -190,9 +190,9 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 /**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
- * starts when the other kind, a tool call or an interaction comes between; a tool call is one tool part. The settle frame
- * carries the turn's usage. A subagent's update is a `child-task` event; its own tool calls and a steer's receipt
- * stay raw.
+ * starts when an event cannot hold it, or the other kind, a tool call or an interaction comes between; a tool call is
+ * one tool part. The settle frame carries the turn's usage. A subagent's update is a `child-task` event; its own tool
+ * calls and a steer's receipt stay raw.
  */
 function liveStep(
   input: NativeTurnInput,
@@ -201,7 +201,7 @@ function liveStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let open: OpenText & { kind: 'text' | 'reasoning'; index: number } | null = null
+  let open: OpenPart & { kind: 'text' | 'reasoning' } | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
   return (frame) => {
     const type = String(frame.type ?? '')
@@ -233,7 +233,7 @@ function liveStep(
       const delta = stringValue(event.delta)
       if (!delta) return []
       if (open?.kind !== kind) open = { kind, index: input.content.next++, text: '' }
-      return textEvents(kind, sessionId, run.id, open, delta)
+      return textEvents(kind, input, open, delta)
     }
     if (kind === 'tool') {
       const id = stringValue(event.id)
@@ -425,18 +425,16 @@ export function nativeResponseFor(request: InteractionRequest, response: Interac
 /** The events that add this text to its open part: one, or several when one event cannot hold it. */
 function textEvents(
   type: 'text' | 'reasoning',
-  sessionId: string,
-  runId: string,
-  open: OpenText & { index: number },
+  { sessionId, run: { id: runId }, content }: NativeTurnInput,
+  open: OpenPart,
   gained: string,
 ): StreamEvent[] {
-  const messageID = boundedRuntimeId(`${runId}:message:${open.index}`)
-  return [...growText(open, gained)].map(({ text, delta }) => ({
+  return [...growPart(open, gained, () => content.next++)].map(({ index, text, delta }) => ({
     type: 'message.part.updated',
     part: {
-      id: boundedRuntimeId(`${runId}:message:${open.index}:${type}`),
+      id: boundedRuntimeId(`${runId}:message:${index}:${type}`),
       sessionID: boundedRuntimeId(sessionId),
-      messageID,
+      messageID: boundedRuntimeId(`${runId}:message:${index}`),
       type,
       text,
     },

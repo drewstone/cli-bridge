@@ -94,8 +94,8 @@ async function turn(message: string): Promise<{ events: StreamEvent[]; status: s
   return { events, status: run.status }
 }
 
-const said = (events: StreamEvent[]): { text: string; delta: string }[] => events.flatMap((event) =>
-  event.type === 'message.part.updated' && event.part.type === 'text' ? [{ text: event.part.text, delta: event.delta ?? '' }] : [])
+const said = (events: StreamEvent[]): { id: string; text: string; delta: string }[] => events.flatMap((event) =>
+  event.type === 'message.part.updated' && event.part.type === 'text' ? [{ id: event.part.id, text: event.part.text, delta: event.delta ?? '' }] : [])
 
 it('keeps a run going through tool calls whose text or arguments do not fit an event', async () => {
   const { events, status } = await turn('tools')
@@ -131,13 +131,14 @@ it('keeps a run going through an answer longer than an event, and the session af
   const deltas = parts.map(({ delta }) => delta).join('')
   expect(deltas.length).toBe(essay.length)
   expect(deltas === essay).toBe(true)
-  // The part's text is the answer so far, until an event cannot hold it; then its start stays the same.
-  const marker = '\n[… the rest of this part is in its deltas …]'
-  expect(parts.every(({ text }, index) => text.endsWith(marker) ? essay.startsWith(text.slice(0, -marker.length))
-    : text === parts.slice(0, index + 1).map(({ delta }) => delta).join(''))).toBe(true)
-  const long = new Set(parts.filter(({ text }) => text.endsWith(marker)).map(({ text }) => text))
-  expect(long.size).toBe(1)
-  expect(Buffer.byteLength(JSON.stringify([...long][0]))).toBeGreaterThan(700_000)
+  // Each part's text is all it has gained, so the parts together are the whole answer too.
+  const whole = new Map<string, string>()
+  for (const { id, text, delta } of parts) {
+    whole.set(id, (whole.get(id) ?? '') + delta)
+    expect(text === whole.get(id)).toBe(true)
+  }
+  expect(whole.size).toBeGreaterThan(1)
+  expect([...whole.values()].join('') === essay).toBe(true)
 
   const next = await turn('again')
   expect(next.status).toBe('done')

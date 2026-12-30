@@ -1,5 +1,5 @@
 /**
- * Fits an agent's own content to the canonical event contract: a text where it is read (`growText`), and anything else at
+ * Fits an agent's own content to the canonical event contract: a text where it is read (`growPart`), and anything else at
  * the one place every event is numbered (`fitCanonicalEvent`).
  *
  * A tool, a model or a runner decides how long its text is, and the contract refuses an event whose text is too long.
@@ -32,22 +32,25 @@ export function fitCanonicalEvent(input: StreamEvent): StreamEvent {
   return CanonicalStreamEventSchema.parse(event)
 }
 
-/** A text or reasoning part being written. Once an event cannot hold its text, it stays as it is and only deltas follow. */
-export interface OpenText { text: string; full?: boolean }
+/** A text or reasoning part being written: all its text so far, which every event of the part repeats. */
+export interface OpenPart { index: number; text: string }
 
-/** Adds text to a part, as many times as it takes for each delta to fit an event beside the part's text so far. */
-export function* growText(open: OpenText, gained: string): Generator<{ text: string; delta: string }> {
+/** Adds text to the open part, in deltas that each fit an event beside that part, and opens the next part when it is full. */
+export function* growPart(open: OpenPart, gained: string, nextIndex: () => number): Generator<OpenPart & { delta: string }> {
   for (let rest = gained; rest;) {
     const delta = startWithin(rest, PART_DELTA_BYTES)
     rest = rest.slice(delta.length)
-    if (!open.full) {
-      const text = open.text + delta
-      const kept = startWithin(text, PART_TEXT_BYTES)
-      open.full = kept.length < text.length
-      open.text = open.full ? `${kept}\n[… the rest of this part is in its deltas …]` : text
-    }
-    yield { text: open.text, delta }
+    const text = open.text + delta
+    if (startWithin(text, PART_TEXT_BYTES) === text) open.text = text
+    else [open.index, open.text] = [nextIndex(), delta]
+    yield { ...open, delta }
   }
+}
+
+/** A turn's whole answer as one text the contract accepts. */
+export function fittedAnswer(text: string): string {
+  const kept = startWithin(text, CONTRACT_MAX_JSON_BYTES - 1_024)
+  return kept === text ? text : `${kept}\n[… cut here: ${text.length} chars in all …]`
 }
 
 type Issues = NonNullable<ReturnType<typeof CanonicalStreamEventSchema.safeParse>['error']>['issues']
