@@ -210,11 +210,13 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       else process.env.GIT_CONFIG_GLOBAL = previous
     }
   })
-  await t.test('a live session answers two turns in a row', async () => {
+  await t.test('a live session asks the Router for its model on every turn, and for the one selected later from then on', async () => {
     const signal = AbortSignal.timeout(60_000)
+    seen.length = 0
     const native = await backend.startNativeSession({ model: 'codex/openai/gpt-5.5', messages: [] }, null, signal)
     try {
-      for (const turn of [1, 2]) {
+      for (const turn of [1, 2, 3, 4]) {
+        if (turn === 3) await native.set('model', 'openai/gpt-5.4')
         const frames = []
         for await (const frame of native.turn('say pong', signal)) frames.push(frame)
         const seenFrames = `turn ${turn}: ${JSON.stringify(frames)}`
@@ -222,6 +224,8 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
         assert.equal(frames.at(-1).error, undefined, seenFrames)
         assert.ok(frames.some(({ event }) => event?.kind === 'text' && event.delta.includes('pong')), seenFrames)
       }
+      assert.deepEqual(seen.filter((row) => row.url?.endsWith('/responses')).map((row) => row.model),
+        ['openai/gpt-5.5', 'openai/gpt-5.5', 'openai/gpt-5.4', 'openai/gpt-5.4'])
     } finally {
       await native.close()
     }
