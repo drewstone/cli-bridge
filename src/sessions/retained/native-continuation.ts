@@ -248,8 +248,8 @@ export class RetainedNativeContinuation {
           input.sessionId,
           input.runId,
         )
+        // An earlier attempt recorded this operation and admitted no run, so the runner never got it.
         if (recovered) return recovered
-        return this.transportFailure(input.request, 'native continuation operation has no recoverable state')
       }
 
       const preflight = this.preflight(input.sessionId, input.request)
@@ -322,7 +322,7 @@ export class RetainedNativeContinuation {
     const decoded = decodeStoredContinuation(stored)
     if (!decoded) return null
     if (decoded.status === 'pending') {
-      if (!decoded.actualBoundary) return null
+      if (!decoded.actualBoundary || !this.store.getRetainedRun(runId)) return null
       return this.admissionResult(request, sessionId, runId, decoded.actualBoundary)
     }
     if (
@@ -458,6 +458,7 @@ export class RetainedNativeContinuation {
     }
   }
 
+  /** The operation's outcome, or null when it may run: no attempt so far was admitted as a run. */
   private async recoverExisting(
     stored: Record<string, unknown>,
     request: NativeContextContinuationRequest,
@@ -471,7 +472,9 @@ export class RetainedNativeContinuation {
 
     const live = this.runs.get(runId)
     const durable = this.store.getRetainedRun(runId)
-    if (!live && (!durable || !isTerminalSnapshot(durable.snapshot))) {
+    // The run is recorded before the runner gets the message, so without one nothing was sent.
+    if (!live && !durable) return null
+    if (!live && durable && !isTerminalSnapshot(durable.snapshot)) {
       return this.settle(request, runId, this.unknownSession(
         request,
         'the server restarted after native continuation admission; the operation will not be repeated',
@@ -597,6 +600,12 @@ export class RetainedNativeContinuation {
     outcome: AgentNativeContextContinuationResult,
   ): Promise<NativeContinuationResult> {
     const parsed = AgentNativeContextContinuationResultSchema.parse(outcome)
+    // A failure that the caller may retry and that admitted no run stays pending: storing it would
+    // answer every retry of the operation with it, also once the Bridge could take the message.
+    if (parsed.acknowledgement.status === 'transport_failure' && parsed.acknowledgement.retryable
+      && !this.runs.get(runId) && !this.store.getRetainedRun(runId)) {
+      return this.responseForOutcome(parsed, false)
+    }
     try {
       this.store.updateRetainedControlOperation(request.operationId, request.requestDigest, {
         status: 'completed',
