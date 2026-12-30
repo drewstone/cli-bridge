@@ -3,7 +3,7 @@
  * a model call beside the turn's own, and the Bridge refuses a turn with a call Pi did not report.
  *
  * Needs Linux with a filesystem jail; CLI_BRIDGE_REQUIRE_REAL_PI=1 makes a missing one a failure. The real Pi is the
- * pinned one (real-pi.ts).
+ * pinned one, and runs only in a closed network (real-pi.ts).
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -14,7 +14,7 @@ import { PiBackend, piEnforcingJail } from '../src/backends/pi.js'
 import type { ChatDelta } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import { testPiInferenceTransport } from './pi-inference-fixture.js'
-import { piBin, piReadPaths } from './real-pi.js'
+import { inClosedNetwork, piBin, piReadPaths, piRuns } from './real-pi.js'
 
 const jail = await piEnforcingJail('bwrap') ? 'bwrap' : await piEnforcingJail('landlock') ? 'landlock' : undefined
 
@@ -87,7 +87,9 @@ const answered = ({ deltas }: { deltas: ChatDelta[] }) => {
   expect(deltas.at(-1)?.finish_reason).toMatch(/^(?:stop|tool_calls)$/u)
 }
 
-describe.skipIf(!jail)(`a real Pi's own summaries (${piBin}, ${jail ?? 'no jail'})`, () => {
+inClosedNetwork(import.meta.url)
+
+describe.skipIf(!jail || !piRuns)(`a real Pi's own summaries (${piBin}, ${jail ?? 'no jail'})`, () => {
   it('counts a summary and its tokens', async () => {
     const result = await secondTurn()
     expect(result).toMatchObject({ failure: undefined, calls: 2, summaries: 1 })

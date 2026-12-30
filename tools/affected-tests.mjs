@@ -65,6 +65,8 @@ if (process.argv.includes('--run')) {
   const guest = process.env.BEELINK_GATE_LEDGER_SOCKET && share.includes(grants)
   const node = share.filter((test) => test.endsWith('.mjs'))
   const unit = share.filter((test) => !node.includes(test) && !(guest && test === grants))
+  // In the release check a file that starts Pi must find its closed network (tests/real-pi.ts); elsewhere it may skip.
+  if (process.env.BEELINK_GATE_SHARD) process.env.CLI_BRIDGE_REQUIRE_CLOSED_NETWORK = '1'
   const failed = []
   let exit = 0
   for (const [command, ...args] of [guest && ['bash', 'tools/check-git-grants.sh', grants],
