@@ -104,7 +104,7 @@ test('packed production install embeds isolated HTTP services and runs the exist
   await writeFile(join(root, 'consumer.mjs'), `
     import assert from 'node:assert/strict';
     import { randomBytes } from 'node:crypto';
-    import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+    import { existsSync, statSync } from 'node:fs';
     import { createServer } from 'node:net';
     import { once } from 'node:events';
     import { join } from 'node:path';
@@ -146,14 +146,8 @@ test('packed production install embeds isolated HTTP services and runs the exist
     assert.deepEqual(localModels, []);
     assert.equal(existsSync(directory), false);
     await assert.rejects(listLocalModels({ config: missingConfig, signal: AbortSignal.abort() }), { name: 'AbortError' });
-    const nativeCodexHome = join(process.cwd(), 'codex-login-check');
-    mkdirSync(nativeCodexHome, { mode: 0o700 });
-    process.env.CODEX_HOME = nativeCodexHome;
-    delete process.env.CODEX_API_KEY; delete process.env.CODEX_ACCESS_TOKEN; delete process.env.OPENAI_API_KEY;
-    const native = await rootSeatProbe({ config: { ...missingConfig, codexBin: process.env.PACKAGE_NATIVE_CODEX } });
-    assert.deepEqual(native.find((seat) => seat.harness === 'codex'), {
-      harness: 'codex', provider: null, status: 'signed_out', authMode: 'unknown', source: 'native_status', fix: 'codex login',
-    });
+    // What a real Codex answers this probe is in codex-router.integration.mjs, in its closed network.
+    assert.equal((await rootSeatProbe({ config: missingConfig, harnesses: ['codex'] }))[0].status, 'missing');
     await assert.rejects(startServer({ config: { ...base, host: '0.0.0.0' }, handleSignals: false }), /BRIDGE_BEARER/);
     assert.equal(existsSync(directory), false);
     const partialDirectory = join(process.cwd(), 'partial');
@@ -227,7 +221,6 @@ test('packed production install embeds isolated HTTP services and runs the exist
   `)
   const embedded = await execute(process.execPath, [join(root, 'consumer.mjs')], {
     cwd: root, timeout: 180_000, maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, PACKAGE_NATIVE_CODEX: join(repo, 'node_modules/.bin/codex') },
   })
   assert.equal(embedded.stdout.trim(), 'packed embedding PASS')
   // node:sqlite's load-time experimental warning would print into every embedding application's stderr on Node 22.

@@ -9,7 +9,7 @@
  * Pi starts: the Bridge's retry then runs a fresh Pi under the same jail with its own transport directory.
  *
  * Needs Linux with Landlock and python3; CLI_BRIDGE_REQUIRE_LANDLOCK=1 makes a missing one a failure. The real Pi is
- * the pinned one, and runs only in a closed network (real-pi.ts): Landlock leaves the network to its host.
+ * the pinned one, and runs only in a closed network (closed-network.ts): Landlock leaves the network to its host.
  */
 import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -22,7 +22,8 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
-import { inClosedNetwork, piBin, piReadPaths, piRuns } from './real-pi.js'
+import { closedNetwork, inBox } from './closed-network.js'
+import { piBin, piReadPaths } from './real-pi.js'
 
 const launcher = fileURLToPath(new URL('../src/jail/landlock-exec.py', import.meta.url))
 const landlock = spawnSync('python3', ['-I', '-S', launcher, '--probe'], { encoding: 'utf8' })
@@ -64,9 +65,9 @@ const reaches = (port: number) => new Promise<string>((resolve) => {
   socket.once('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
 })
 
-inClosedNetwork(import.meta.url)
+closedNetwork(import.meta.url, it)
 
-describe.skipIf(!enabled || !piRuns)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.trim() || 'unavailable'}, ${piBin})`, () => {
+describe.skipIf(!enabled || !inBox)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.trim() || 'unavailable'}, ${piBin})`, () => {
   const saved = { ...process.env }
   const bodies: string[] = [], authorizations: string[] = []
   let base: string, model: Server, bridge: BridgeServer

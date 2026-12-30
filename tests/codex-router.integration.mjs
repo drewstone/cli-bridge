@@ -2,7 +2,7 @@
 // against a loopback fake Router. Records only request shape facts, never header values.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -10,12 +10,15 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 
+const { closedNetwork, inBox } = await tsImport('./closed-network.ts', import.meta.url)
 const { CodexBackend } = await tsImport('../src/backends/codex.ts', import.meta.url)
 const { confirmedExecReport, publicCodexStderr } = await tsImport('../src/backends/codex-diagnostics.ts', import.meta.url)
 const { BoundedDiagnosticBuffer } = await tsImport('../src/backends/diagnostic-buffer.ts', import.meta.url)
 const { hostSpawner } = await tsImport('../src/executors/host.ts', import.meta.url)
 const { hostRequestJail } = await tsImport('../src/jail/host-request.ts', import.meta.url)
 const { LinuxBwrapJail } = await tsImport('../src/jail/linux-bwrap.ts', import.meta.url)
+const { detectLocalSeats } = await tsImport('../src/local-seats.ts', import.meta.url)
+const { loadConfig } = await tsImport('../src/config.ts', import.meta.url)
 const { ensurePrivateDataDirectory } = await tsImport('../src/runtime/single-instance.ts', import.meta.url)
 const nativeCodex = resolve('node_modules/.bin/codex')
 
@@ -55,7 +58,9 @@ const server = createServer((req, res) => {
   })
 })
 
-test('codex Router mode dials the Router responses API with the full slug', async (t) => {
+closedNetwork(import.meta.url, test)
+
+test('codex Router mode dials the Router responses API with the full slug', { skip: !inBox, timeout: 120_000 }, async (t) => {
   t.after(() => { server.close() })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const savedRouterUrl = process.env.CODEX_TANGLE_ROUTER_URL
@@ -131,11 +136,20 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
   assert.deepEqual(resumed.flatMap(d => d.provider_models ?? []), [])
   seen.length = 0
 
-  if (new LinuxBwrapJail().isAvailable()) await t.test('a confined read-only plan can read the base and rejects Git publication before Git runs', async () => {
+  assert.ok(new LinuxBwrapJail().isAvailable(), 'the Bridge\'s own jail must open inside the box')
+  await t.test('a confined read-only plan can read the base and rejects Git publication before Git runs', async () => {
     const cwd = join(home, 'work')
     const remote = join(home, 'base.git')
     await mkdir(cwd)
-    execFileSync('git', ['clone', '--quiet', '--no-local', '--bare', '--depth', '1', '.', remote])
+    // The box shows no history of this checkout, so the base is one commit of its own.
+    const source = join(home, 'source')
+    await mkdir(source)
+    await copyFile('package.json', join(source, 'package.json'))
+    const git = (...args) => execFileSync('git', ['-C', source, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args])
+    git('init', '--quiet')
+    git('add', 'package.json')
+    git('commit', '--quiet', '-m', 'base')
+    execFileSync('git', ['clone', '--quiet', '--no-local', '--bare', source, remote])
     const base = execFileSync('git', ['--git-dir', remote, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
     const config = join(home, 'gitconfig')
     execFileSync('git', ['config', '--file', config, 'url.' + remote + '.insteadOf', 'https://github.com/example/repo.git'])
@@ -210,6 +224,14 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       else process.env.GIT_CONFIG_GLOBAL = previous
     }
   })
+  await t.test('a Codex nobody signed in reads as signed out', async () => {
+    const signedOut = join(home, 'signed-out')
+    await mkdir(signedOut, { mode: 0o700 })
+    assert.deepEqual(await detectLocalSeats({ harnesses: ['codex'], env: { PATH: process.env.PATH, HOME: signedOut, CODEX_HOME: signedOut },
+      config: { ...loadConfig({ BRIDGE_DATA_DIR: join(home, 'seats'), BRIDGE_BACKENDS: '' }), codexBin: nativeCodex } }), [{
+      harness: 'codex', provider: null, status: 'signed_out', authMode: 'unknown', source: 'native_status', fix: 'codex login',
+    }])
+  })
   await t.test('a live session asks the Router for its model on every turn, and for the one selected later from then on', async () => {
     const signal = AbortSignal.timeout(60_000)
     seen.length = 0
@@ -230,4 +252,4 @@ test('codex Router mode dials the Router responses API with the full slug', asyn
       await native.close()
     }
   })
-}, 120_000)
+})

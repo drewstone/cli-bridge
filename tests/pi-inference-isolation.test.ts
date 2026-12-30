@@ -43,7 +43,8 @@ import type { Spawner } from '../src/executors/types.js'
 import { scopedHostSpawner } from '../src/executors/scoped-host.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 import { parseSafeRetainedEnv } from '../src/sessions/retained/contract.js'
-import { inClosedNetwork, piBin, piReadPaths, piRuns } from './real-pi.js'
+import { closedNetwork, inBox } from './closed-network.js'
+import { piBin, piReadPaths } from './real-pi.js'
 
 const tempDirs: string[] = []
 
@@ -171,7 +172,7 @@ const SENTINELS = {
   GH_TOKEN: 'daemon-github-sentinel-113',
 } as const
 
-inClosedNetwork(import.meta.url)
+closedNetwork(import.meta.url, it)
 
 describe('Pi inference credential isolation', () => {
   it('carries an OpenAI response fingerprint in the Pi response-model field', () => {
@@ -1677,7 +1678,7 @@ describe('Pi inference credential isolation', () => {
   })
 
   // Runs nowhere yet: the box's home is empty, and pi-mcp-adapter is not one of the pinned packages.
-  it.skipIf(!piRuns || !realPiMcpAdapterAvailable)(
+  it.skipIf(!inBox || !realPiMcpAdapterAvailable)(
     'loads request MCP from the installed adapter in a real read-confined Pi run',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-mcp-')
@@ -1766,7 +1767,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!piRuns)(
+  it.skipIf(!inBox)(
     'lowers a profile model cap in real Pi traffic without mutating the operator catalog',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-cap-')
@@ -1894,7 +1895,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!piRuns)(
+  it.skipIf(!inBox)(
     'confines a real Pi Bash turn to its workspace and exact persistent session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-isolation-')
@@ -2107,7 +2108,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!piRuns)(
+  it.skipIf(!inBox)(
     'persists an interrupted native first turn before resuming the exact Pi session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-interrupt-cwd-')
@@ -2273,7 +2274,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!piRuns)(
+  it.skipIf(!inBox)(
     'records and refuses an extra model request made directly by a real Pi Bash tool',
     async () => {
       const cwd = tempDir('cli-bridge-pi-proxy-bypass-')
@@ -2394,7 +2395,7 @@ describe('Pi inference credential isolation', () => {
     50_000,
   )
 
-  it.skipIf(!piRuns)(
+  it.skipIf(!inBox)(
     'rejects a wrong-model request from a real Pi Bash tool and preserves failure evidence',
     async () => {
       const cwd = tempDir('cli-bridge-pi-wrong-model-')

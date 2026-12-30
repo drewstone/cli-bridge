@@ -20,7 +20,7 @@ import { nativeObject, nativeIdentifier as safeNativeId } from '../lib/native-st
 
 /**
  * The oldest Codex whose public app-server import protocol (thread/start, thread/resume, thread/inject_items) passed
- * tests/codex-context-transfer-real.test.ts (the pinned devDependency, or CLI_BRIDGE_CODEX_CONFORMANCE_BIN).
+ * tests/codex-context-transfer-real.test.ts (the pinned devDependency).
  */
 export const CODEX_NATIVE_IMPORT_SINCE = '0.164.0'
 
