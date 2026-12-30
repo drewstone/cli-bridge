@@ -27,6 +27,7 @@ import {
   type NativeContextContinuationTurn,
   type TokenUsage,
 } from '@tangle-network/agent-interface'
+import { fittedAnswer } from '../../runs/fit-event.js'
 import type { Run, RunRegistry } from '../../runs/registry.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { retainedBoundaryBinding, RetainedBoundaryError } from './context-boundary.js'
@@ -581,7 +582,7 @@ export class RetainedNativeContinuation {
     }
     const failure = live?.failure()
     return AgentTurnResultSchema.parse({
-      text,
+      text: fittedAnswer(text),
       success: snapshot.status === 'done',
       ...(snapshot.status === 'done'
         ? {}
