@@ -27,7 +27,7 @@
  */
 
 import { describe, expect, it, beforeEach, afterEach } from 'vitest'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -416,58 +416,22 @@ describe('per-backend materializer produces a launchable stdio MCP server', () =
     }
   }, 10_000)
 
-  it('codex config.toml — round-trips through the real codex parser when available', async () => {
-    // Defence-in-depth: spawn codex itself, point it at our synthetic
-    // CODEX_HOME, and ask `codex mcp list` to enumerate. If codex
-    // parses our TOML, the server name appears; if codex changed its
-    // schema, the test surfaces the regression before users hit it.
-    // Skipped silently when codex isn't installed (CI envs without
-    // the user's CLI subscription).
-    const { spawnSync } = await import('node:child_process')
-    const which = spawnSync('which', ['codex'])
-    if (which.status !== 0) {
-      // eslint-disable-next-line no-console
-      console.warn('skipping codex round-trip — codex not on PATH')
-      return
-    }
-    const specs = specsForServer()
-    const m = materializeMcpServersForCodex(specs)
-    expect(m).not.toBeNull()
-    if (!m) return
+  it('codex config.toml — a TOML parser reads back a launchable server', async () => {
+    const m = materializeMcpServersForCodex(specsForServer())!
     try {
-      const result = spawnSync('codex', ['mcp', 'list'], {
-        env: { ...process.env, CODEX_HOME: m.homePath },
+      // Python's own parser stands in for Codex's: Node has none.
+      const read = spawnSync('python3', ['-c', 'import json, sys, tomllib; print(json.dumps(tomllib.load(sys.stdin.buffer)["mcp_servers"]))'], {
+        input: readFileSync(join(m.homePath, 'config.toml')),
         encoding: 'utf-8',
-        timeout: 30_000,
       })
-      expect(result.status).toBe(0)
-      expect(result.stdout).toContain('echo')
-    } finally {
-      m.cleanup()
-    }
-  }, 45_000)
-
-  it('codex config.toml — TOML stanza parses back to a launchable spec', async () => {
-    const specs = specsForServer()
-    const m = materializeMcpServersForCodex(specs)
-    expect(m).not.toBeNull()
-    if (!m) return
-    try {
-      const toml = readFileSync(join(m.homePath, 'config.toml'), 'utf-8')
-      // Don't pull in a TOML lib — assert the lines we expect and
-      // re-derive command/args/env from the source spec for the
-      // spawn probe (the TOML file is what codex reads; spec is the
-      // truth our materializer wrote it from).
-      expect(toml).toContain('[mcp_servers.echo]')
-      expect(toml).toContain(`command = "${process.execPath}"`)
-      // Args entry must be a TOML array of strings.
-      expect(toml).toMatch(/args = \["[^"]*mini-mcp\.cjs", "expected-arg-value"\]/)
-      // env inline table — TOML requires quoted strings, unquoted bare keys.
-      expect(toml).toContain('env = { MCP_ECHO_KEY = "expected-env-value" }')
-      const spec = specs.echo!
-      const reply = await probeStdioMcp(spec.command, spec.args, spec.env)
+      expect(read.status, read.stderr).toBe(0)
+      const servers = JSON.parse(read.stdout) as ReturnType<typeof specsForServer>
+      expect(servers).toEqual(specsForServer())
+      const entry = servers.echo!
+      const reply = await probeStdioMcp(entry.command, entry.args, entry.env)
       expect(reply.echoArg).toBe('expected-arg-value')
       expect(reply.echoEnv).toBe('expected-env-value')
+      expect(reply.gotMethod).toBe('initialize')
     } finally {
       m.cleanup()
     }

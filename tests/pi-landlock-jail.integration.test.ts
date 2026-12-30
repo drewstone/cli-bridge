@@ -8,12 +8,11 @@
  * The Bridge runs Pi through a pass-through wrapper that, in a workspace holding `.fail-first-pi`, exits once before
  * Pi starts: the Bridge's retry then runs a fresh Pi under the same jail with its own transport directory.
  *
- * Needs Linux with Landlock and python3, and a real Pi: PI_BIN, else `pi` on PATH (a gate installs
- * @earendil-works/pi-coding-agent). CLI_BRIDGE_REQUIRE_LANDLOCK=1 makes a missing prerequisite a failure.
+ * Needs Linux with Landlock and python3; CLI_BRIDGE_REQUIRE_LANDLOCK=1 makes a missing one a failure. The real Pi is
+ * the pinned one, and runs only in a closed network (real-pi.ts): Landlock leaves the network to its host.
  */
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { connect } from 'node:net'
@@ -23,22 +22,17 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
+import { inClosedNetwork, piBin, piReadPaths, piRuns } from './real-pi.js'
 
 const launcher = fileURLToPath(new URL('../src/jail/landlock-exec.py', import.meta.url))
 const landlock = spawnSync('python3', ['-I', '-S', launcher, '--probe'], { encoding: 'utf8' })
-const piBin = process.env.PI_BIN?.trim() || (() => {
-  try { return execFileSync('sh', ['-c', 'command -v pi'], { encoding: 'utf8' }).trim() || null } catch { return null }
-})()
-const enabled = process.platform === 'linux' && landlock.status === 0 && Boolean(piBin)
+const enabled = process.platform === 'linux' && landlock.status === 0
 const BEARER = `pi-landlock-${randomBytes(8).toString('hex')}`
 const nonce = (label: string) => `${label}-${randomBytes(6).toString('hex')}`
 const UPSTREAM_KEY = nonce('upstream-key')
 const HOST_SECRET = nonce('host-secret')
 const SIBLING_SECRET = nonce('sibling-secret')
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
-// An npm-prefix install keeps Pi's entry under dist/ and its dependencies beside it: the operator grants that tree
-// read-only. A Nix or global install already lies under a granted toolchain path.
-const piInstall = piBin ? /^(.*?\/node_modules)\//u.exec(realpathSync(piBin))?.[1] : undefined
 
 /** An OpenAI-compatible model: a call without a tool result asks Pi's bash tool to run `probe`; one carrying it replies. */
 function syntheticModel(probe: () => string, bodies: string[], authorizations: string[]): Server {
@@ -70,7 +64,9 @@ const reaches = (port: number) => new Promise<string>((resolve) => {
   socket.once('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'))
 })
 
-describe.skipIf(!enabled)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.trim() || 'unavailable'}, ${piBin ?? 'no pi'})`, () => {
+inClosedNetwork(import.meta.url)
+
+describe.skipIf(!enabled || !piRuns)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.trim() || 'unavailable'}, ${piBin})`, () => {
   const saved = { ...process.env }
   const bodies: string[] = [], authorizations: string[] = []
   let base: string, model: Server, bridge: BridgeServer
@@ -95,7 +91,7 @@ describe.skipIf(!enabled)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.
     process.env.PATH = `${tools}${delimiter}${saved.PATH}`
     // Pi's turns run in the jail through this wrapper; the Bridge's own Pi calls (auth, version) pass straight through.
     const wrapper = join(tools, 'pi')
-    await writeFile(wrapper, `#!/bin/sh\nif [ -e .fail-first-pi ]; then rm -f .fail-first-pi; echo injected-first-attempt-exit >&2; exit 1; fi\nexec ${quote(realpathSync(piBin!))} "$@"\n`, { mode: 0o700 })
+    await writeFile(wrapper, `#!/bin/sh\nif [ -e .fail-first-pi ]; then rm -f .fail-first-pi; echo injected-first-attempt-exit >&2; exit 1; fi\nexec ${quote(piBin)} "$@"\n`, { mode: 0o700 })
 
     model = syntheticModel(() => probe, bodies, authorizations)
     model.listen(0, '127.0.0.1')
@@ -114,7 +110,7 @@ describe.skipIf(!enabled)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.
     bridge = await startServer({
       config: { ...loadConfig({ ...process.env, BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
         BRIDGE_DATA_DIR: join(base, 'state'), BRIDGE_BACKENDS: 'pi', PI_BIN: join(base, 'tools', 'pi'), BRIDGE_JAIL_MODE: 'fs-jail',
-        BRIDGE_JAIL_BACKEND: 'landlock', BRIDGE_JAIL_HOST_EGRESS_ENFORCED: '1', ...(piInstall ? { BRIDGE_JAIL_RO_PATHS: piInstall } : {}) }), port: 0 },
+        BRIDGE_JAIL_BACKEND: 'landlock', BRIDGE_JAIL_HOST_EGRESS_ENFORCED: '1', BRIDGE_JAIL_RO_PATHS: piReadPaths.join(',') }), port: 0 },
       cwd: base, quiet: true, handleSignals: false,
     })
     console.log(`kernel=${spawnSync('uname', ['-r'], { encoding: 'utf8' }).stdout.trim()} Landlock ABI=${landlock.stdout.trim()} pi=${piBin}`)
@@ -185,6 +181,6 @@ describe.skipIf(!enabled)(`Pi under the Landlock fs-jail (ABI ${landlock.stdout.
   }, 120_000)
 })
 
-it('required Landlock and Pi qualification is explicit', () => {
-  if (process.env.CLI_BRIDGE_REQUIRE_LANDLOCK === '1') expect(enabled, landlock.stderr || `Landlock ${landlock.status}, pi ${piBin}`).toBe(true)
+it('required Landlock qualification is explicit', () => {
+  if (process.env.CLI_BRIDGE_REQUIRE_LANDLOCK === '1') expect(enabled, landlock.stderr || `Landlock ${landlock.status}`).toBe(true)
 })

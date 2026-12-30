@@ -1,5 +1,5 @@
 /**
- * Two runs of one prime session through a real Bridge listener and real prime-agent. Each run starts prime's daemon
+ * Two runs of one prime session through a real Bridge listener. Each run starts prime's daemon
  * at its own socket, in a session of its own; a daemon left running after its run keeps the session's runtime lease,
  * and the session's next run is refused ("This session is currently open in another Rust build of Prime Agent").
  * The first run calls prime's Python tool, as the Conformance abort verb's turn does.
@@ -10,10 +10,12 @@ import type { AddressInfo } from 'node:net'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
-const bin = process.env.PRIME_BIN ?? spawnSync('sh', ['-c', 'command -v prime-agent'], { encoding: 'utf8' }).stdout.trim()
+// The stand-in keeps prime-agent's own rules here; no variable names a user's own prime-agent.
+const bin = fileURLToPath(new URL('./fixtures/prime-agent.mjs', import.meta.url))
 
 /** prime-agent daemons still running on a socket under this test's tmpdir. */
 function daemons(socketRoot: string): string[] {
@@ -21,7 +23,7 @@ function daemons(socketRoot: string): string[] {
   return listed.filter((line) => line.includes('--mode daemon') && line.includes(socketRoot))
 }
 
-describe.skipIf(!bin)('one prime session across runs', () => {
+describe('one prime session across runs', () => {
   const saved = ['FIXTURE_PRIME_KEY', 'TMPDIR'].map((name) => [name, process.env[name]] as const)
   let root: string, bridge: BridgeServer, model: Server
   beforeAll(async () => {

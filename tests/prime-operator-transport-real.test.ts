@@ -4,19 +4,20 @@
  * reaches it. The Bridge starts prime-agent from an environment allowlist; without the host's proxy and CA settings
  * there every model call fails with "Connection error." (kind model_transport).
  */
-import { spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
-const bin = process.env.PRIME_BIN ?? spawnSync('sh', ['-c', 'command -v prime-agent'], { encoding: 'utf8' }).stdout.trim()
+// The stand-in keeps prime-agent's own rules here; no variable names a user's own prime-agent.
+const bin = fileURLToPath(new URL('./fixtures/prime-agent.mjs', import.meta.url))
 const MODEL_ORIGIN = 'http://model.proxied.invalid'
 
-describe.skipIf(!bin)('prime-agent behind the host\'s proxy', () => {
+describe('prime-agent behind the host\'s proxy', () => {
   const transport = ['HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'FIXTURE_PRIME_KEY']
   const saved = transport.map((name) => [name, process.env[name]] as const)
   const proxied: string[] = []

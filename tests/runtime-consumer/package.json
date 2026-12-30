@@ -6,6 +6,7 @@
     "test": "tsx --test bridge-cache-accounting.consumer.ts capability-discovery.consumer.ts retained-replacement.consumer.ts sse-reencoder.consumer.ts"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.0.2",
     "@tangle-network/agent-core": "1.0.4",
     "@tangle-network/agent-eval": "1.0.34",
     "@tangle-network/agent-interface": "5.10.30",
