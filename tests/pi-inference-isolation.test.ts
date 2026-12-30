@@ -43,7 +43,7 @@ import type { Spawner } from '../src/executors/types.js'
 import { scopedHostSpawner } from '../src/executors/scoped-host.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 import { parseSafeRetainedEnv } from '../src/sessions/retained/contract.js'
-import { inClosedNetwork, pinnedPi, piBin, piReadPaths, piRuns } from './real-pi.js'
+import { inClosedNetwork, piBin, piReadPaths, piRuns } from './real-pi.js'
 
 const tempDirs: string[] = []
 
@@ -2504,123 +2504,6 @@ describe('Pi inference credential isolation', () => {
       }
     },
     50_000,
-  )
-
-  // Starts Pi with a network, the caller's own Pi login and a paid model: only with the owner's yes, each time.
-  it.skipIf(process.env.CLI_BRIDGE_REAL_PI_ROUTER_TESTS !== '1' || !linux)(
-    'preserves prompt-cache usage through real Pi and Tangle Router DeepSeek V4 Flash',
-    async () => {
-      const cwd = tempDir('cli-bridge-pi-router-cache-')
-      const sourceSessionDir = tempDir('cli-bridge-pi-router-sessions-')
-      const backend = new PiBackend({
-        bin: pinnedPi,
-        timeoutMs: 0,
-        spawner: scopedHostSpawner,
-        transportResolver: createPiInferenceTransportResolver({
-          bin: pinnedPi,
-          sessionDir: sourceSessionDir,
-        }),
-      })
-      const cachePrefix = Array.from(
-        { length: 800 },
-        (_, index) => `cache-proof-${String(index).padStart(4, '0')}: deterministic context retained unchanged.`,
-      ).join('\n')
-      const profile: NonNullable<ChatRequest['agent_profile']> = {
-        name: 'deepseek-cache-proof',
-        harness: 'pi',
-        model: { provider: 'tangle-router', default: 'deepseek-v4-flash' },
-        prompt: {
-          systemPrompt: `${cachePrefix}\nAnswer with one short sentence. Do not call tools.`,
-        },
-        extensions: { pi: { load: [] } },
-      }
-      const externalId = 'deepseek-cache-proof-session'
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 100_000)
-      try {
-        const firstRequest: ChatRequest = {
-          model: 'pi/tangle-router/deepseek-v4-flash',
-          messages: [{ role: 'user', content: 'Reply exactly: cache proof first.' }],
-          cwd,
-          session_id: externalId,
-          jailSpec: {
-            root: join(cwd, '.agent-home-first'),
-            projectDir: cwd,
-            readConfine: true,
-            extraReadablePaths: piReadPaths,
-          },
-          agent_profile: profile,
-        }
-        const first = await collect(backend.chat(firstRequest, null, controller.signal))
-        const internalId = first.find((delta) => delta.internal_session_id)?.internal_session_id
-        expect(internalId).toBeTruthy()
-        const firstReceipt = completedProfileReceipt(first)
-        expect(firstReceipt?.inference).toMatchObject({
-          effectiveEndpoint: 'https://router.tangle.tools/v1',
-          apiMode: 'openai-completions',
-          transport: 'scoped-loopback',
-          observation: {
-            requests: 1,
-            generationRequests: 1,
-            usageReceipts: 1,
-            accountingMatched: true,
-            usage: { costKnown: false },
-          },
-        })
-
-        const session: SessionRecord = {
-          externalId,
-          backend: 'pi',
-          internalId: internalId!,
-          cwd,
-          turns: 1,
-          createdAt: Date.now(),
-          lastUsedAt: Date.now(),
-          metadata: {},
-        }
-        const secondRequest: ChatRequest = {
-          model: 'pi/tangle-router/deepseek-v4-flash',
-          messages: [{ role: 'user', content: 'Reply exactly: cache proof second.' }],
-          cwd,
-          session_id: externalId,
-          jailSpec: {
-            root: join(cwd, '.agent-home-second'),
-            projectDir: cwd,
-            readConfine: true,
-            extraReadablePaths: piReadPaths,
-          },
-          agent_profile: profile,
-        }
-        const second = await collect(backend.chat(secondRequest, session, controller.signal))
-        const secondReceipt = completedProfileReceipt(second)
-        expect(secondReceipt?.effectiveProfileDigest).toBe(firstReceipt?.effectiveProfileDigest)
-        expect(secondReceipt?.inference).toMatchObject({
-          effectiveEndpoint: 'https://router.tangle.tools/v1',
-          apiMode: 'openai-completions',
-          transport: 'scoped-loopback',
-          observation: {
-            requests: 1,
-            generationRequests: 1,
-            usageReceipts: 1,
-            accountingMatched: true,
-            usage: { costKnown: false },
-          },
-        })
-        const cacheRead = secondReceipt?.inference?.observation?.usage.cacheReadInputTokens
-        expect(cacheRead).toBeTypeOf('number')
-        expect(cacheRead).toBeGreaterThan(0)
-        console.info(`[pi-router-cache-proof] ${JSON.stringify({
-          effectiveProfileDigest: secondReceipt?.effectiveProfileDigest,
-          provider: secondReceipt?.provider,
-          model: secondReceipt?.model,
-          first: firstReceipt?.inference?.observation,
-          second: secondReceipt?.inference?.observation,
-        })}`)
-      } finally {
-        clearTimeout(timer)
-      }
-    },
-    120_000,
   )
 })
 

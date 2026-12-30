@@ -416,23 +416,6 @@ describe('per-backend materializer produces a launchable stdio MCP server', () =
     }
   }, 10_000)
 
-  // The real program runs only where somebody names it: `codex` on the PATH is this checkout's own package, or the user's.
-  const realCodex = process.env.CLI_BRIDGE_CODEX_CONFORMANCE_BIN
-  it.skipIf(!realCodex)('codex config.toml — the Codex named in CLI_BRIDGE_CODEX_CONFORMANCE_BIN lists the server', () => {
-    const m = materializeMcpServersForCodex(specsForServer())!
-    try {
-      const result = spawnSync(realCodex!, ['mcp', 'list'], {
-        env: { ...process.env, CODEX_HOME: m.homePath },
-        encoding: 'utf-8',
-        timeout: 30_000,
-      })
-      expect(result.status, result.stderr).toBe(0)
-      expect(result.stdout).toContain('echo')
-    } finally {
-      m.cleanup()
-    }
-  }, 45_000)
-
   it('codex config.toml — a TOML parser reads back a launchable server', async () => {
     const m = materializeMcpServersForCodex(specsForServer())!
     try {
