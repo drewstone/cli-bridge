@@ -14,8 +14,8 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
-// The stand-in keeps prime-agent's own rules here; PRIME_BIN names a real one.
-const bin = process.env.PRIME_BIN ?? fileURLToPath(new URL('./fixtures/prime-agent.mjs', import.meta.url))
+// The stand-in keeps prime-agent's own rules here; no variable names a user's own prime-agent.
+const bin = fileURLToPath(new URL('./fixtures/prime-agent.mjs', import.meta.url))
 
 /** prime-agent daemons still running on a socket under this test's tmpdir. */
 function daemons(socketRoot: string): string[] {

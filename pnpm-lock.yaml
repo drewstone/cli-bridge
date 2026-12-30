@@ -165,13 +165,14 @@ settings:
 overrides:
   '@tangle-network/agent-interface': 5.10.56
   zod: 4.6.7
-  '@earendil-works/chord': 1.2.0
-  '@earendil-works/pi-agent-core': 1.2.0
-  '@earendil-works/pi-ai': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/chord': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-agent-core': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-ai': 1.2.0
   '@earendil-works/pi-coding-agent>@earendil-works/pi-codemode': 1.2.0
-  '@earendil-works/pi-mcp': 1.2.0
-  '@earendil-works/pi-telemetry': 1.2.0
-  '@earendil-works/pi-tui': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-mcp': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-tui': 1.2.0
+  '@earendil-works/pi-agent-core@1.2.0>@earendil-works/pi-ai': 1.2.0
+  '@earendil-works/pi-ai@1.2.0>@earendil-works/pi-telemetry': 1.2.0
 
 patchedDependencies:
   '@tangle-network/sdk-cli-runner@0.3.102': 2179e68ec03fbd80020920d017bd5bd6945e6755c0ce60e0045c71a9ce7ce9e5

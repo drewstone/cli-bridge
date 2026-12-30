@@ -19,12 +19,20 @@ const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : unde
 
 if (args.includes('--version')) console.log('0.10.5')
 else if (args[0] === 'shutdown') shutdown()
-else if (flag('--mode') === 'daemon') net.createServer(() => process.exit(0)).listen(flag('--daemon-socket'))
+else if (flag('--mode') === 'daemon') daemon()
 else serve()
 
 function shutdown() {
   if (args.includes('--daemon-socket')) { console.error('unknown option --daemon-socket'); process.exit(2) }
-  net.connect(process.env.PRIME_AGENT_DAEMON_SOCKET).on('close', () => process.exit(0)).on('error', () => {})
+  net.connect(process.env.PRIME_AGENT_DAEMON_SOCKET, function () { this.write('shutdown\n') })
+    .on('close', () => process.exit(0)).on('error', () => {})
+}
+
+/** Only the line `shutdown` sends ends it: a client that merely connects does not. */
+function daemon() {
+  net.createServer((socket) => {
+    readline.createInterface({ input: socket.on('error', () => {}) }).on('line', (line) => { if (line === 'shutdown') process.exit(0) })
+  }).listen(flag('--daemon-socket'))
 }
 
 /** Start this run's daemon and take the session's lease for it. */
