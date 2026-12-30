@@ -15,12 +15,14 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  canonicalCandidateDigest,
   nativeContextContinuationRequestDigest,
   nativeContextContinuationTurnDigest,
   type NativeContextBoundaryProof,
 } from '@tangle-network/agent-interface'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
+import { SessionStore } from '../src/sessions/store.js'
 
 const BEARER = 'claude-retained-observed-boundary'
 const MODEL = 'claude-code/anthropic/sonnet'
@@ -69,17 +71,18 @@ type Acknowledgement = {
 }
 
 describe('retained Claude session: a continuation that names the boundary the runner moved to', () => {
-  let root: string, bridge: BridgeServer
+  let root: string, bridge: BridgeServer, start: () => Promise<BridgeServer>
 
   beforeAll(async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'claude-observed-boundary-')))
     const bin = join(root, 'claude.cjs')
     await writeFile(bin, `#!${process.execPath}\n${stub}`, { mode: 0o700 })
-    bridge = await startServer({
+    start = async () => await startServer({
       config: { ...loadConfig({ BRIDGE_HOST: '127.0.0.1', BRIDGE_BEARER: BEARER, BRIDGE_TRACE: 'off',
         BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'claude', CLAUDE_BIN: bin }), port: 0 },
       cwd: root, quiet: true, handleSignals: false,
     })
+    bridge = await start()
   }, 60_000)
   afterAll(async () => {
     await bridge?.close()
@@ -210,6 +213,56 @@ describe('retained Claude session: a continuation that names the boundary the ru
       expect(turnsReceived()).toEqual(['turn "wake"', 'turn "second"'])
       // The refusal in 3 named where the live session was, not the stale record.
       expect(wrongBody.acknowledgement.actualBoundary?.boundary).toEqual(actual.boundary)
+    } finally {
+      await call(`/v1/sessions/${id}/close`, {})
+    }
+  }, 90_000)
+
+  it('runs a continuation asked for again after the Bridge died between recording it and admitting its run', async () => {
+    const id = 'continued-after-restart'
+    const cwd = await mkdtemp(join(root, 'work-'))
+    const turnsReceived = () => readFileSync(join(cwd, 'runner.log'), 'utf8').split('\n').filter((line) => line.startsWith('turn '))
+    const boundaryAfter = async (turns: number): Promise<NativeContextBoundaryProof> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const session = await (await call(`/v1/sessions/${id}`)).json() as { turns?: number; context_boundary?: NativeContextBoundaryProof | null }
+        if (session.turns === turns && session.context_boundary && 'boundary' in session.context_boundary) return session.context_boundary
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      throw new Error(`turn ${turns} recorded no boundary`)
+    }
+    expect((await call('/v1/sessions', { id, model: MODEL, cwd, interaction_policy: 'unattended-allow' })).status).toBeLessThan(300)
+    const started = await call(`/v1/sessions/${id}/turns`, { message: 'first', turn_id: `${id}-turn-1`, run_id: `${id}-run-1`, execution_id: `${id}-execution-1` })
+    expect(started.status, await started.clone().text()).toBe(202)
+    const first = await boundaryAfter(1)
+    const second = await call(`/v1/sessions/${id}/continue`, continuation('operation-before-restart', 'second', first, first))
+    expect(second.status, await second.clone().text()).toBe(200)
+    const source = await boundaryAfter(2)
+
+    // What a Bridge leaves when its host goes down at that moment: the operation, and no run under its id.
+    await bridge.close()
+    const lost = continuation('operation-over-restart', 'third', source, source)
+    const store = new SessionStore(join(root, 'state'))
+    try {
+      const known = store.getRetainedControlOperation('operation-before-restart')
+      if (!known) throw new Error('the first continuation was not recorded')
+      expect(store.recordRetainedControlOperation({ ...known, operationId: lost.request.operationId,
+        runId: `native-continuation:${canonicalCandidateDigest({ operationId: lost.request.operationId })}`,
+        requestDigest: lost.request.requestDigest, acknowledgement: { status: 'pending', actualBoundary: source } })).toBe(true)
+    } finally {
+      store.close()
+    }
+    bridge = await start()
+
+    try {
+      const again = await call(`/v1/sessions/${id}/continue`, lost)
+      const body = await again.json() as { acknowledgement: Acknowledgement; result?: { text?: string } }
+      expect(again.status, JSON.stringify(body)).toBe(200)
+      expect(body.acknowledgement.status).toBe('accepted')
+      expect(body.result?.text).toContain('RAN third')
+      // Asked for once more, it answers with the run it had, and the runner hears nothing new.
+      const replayed = await (await call(`/v1/sessions/${id}/continue`, lost)).json() as { acknowledgement: Acknowledgement }
+      expect(replayed.acknowledgement.status).toBe('replayed')
+      expect(turnsReceived()).toEqual(['turn "first"', 'turn "second"', 'turn "third"'])
     } finally {
       await call(`/v1/sessions/${id}/close`, {})
     }
