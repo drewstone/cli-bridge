@@ -36,13 +36,14 @@ process.on('SIGTERM', () => log('signals.log', 'SIGTERM ignored'))
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
 let line = 0
 const id = (prefix) => prefix + '-' + process.pid + '-' + (++line)
-const say = (content) => emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: null, message: { id: id('m'), model: 'claude-sonnet', content } })
+const say = (content) => emit({ type: 'assistant', uuid: id('a'), parent_tool_use_id: null, message: { id: id('m'), model: 'claude-sonnet', content, usage: { input_tokens: 2, output_tokens: 1 } } })
 const finish = (text) => {
   // Claude streams its text as deltas (--include-partial-messages); the shared driver reads the text from them.
   emit({ type: 'stream_event', session_id: session, parent_tool_use_id: null,
     event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } })
   say([{ type: 'text', text }])
-  emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false, usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0 })
+  emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false, usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0,
+    model_usage_since_last_result: { main: { inputTokens: 2, outputTokens: 1 }, subagent: { inputTokens: 3, outputTokens: 4 } } })
 }
 emit({ type: 'system', subtype: 'init', session_id: session, model: 'claude-sonnet', permissionMode: 'default' })
 readline.createInterface({ input: process.stdin }).on('line', (raw) => {
@@ -117,16 +118,17 @@ describe('retained Claude session: the turn after a cancelled one', () => {
     const runId = `${id}-run-${++counter}`
     return { runId, response: await call(`/v1/sessions/${id}/turns`, { message, run_id: runId, execution_id: runId }) }
   }
-  const ended = async (runId: string): Promise<{ status: string; text: string }> => {
+  const ended = async (runId: string): Promise<{ status: string; text: string; usage?: unknown }> => {
     const status = await vi.waitFor(async () => {
       const run = await (await call(`/v1/runs/${runId}`)).json() as { status: string; terminal: boolean }
       expect(run.terminal).toBe(true)
       return run.status
     }, { timeout: 20_000, interval: 50 })
-    const text = (await (await call(`/v1/runs/${runId}/events`)).text()).split('\n').filter((line) => line.startsWith('data: {'))
+    const events = (await (await call(`/v1/runs/${runId}/events`)).text()).split('\n').filter((line) => line.startsWith('data: {'))
       .map((line) => JSON.parse(line.slice(6)) as Record<string, any>).map((event) => event.event ?? event)
-      .filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text').map((event) => event.part.text).join('')
-    return { status, text }
+    const usage = events.map((event) => event.type === 'raw' ? event.event : event).find((event) => event?.type === 'usage')?.usage
+    const text = events.filter((event) => event.type === 'message.part.updated' && event.part?.type === 'text').map((event) => event.part.text).join('')
+    return { status, text, ...(usage ? { usage } : {}) }
   }
   const turn = async (on: Session, message: string) => {
     const { runId, response } = await post(on, message)
@@ -146,10 +148,12 @@ describe('retained Claude session: the turn after a cancelled one', () => {
 
   it('continues with its memory in a new process, which starts only when the old one and its command are gone', async () => {
     const on = await session()
-    expect(await turn(on, 'remember heron')).toEqual({ status: 'done', text: 'HEARD remember heron' })
+    // The turn's own total, its subagent included, and only this turn's.
+    const usage = { inputTokens: 5, outputTokens: 5 }
+    expect(await turn(on, 'remember heron')).toEqual({ status: 'done', text: 'HEARD remember heron', usage })
     const runId = await cancelHeld(on)
     expect(await view(on)).toMatchObject({ status: 'idle', run_id: runId, turns: 2, context_boundary: { runId } })
-    expect(await turn(on, 'what did I say?')).toEqual({ status: 'done', text: 'HEARD remember heron | hold | what did I say?' })
+    expect(await turn(on, 'what did I say?')).toEqual({ status: 'done', text: 'HEARD remember heron | hold | what did I say?', usage })
     expect(log(on, 'signals.log')).toEqual(['SIGTERM ignored'])
     expect(log(on, 'starts.log')).toEqual(['new, 0 of 0 earlier processes alive', 'resumed, 0 of 2 earlier processes alive'])
   }, 60_000)

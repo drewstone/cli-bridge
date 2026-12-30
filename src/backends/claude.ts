@@ -58,6 +58,8 @@ import { resolveControls } from '@tangle-network/cli-agent-registry/harness-cont
 import { claudeUserMessage } from '@tangle-network/sdk-cli-runner/wire/claude-stream'
 import type { EncodedInput } from '@tangle-network/sdk-cli-runner/wire/content'
 import { terminateSpawned } from '../executors/process-tree.js'
+import { USAGE_ROWS, usageState } from '@tangle-network/harness-sessions'
+import { readUsage, type LiveUsage } from './live-session-native.js'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { codexExecOutputSchema } from './codex.js'
 import { nativeReasoningControl, workspaceCwdPathForBase, type ContextTransferRequest } from '@tangle-network/agent-interface'
@@ -101,27 +103,18 @@ interface ClaudeStreamResult {
   result?: string
   /** Present when `claude --json-schema` constrained the turn. The analyst parses this value. */
   structured_output?: unknown
-  usage?: ClaudeNativeUsage
+  usage?: { input_tokens?: number; output_tokens?: number }
   total_cost_usd?: number
 }
 type ClaudeStreamLine = ClaudeStreamInit | ClaudeStreamAssistant | ClaudeStreamResult | { type: string }
-
-/**
- * Claude Code's native receipt is not OpenAI usage: `input_tokens` is fresh
- * input, while cache reads and writes live in their own fields.
- */
-export interface ClaudeNativeUsage {
-  input_tokens?: number
-  cache_creation_input_tokens?: number
-  cache_read_input_tokens?: number
-  output_tokens?: number
-}
 
 const MAX_UPSTREAM_ERROR_DETAIL_CHARS = 512
 export const CLAUDE_ARGV_LIMIT_BYTES = 120 * 1024
 /** What Claude's wire carries itself, from its registry row: images as base64. */
 const CLAUDE_ROW: HarnessRow = HARNESS_ROWS['claude-code']
 const CLAUDE_CONTENT = CLAUDE_ROW.content
+/** The usage row of Claude's stream. The Bridge reads its `result` records: an `assistant` record's count is what a response opened with. */
+export const CLAUDE_USAGE = USAGE_ROWS['claude-stream-json']
 
 /**
  * The resolved control arguments, each within the kernel's single-argument limit. A system prompt over it rides
@@ -144,61 +137,27 @@ function claudeArgvFit(args: readonly string[], promptFile?: (kind: 'system' | '
   return fitted
 }
 
-/** Claude Code computes this amount locally from token prices, not a billing receipt.
- * https://code.claude.com/docs/en/costs#using-the-usage-command */
-function claudeResultUsage(result: ClaudeStreamResult): NonNullable<ChatDelta['usage']> | undefined {
-  const usage = normalizeClaudeUsage(result.usage)
-  const cost = result.total_cost_usd
-  const estimate = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined
-  if (!usage && estimate === undefined) return undefined
-  return { ...usage, cost_known: false, ...(estimate === undefined ? {} : {
-    estimated_cost: estimate, cost_provenance: 'catalog-estimate', cost_scope: 'total',
-  }) }
-}
-
 /**
- * Translate Claude Code's native token classes into the bridge's canonical
- * receipt. The wire's `input_tokens` is the whole prompt total, not just fresh
- * input. When Claude omits, invalidates, or overflows part of its cache split,
- * preserve the named classes but do not invent a total.
+ * The usage of the results one process has written, as the Bridge's receipt. `decodeUsage` reads each result's own turn
+ * total, which counts its subagents and leaves out earlier results, so a turn that ends in two results keeps both. When
+ * Claude omits part of its cache split, the named classes stand and no prompt total is invented.
+ * Claude Code computes the amount locally from token prices, not a billing receipt, and it covers the whole process.
+ * https://code.claude.com/docs/en/costs#using-the-usage-command
  */
-export function normalizeClaudeUsage(usage: ClaudeNativeUsage | undefined): NonNullable<ChatDelta['usage']> | undefined {
-  if (!usage) return undefined
-
-  const freshInput = tokenCount(usage.input_tokens)
-  const cacheRead = tokenCount(usage.cache_read_input_tokens)
-  const cacheWrite = tokenCount(usage.cache_creation_input_tokens)
-  const output = tokenCount(usage.output_tokens)
-  const promptTokens =
-    freshInput !== undefined && cacheRead !== undefined && cacheWrite !== undefined
-      ? sumTokenCounts(freshInput, cacheRead, cacheWrite)
-      : undefined
-
-  if (
-    promptTokens === undefined
-    && freshInput === undefined
-    && cacheRead === undefined
-    && cacheWrite === undefined
-    && output === undefined
-  ) return undefined
-
+function claudeUsage(tokens: LiveUsage | undefined, cost: number | undefined): NonNullable<ChatDelta['usage']> | undefined {
+  const estimate = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined
+  if (!tokens && estimate === undefined) return undefined
+  const { input, output, cacheRead, cacheWrite } = tokens ?? {}
   return {
-    estimated: false,
-    ...(promptTokens !== undefined ? { input_tokens: promptTokens } : {}),
-    ...(freshInput !== undefined ? { fresh_input_tokens: freshInput } : {}),
+    ...(tokens ? { estimated: false } : {}),
+    ...(input !== undefined && cacheRead !== undefined && cacheWrite !== undefined ? { input_tokens: input } : {}),
+    ...(input !== undefined ? { fresh_input_tokens: input - (cacheRead ?? 0) - (cacheWrite ?? 0) } : {}),
     ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
     ...(cacheWrite !== undefined ? { cache_write_input_tokens: cacheWrite } : {}),
     ...(output !== undefined ? { output_tokens: output } : {}),
+    cost_known: false,
+    ...(estimate === undefined ? {} : { estimated_cost: estimate, cost_provenance: 'catalog-estimate', cost_scope: 'total' }),
   }
-}
-
-function tokenCount(value: number | undefined): number | undefined {
-  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined
-}
-
-function sumTokenCounts(...values: number[]): number | undefined {
-  const total = values.reduce((sum, value) => sum + value, 0)
-  return Number.isSafeInteger(total) ? total : undefined
 }
 
 export function sanitizeUpstreamErrorDetail(detail: string | undefined): string {
@@ -515,6 +474,8 @@ export class ClaudeBackend implements Backend {
       const observations = new Set<string>()
       let sawError: string | undefined, apiError = ''
       let usage: ChatDelta['usage']
+      let tokens: LiveUsage | undefined
+      const counted = usageState()
       const stderr = new BoundedDiagnosticBuffer()
       child.stderr?.on('data', (b) => { stderr.append(b) })
 
@@ -624,7 +585,10 @@ export class ClaudeBackend implements Backend {
         if (msg.type === 'result') {
           const result = msg as ClaudeStreamResult
           terminal = result
-          usage = claudeResultUsage(result) ?? usage
+          tokens = readUsage(CLAUDE_USAGE, result, counted, tokens)
+          // The decoder adds nothing for a turn that used nothing, which is still a measured turn.
+          if (result.usage && result.usage.input_tokens === 0 && result.usage.output_tokens === 0) tokens ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+          usage = claudeUsage(tokens, result.total_cost_usd) ?? usage
           if (result.is_error || result.subtype !== 'success')
             sawError ??= sanitizeUpstreamErrorDetail(result.result || apiError)
           if (findingsSchema !== undefined && result.structured_output !== undefined && result.structured_output !== null)

@@ -136,6 +136,24 @@ function addUsage(total: LiveUsage | undefined, next: LiveUsage): LiveUsage {
   return sum
 }
 
+/** One usage record added to a turn's total, through its row. Counters it cannot read leave the record unreported. */
+export function readUsage(row: UsageRow, record: unknown, state: UsageState, total: LiveUsage | undefined): LiveUsage | undefined {
+  try {
+    const { usage } = decodeUsage(row, record, state)
+    if (!usage) return total
+    return addUsage(total, {
+      ...(usage.input !== null ? { input: usage.input } : {}),
+      ...(usage.output !== null ? { output: usage.output } : {}),
+      ...(usage.reasoning !== null ? { reasoning: usage.reasoning } : {}),
+      ...(usage.cacheRead !== null ? { cacheRead: usage.cacheRead } : {}),
+      ...(usage.cacheWrite !== null ? { cacheWrite: usage.cacheWrite } : {}),
+    })
+  } catch (error) {
+    if (error instanceof UsageDecodeError) return total
+    throw error
+  }
+}
+
 function counted(usage: LiveUsage | undefined): LiveUsage | undefined {
   return usage && Object.values(usage).some((count) => count !== undefined && count > 0) ? usage : undefined
 }
@@ -390,7 +408,9 @@ export class LiveNativeSession implements NativeSession {
   /** The update just read was a steer command's reply, not model text. */
   private receipt = false
   private readonly usageRow: UsageRow | null
-  private usage: UsageState = usageState()
+  private readonly usage: UsageState = usageState()
+  /** What the running Claude turn's `result` records count. A steered turn writes more than one. */
+  private claudeUsage: LiveUsage | undefined
   /** The usage source's totals after the last turn, for a launch whose `usage` is `session-store`. */
   private storeTotals: AcpUsage | null = null
   private abortInFlight: Promise<void> | null = null
@@ -538,6 +558,7 @@ export class LiveNativeSession implements NativeSession {
     this.turnOpen = true
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
+    this.claudeUsage = undefined
     let usage: LiveUsage | undefined
     let stop: Extract<WireEvent, { kind: 'stop' }> | undefined
     const onAbort = (): void => { void this.abort().catch(() => {}) }
@@ -561,7 +582,8 @@ export class LiveNativeSession implements NativeSession {
               continue
             }
             if (event.kind === 'usage') {
-              usage = this.decode(event.record, usage)
+              // Claude's driver hands over each response's opening count; the turn's own total is on its results.
+              if (this.launch.kind !== 'claude-stream') usage = this.decode(event.record, usage)
               // OpenCode's step receipts are each one model call's own record, which its turn reader reads.
               if (this.launch.kind === 'opencode-http') yield { type: LIVE_WIRE_EVENT, event }
               continue
@@ -585,6 +607,7 @@ export class LiveNativeSession implements NativeSession {
         const seen = await usageSince(source, live.nativeSessionId, this.storeTotals ?? {})
         if (seen) { usage = storeUsage(seen.delta); this.storeTotals = seen.totals }
       }
+      if (this.launch.kind === 'claude-stream') usage = this.claudeUsage
       yield* state.steered.splice(0)
       yield* this.childFrames()
       state.settled = true
@@ -693,29 +716,15 @@ export class LiveNativeSession implements NativeSession {
     return [...text, ...images]
   }
 
-  /** One usage record of the turn, through the launch's usage row. Counters it cannot read leave it unreported. */
+  /** One usage record of the turn, through the launch's usage row. */
   private decode(record: unknown, total: LiveUsage | undefined): LiveUsage | undefined {
     if (!this.usageRow) return total
-    try {
-      // An ACP usage row reads a prompt result (`stopReason` beside `usage`); a non-ACP driver whose row names one
-      // (Exo's) hands over the usage alone, so it rides the frame the row reads.
-      const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record)
-        : this.usageRow.wire === 'acp-usage' && record !== null && typeof record === 'object' && !('stopReason' in record)
-          ? { stopReason: 'end_turn', ...record } : record
-      const { usage, state } = decodeUsage(this.usageRow, carried, this.usage)
-      this.usage = state
-      if (!usage) return total
-      return addUsage(total, {
-        ...(usage.input !== null ? { input: usage.input } : {}),
-        ...(usage.output !== null ? { output: usage.output } : {}),
-        ...(usage.reasoning !== null ? { reasoning: usage.reasoning } : {}),
-        ...(usage.cacheRead !== null ? { cacheRead: usage.cacheRead } : {}),
-        ...(usage.cacheWrite !== null ? { cacheWrite: usage.cacheWrite } : {}),
-      })
-    } catch (error) {
-      if (error instanceof UsageDecodeError) return total
-      throw error
-    }
+    // An ACP usage row reads a prompt result (`stopReason` beside `usage`); a non-ACP driver whose row names one
+    // (Exo's) hands over the usage alone, so it rides the frame the row reads.
+    const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record)
+      : this.usageRow.wire === 'acp-usage' && record !== null && typeof record === 'object' && !('stopReason' in record)
+        ? { stopReason: 'end_turn', ...record } : record
+    return readUsage(this.usageRow, carried, this.usage, total)
   }
 
   /**
@@ -956,6 +965,7 @@ export class LiveNativeSession implements NativeSession {
     if (child) this.childUpdates.push(child)
     const { type, uuid } = record
     if (type === 'system' && typeof record.permissionMode === 'string') wire.mode = record.permissionMode
+    if (type === 'result' && this.turnState) this.claudeUsage = this.decode(record, this.claudeUsage)
     if (type !== 'assistant' && type !== 'user' && type !== 'result') return
     if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
     else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`

@@ -200,8 +200,8 @@ importers:
         specifier: 0.15.652
         version: 0.15.652
       '@tangle-network/harness-sessions':
-        specifier: 1.0.35
-        version: 1.0.35(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+        specifier: 1.0.39
+        version: 1.0.39(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@tangle-network/hub-sdk':
         specifier: ^1.0.5
         version: 1.0.5
@@ -883,8 +883,8 @@ packages:
   '@tangle-network/cli-agent-registry@0.15.652':
     resolution: {integrity: sha512-xMbm3bh8gLb7t6oWzhmkRb/NWkcXfYUG2AAkGarSXE0Xzoxoo/w6b7SEaUnW9p1TthFqBGIJRzQyIR/9iCx7qQ==}
 
-  '@tangle-network/harness-sessions@1.0.35':
-    resolution: {integrity: sha512-TNulObpWzVNgO24XdQrKOACn570wHmAQoW41a9lQbRunCEAfNWkFKQ7CpvWEsIkTHoO1EFYdpQ69gNEboda5mw==}
+  '@tangle-network/harness-sessions@1.0.39':
+    resolution: {integrity: sha512-NNT0pKpMKpdxStNEdAQX3+Kmi4mD/XJ5f1/9BgEE+tU8CokryHzYCcw98tZV/tB3RhERTuYwItX/SWGVN+ND5w==}
     engines: {node: '>=22.13.0'}
     hasBin: true
 
@@ -2684,7 +2684,7 @@ snapshots:
       '@tangle-network/agent-core': 1.0.4(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@tangle-network/agent-interface': 5.10.56
       '@tangle-network/agent-trace-contract': 2.2.2
-      '@tangle-network/harness-sessions': 1.0.35(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+      '@tangle-network/harness-sessions': 1.0.39(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       hono: 4.13.14
       linear-sum-assignment: 1.0.9
       re2js: 2.9.0
@@ -2734,7 +2734,7 @@ snapshots:
       '@tangle-network/agent-knowledge': 23.0.0(@tangle-network/agent-eval@1.0.34(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)))(@tangle-network/agent-interface@5.10.56)
       '@tangle-network/agent-profile-materialize': 1.1.197(@tangle-network/agent-interface@5.10.56)
       '@tangle-network/agent-trace-contract': 2.2.2
-      '@tangle-network/harness-sessions': 1.0.35(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
+      '@tangle-network/harness-sessions': 1.0.39(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@tangle-network/sandbox': 1.0.393(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       tar-stream: 3.2.2
       yaml: 2.9.1
@@ -2757,7 +2757,7 @@ snapshots:
       jose: 6.2.15
       zod: 4.6.7
 
-  '@tangle-network/harness-sessions@1.0.35(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
+  '@tangle-network/harness-sessions@1.0.39(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
     dependencies:
       '@tangle-network/agent-core': 1.0.6(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@tangle-network/agent-trace-contract': 2.2.2
