@@ -242,6 +242,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize': return reply({ userAgent: 'fixture/0.169.0', codexHome: home, platformFamily: 'unix', platformOs: 'linux' })
     case 'initialized': return undefined
     case 'thread/start': {
+      if (path.basename(process.cwd()).startsWith('broken-config-')) return refuse('failed to load config: invalid model table')
       const id = randomUUID()
       threads.set(id, { memory: null, mode: 'default', planned: null })
       reply({ thread: { id, cwd: params.cwd }, model: 'fixture-model', reasoningEffort: null })
@@ -255,6 +256,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         threads.set(params.threadId, { memory: said.startsWith('remember ') ? said.slice('remember '.length) : null, mode: 'default', planned: null })
       }
       return reply({ thread: { id: params.threadId }, model: 'fixture-model', reasoningEffort: null })
+    }
+    case 'thread/fork': {
+      // The answer names the fork's own model and effort, which need not be this thread's.
+      const id = randomUUID()
+      threads.set(id, { ...threads.get(params.threadId) })
+      reply({ thread: { id, forkedFromId: params.threadId }, model: 'fork-model', reasoningEffort: 'low' })
+      return notify('thread/started', { thread: { id } })
     }
     case 'turn/start': {
       if (active) return refuse('a turn is already running')

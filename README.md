@@ -567,7 +567,8 @@ refused until that turn has completed.
 
 The default capability document carries only keys that agent-interface's strict
 `AgentEnvironmentCapabilitiesSchema` accepts. `modelReroutes: true` (the stream
-reports a provider reroute as `provider_models`; Codex routes) is served only on
+reports a provider reroute as `provider_models`; no route promises it yet, since a
+kept-open Codex session does not report one) is served only on
 `GET /v1/capabilities?model=…&include=modelReroutes`; any other `include` value
 is refused with 400.
 

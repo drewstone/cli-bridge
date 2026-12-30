@@ -50,9 +50,9 @@ import { nativeImportVersion } from './native-import-version.js'
 import { CODEX_DISABLED_FEATURE_ARGS, assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
 import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
-import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
+import { resolveControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
 import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
-import { acpNativeCapabilities, openNativeSession, type ServerRequest } from './live-session-native.js'
+import { acpNativeCapabilities, openNativeSession, type OpenNativeSessionOptions, type ServerRequest } from './live-session-native.js'
 import { rowLaunch } from './wire-backend.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { hostRequestJail } from '../jail/host-request.js'
@@ -95,6 +95,8 @@ export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown>
   return schema as Record<string, unknown>
 }
 
+type SessionControl = NonNullable<OpenNativeSessionOptions['controls']>[number]
+
 const CODEX_ROW = HARNESS_ROWS.codex
 const CODEX_LAUNCH = rowLaunch(CODEX_ROW, 'codex-app-server')
 const CODEX_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[CODEX_ROW.events.usage] ?? null
@@ -134,8 +136,8 @@ export class CodexBackend implements NativeSessionBackend {
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
-  // Both Codex transports surface model changes. A retained server can also confirm a match.
-  readonly modelReroutes = true
+  // `codex exec` reports a reroute, a kept-open session does not yet (#609), and the capability document covers both.
+  readonly modelReroutes = false
   private readonly spawner: Spawner
   private authPreparationTail: Promise<void> = Promise.resolve()
   private nativeImportProtocolQualified = false
@@ -262,7 +264,7 @@ export class CodexBackend implements NativeSessionBackend {
   async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
     // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
     req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
-    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, turnControls, refreshAuth } = await this.launch(req, session,
+    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, controls, refreshAuth } = await this.launch(req, session,
       signal ?? new AbortController().signal, { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
     const cleanup = capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState
     if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
@@ -277,7 +279,7 @@ export class CodexBackend implements NativeSessionBackend {
       mcpServers: [],
       resumeSessionId: session?.internalId || null,
       setup: { meta: codexThread(readOnly, threadConfig), config: [] },
-      ...(turnControls.length > 0 ? { turnControls } : {}),
+      controls,
       ...(CODEX_USAGE ? { usageRow: CODEX_USAGE } : {}),
       serverRequests: [CODEX_MCP_TOOL_APPROVAL],
       requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
@@ -564,8 +566,8 @@ export class CodexBackend implements NativeSessionBackend {
     invocation: NativeSubscriptionInvocation; readOnly: boolean; capture?: ReturnType<typeof retainedNativeCapture>
     /** `thread/start` config overrides: the request's MCP servers when the thread runs on the user's own Codex home. */
     threadConfig?: Record<string, unknown>
-    /** What the row's controls ask of each turn on the app-server wire (its model, as a `turn/start` field). */
-    turnControls: ResolvedControls['calls']
+    /** What the row sets on an open app-server session rather than at launch: its model, until the session selects another. */
+    controls: SessionControl[]
     /** Refreshes the shared account before a turn that would outlast its token; absent when the runner cannot rotate it. */
     refreshAuth?: (signal: AbortSignal) => Promise<void> }> {
     // The host user's configuration is the user's own Codex home: its config.toml with their MCP servers, AGENTS.md,
@@ -790,7 +792,7 @@ export class CodexBackend implements NativeSessionBackend {
       throw error
     }
     const threadConfig = userSetup ? codexMcpThreadConfig(mcpServers) : undefined
-    return { cwd, spawned, releaseState, invocation, readOnly, capture, turnControls: controls.calls, ...(refreshAuth ? { refreshAuth } : {}), ...(threadConfig ? { threadConfig } : {}) }
+    return { cwd, spawned, releaseState, invocation, readOnly, capture, controls: controls.calls.map(({ params }) => params as SessionControl), ...(refreshAuth ? { refreshAuth } : {}), ...(threadConfig ? { threadConfig } : {}) }
   }
 
   private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {
