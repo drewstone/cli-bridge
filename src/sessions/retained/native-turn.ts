@@ -11,8 +11,6 @@ import {
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
-  CONTRACT_MAX_JSON_BYTES,
-  CONTRACT_MAX_STRING_LENGTH,
   interactionRequestDigest,
   permissionAnswerSpec,
   type AgentEnvironmentEvent,
@@ -32,6 +30,7 @@ import {
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
+import { growText, type OpenText } from '../../runs/fit-event.js'
 import type { Run } from '../../runs/registry.js'
 import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
@@ -180,7 +179,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
     const text = typeof event.text === 'string' ? event.text : ''
     const usage = recordValue(event.usage)
     return [
-      ...(text ? [textEvent(sessionId, run.id, input.content.next++, text, text)] : []),
+      ...(text ? textEvents('text', sessionId, run.id, { index: input.content.next++, text: '' }, text) : []),
       ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
         freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
         cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
@@ -202,7 +201,7 @@ function liveStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let open: { kind: 'text' | 'reasoning'; index: number; text: string } | null = null
+  let open: OpenText & { kind: 'text' | 'reasoning'; index: number } | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
   return (frame) => {
     const type = String(frame.type ?? '')
@@ -234,8 +233,7 @@ function liveStep(
       const delta = stringValue(event.delta)
       if (!delta) return []
       if (open?.kind !== kind) open = { kind, index: input.content.next++, text: '' }
-      open.text += delta
-      return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, open.index, open.text, delta)]
+      return textEvents(kind, sessionId, run.id, open, delta)
     }
     if (kind === 'tool') {
       const id = stringValue(event.id)
@@ -424,60 +422,26 @@ export function nativeResponseFor(request: InteractionRequest, response: Interac
   return { value }
 }
 
-function textEvent(sessionId: string, runId: string, index: number, text: string, delta?: string): StreamEvent {
-  const messageID = boundedRuntimeId(`${runId}:message:${index}`)
-  return {
+/** The events that add this text to its open part: one, or several when one event cannot hold it. */
+function textEvents(
+  type: 'text' | 'reasoning',
+  sessionId: string,
+  runId: string,
+  open: OpenText & { index: number },
+  gained: string,
+): StreamEvent[] {
+  const messageID = boundedRuntimeId(`${runId}:message:${open.index}`)
+  return [...growText(open, gained)].map(({ text, delta }) => ({
     type: 'message.part.updated',
     part: {
-      id: boundedRuntimeId(`${runId}:message:${index}:text`),
+      id: boundedRuntimeId(`${runId}:message:${open.index}:${type}`),
       sessionID: boundedRuntimeId(sessionId),
       messageID,
-      type: 'text',
+      type,
       text,
     },
-    ...(delta !== undefined ? { delta } : {}),
-  }
-}
-
-function reasoningEvent(sessionId: string, runId: string, index: number, text: string, delta?: string): StreamEvent {
-  const messageID = boundedRuntimeId(`${runId}:message:${index}`)
-  return {
-    type: 'message.part.updated',
-    part: {
-      id: boundedRuntimeId(`${runId}:message:${index}:reasoning`),
-      sessionID: boundedRuntimeId(sessionId),
-      messageID,
-      type: 'reasoning',
-      text,
-    },
-    ...(delta !== undefined ? { delta } : {}),
-  }
-}
-
-/**
- * A tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
- * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
- * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
- * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
- * characters (six bytes each once escaped) still fits. Both keep the tail, where a failure is reported, and say what was cut.
- */
-const TOOL_OUTPUT_CHARS = Math.floor(CONTRACT_MAX_JSON_BYTES / 8)
-
-function tail(text: string, max: number, where: string): string {
-  if (text.length <= max) return text
-  const head = `[${text.length} chars, cut to the tail${where}] …`
-  let start = text.length - (max - head.length)
-  const unit = text.charCodeAt(start)
-  if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
-  return head + text.slice(start)
-}
-
-/** A tool's output within TOOL_OUTPUT_CHARS, success or failure (a structured result is cut as its JSON text). */
-function boundedToolOutput(output: unknown): unknown {
-  if (typeof output === 'string') return tail(output, TOOL_OUTPUT_CHARS, '')
-  if (output === null || output === undefined) return output
-  const text = JSON.stringify(output)
-  return text !== undefined && text.length > TOOL_OUTPUT_CHARS ? tail(text, TOOL_OUTPUT_CHARS, '') : output
+    delta,
+  }))
 }
 
 function toolPart(
@@ -501,19 +465,15 @@ function toolPart(
     state = {
       status: 'completed',
       input,
-      output: boundedToolOutput(event?.result ?? event?.output ?? null),
+      output: event?.result ?? event?.output ?? null,
       time: { start: now, end: now },
     }
   } else {
-    const error = String(event?.error ?? event?.result ?? 'tool failed')
-    const cut = error.length > CONTRACT_MAX_STRING_LENGTH
-    // More of the text stays in output when only the error carried it.
-    const output = event?.result ?? (cut ? error : undefined)
     state = {
       status: 'error',
       input,
-      error: tail(error, CONTRACT_MAX_STRING_LENGTH, cut && event?.result === undefined ? '; output holds more' : ''),
-      output: boundedToolOutput(output),
+      error: String(event?.error ?? event?.result ?? 'tool failed'),
+      output: event?.result,
       time: { start: now, end: now },
     }
   }
