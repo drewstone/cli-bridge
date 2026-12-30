@@ -101,7 +101,15 @@ interface ClaudeStreamResult {
   result?: string
   /** Present when `claude --json-schema` constrained the turn. The analyst parses this value. */
   structured_output?: unknown
+  /** The main conversation's responses alone. */
   usage?: ClaudeNativeUsage
+  /** Every model call of the turn, a subagent's included, by model. Older CLIs omit it. */
+  model_usage_since_last_result?: Record<string, {
+    inputTokens?: number
+    cacheCreationInputTokens?: number
+    cacheReadInputTokens?: number
+    outputTokens?: number
+  }>
   total_cost_usd?: number
 }
 type ClaudeStreamLine = ClaudeStreamInit | ClaudeStreamAssistant | ClaudeStreamResult | { type: string }
@@ -147,13 +155,29 @@ function claudeArgvFit(args: readonly string[], promptFile?: (kind: 'system' | '
 /** Claude Code computes this amount locally from token prices, not a billing receipt.
  * https://code.claude.com/docs/en/costs#using-the-usage-command */
 function claudeResultUsage(result: ClaudeStreamResult): NonNullable<ChatDelta['usage']> | undefined {
-  const usage = normalizeClaudeUsage(result.usage)
+  const usage = normalizeClaudeUsage(claudeTurnUsage(result))
   const cost = result.total_cost_usd
   const estimate = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined
   if (!usage && estimate === undefined) return undefined
   return { ...usage, cost_known: false, ...(estimate === undefined ? {} : {
     estimated_cost: estimate, cost_provenance: 'catalog-estimate', cost_scope: 'total',
   }) }
+}
+
+/** The whole turn's tokens. A class one model did not report leaves that class unknown for the turn. */
+function claudeTurnUsage(result: ClaudeStreamResult): ClaudeNativeUsage | undefined {
+  const models = Object.values(result.model_usage_since_last_result ?? {})
+  if (models.length === 0) return result.usage
+  const sum = (field: keyof (typeof models)[number]): number | undefined => {
+    const counts = models.map((model) => tokenCount(model[field]))
+    return counts.every((count) => count !== undefined) ? sumTokenCounts(...counts) : undefined
+  }
+  return {
+    input_tokens: sum('inputTokens'),
+    cache_creation_input_tokens: sum('cacheCreationInputTokens'),
+    cache_read_input_tokens: sum('cacheReadInputTokens'),
+    output_tokens: sum('outputTokens'),
+  }
 }
 
 /**

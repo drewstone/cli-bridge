@@ -179,6 +179,13 @@ for (const specimen of [
   { name: 'partial native token receipt', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 11, output_tokens: 13 } },
   { name: 'absent native usage becomes an explicit estimate', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: null },
   { name: 'observed zero is measured', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+  { name: "a subagent's calls count beside the main conversation's", models: ['actual-provider-a'], observed: ['actual-provider-a'],
+    main: { input_tokens: 4, cache_read_input_tokens: 31, cache_creation_input_tokens: 20, output_tokens: 9 },
+    byModel: {
+      'actual-provider-a': { inputTokens: 4, cacheReadInputTokens: 31, cacheCreationInputTokens: 20, outputTokens: 9 },
+      'actual-provider-b': { inputTokens: 6, cacheReadInputTokens: 50, cacheCreationInputTokens: 0, outputTokens: 1072 },
+    },
+    usage: { input_tokens: 10, cache_read_input_tokens: 81, cache_creation_input_tokens: 20, output_tokens: 1081 } },
 ]) {
   it(`preserves provider evidence through actual Claude child, HTTP and SQLite replay: ${specimen.name}`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'bridge-provider-evidence-'))
@@ -193,7 +200,8 @@ for (const specimen of [
       ...specimen.models.map((model) => ({ type: 'assistant', isApiErrorMessage: specimen.apiError,
         message: { id: 'same-provider-message', model, usage: { input_tokens: 999, output_tokens: 999 }, content: [{ type: 'text', text: 'fixture text' }] } })),
       { type: 'result', subtype: 'success', session_id: 'evidence-session', result: 'fixture text',
-        ...(nativeUsage === null ? {} : { usage: nativeUsage }),
+        ...(nativeUsage === null ? {} : { usage: specimen.main ?? nativeUsage }),
+        ...(specimen.byModel ? { model_usage_since_last_result: specimen.byModel } : {}),
         ...(specimen.cost === undefined ? {} : { total_cost_usd: specimen.cost }) },
     ]))
     const body = { model: 'claude-code/requested-only', cwd: root, mode: 'byob', stream: true,
