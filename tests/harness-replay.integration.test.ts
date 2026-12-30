@@ -136,6 +136,57 @@ it('persists native final output and usage, replays exact suffixes, and binds re
   }
 }, 15000)
 
+it('settles a json_object run on the last JSON of its final message, and never skips later JSON to an earlier answer', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-final-json-'))
+  const bin = join(root, 'native.cjs')
+  await writeFile(bin, nativeProcess)
+  await chmod(bin, 0o755)
+  const server = await startServer(root, bin)
+  const fence = (label: string, body: string) => `\`\`\`${label}\n${body}\n\`\`\``
+  const json = (value: unknown) => fence('json', JSON.stringify(value))
+  const [draft, answer] = [{ approved: false }, { approved: true, body: 'Use:\n```ts\nx()\n```' }]
+  const refused = undefined
+  const messages: Array<[message: string, expected: unknown, chat?: boolean]> = [
+    [`The answer follows.\n\n${json(answer)}\n\nThat covers the review.`, answer],
+    [`Draft:\n${json(draft)}\nCorrected:\n${json(answer)}\nDone.`, answer],
+    [`Reasons first.\n\`\`\`\n${JSON.stringify(answer)}\n\`\`\``, answer],
+    [`Reasons first.\n\n${JSON.stringify(answer)}`, answer],
+    [`${json(draft)}\nCorrected:\n${JSON.stringify(answer)}`, refused],
+    [`${json(draft)}\nCorrected:\n\`\`\`json\n{"approved":`, refused],
+    ['{"approved":1e999}', refused],
+    ['[1]', refused],
+    [`${json(draft)}\nOn re-reading, the answer is {"approved":true}.`, refused],
+    [`${json(draft)}\n> {\n>   "approved": true\n> }`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '{"approved":true}')}\nDone.`, refused],
+    [`Draft:\n${json(draft)}\nFinal:\n${fence('', '{"approved":true}')}`, { approved: true }],
+    [`${json(answer)}\nIt printed:\n${fence('', '42')}`, answer],
+    [`${json(answer)}\nThe cause:\n${fence('ts', 'if (x)\n{\n  y({ "a": 1 })\n}')}\n{file} is a placeholder.`, answer],
+    // A chat answer keeps its own, narrower rule: only whole JSON or a json fence is a result.
+    [`${fence('ts', 'print(x)')}\nThis prints:\n{"x":1}`, refused, true],
+    ['Wrap it in ```json fences. Example:\n{"x":1}', refused, true],
+    [`${json({ x: 1 })}\n{"y":2}`, { x: 1 }, true],
+  ]
+  try {
+    for (const [index, [message, expected, chat]] of messages.entries()) {
+      await writeFile(join(root, 'native-case.json'), JSON.stringify([
+        { type: 'system', subtype: 'init', session_id: 'final-json-session' },
+        { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
+        { type: 'result', subtype: 'success', session_id: 'final-json-session', result: message,
+          usage: { input_tokens: 1, output_tokens: 1 } },
+      ]))
+      const response = await dispatch(server.url, { model: 'claude-code/protocol-fixture', cwd: root, mode: 'byob', stream: true,
+        messages: [{ role: 'user', content: 'final JSON' }], ...(chat ? {} : { response_format: { type: 'json_object' } }), run_id: `final-json-${index}` })
+      const text = await response.text()
+      expect(frames(text).filter((frame) => Object.hasOwn(frame, 'final_output')).map((frame) => frame.final_output), message)
+        .toEqual(expected === refused ? [] : [expected])
+      if (expected === refused && !chat) expect(text, message).toContain('Harness completed without a final JSON object')
+    }
+  } finally {
+    await server.stop()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 60_000)
+
 it('refuses rotated and expired replay cursors after an actual native process completes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-native-cursor-'))
   const bin = join(root, 'native.cjs')
