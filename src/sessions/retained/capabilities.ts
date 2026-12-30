@@ -82,7 +82,7 @@ export async function readyBackendCapabilities(input: {
   await assertReady(backend, input.healthProbeTimeoutMs, input.signal)
   return isNativeBackend(backend)
     ? { backend, capabilities: validatedNativeCapabilities(backend) }
-    : { backend, capabilities: genericCliBridgeCapabilities(backend.name) }
+    : { backend, capabilities: genericCliBridgeCapabilities(backend.name, supportsContextTransfer(backend)) }
 }
 
 /**
@@ -94,7 +94,7 @@ export async function readyBackendCapabilities(input: {
  * materialization, usage, placement, and lifecycle observation. Native process
  * continuation and native interactions remain exclusive to native backends.
  */
-export function genericCliBridgeCapabilities(_backendName?: string): AgentEnvironmentCapabilities {
+export function genericCliBridgeCapabilities(backendName?: string, nativeContextTransfer = false): AgentEnvironmentCapabilities {
   const candidate: AgentEnvironmentCapabilities = {
     profile: {
       namedProfiles: false,
@@ -125,11 +125,7 @@ export function genericCliBridgeCapabilities(_backendName?: string): AgentEnviro
       eventIdentity: true,
       cancellationIdempotency: true,
     },
-    contextTransfer: {
-      freshSession: true,
-      requestIdempotency: true,
-      lookup: true,
-    },
+    ...contextTransferCapability(nativeContextTransfer),
     workspace: {
       read: false,
       write: false,
@@ -154,6 +150,9 @@ export function genericCliBridgeCapabilities(_backendName?: string): AgentEnviro
       accountUsage: false,
     },
   }
+  // codex maps neither a verified primary-process permission policy nor a subagent
+  // mechanism; claiming them would invite profiles the backend must refuse.
+  if (backendName === 'codex') candidate.profile = { ...candidate.profile, permissions: false, subagents: false }
   const validated = AgentEnvironmentCapabilitiesSchema.safeParse(candidate)
   if (!validated.success) {
     throw new RetainedSessionError('Bridge generic capabilities are invalid', 500, 'server_error')
@@ -173,10 +172,7 @@ function assertGenericDurableCapabilities(capabilities: AgentEnvironmentCapabili
     capabilities.retainedControl?.exactRunIdentity !== true ||
     capabilities.retainedControl.resultIdentity !== true ||
     capabilities.retainedControl.eventIdentity !== true ||
-    capabilities.retainedControl.cancellationIdempotency !== true ||
-    capabilities.contextTransfer?.freshSession !== true ||
-    capabilities.contextTransfer.requestIdempotency !== true ||
-    capabilities.contextTransfer.lookup !== true
+    capabilities.retainedControl.cancellationIdempotency !== true
   ) {
     throw new RetainedSessionError(
       'Bridge generic durable capabilities are incomplete',
@@ -210,13 +206,10 @@ async function assertReady(backend: Backend, healthProbeTimeoutMs: number, signa
 }
 
 function validatedNativeCapabilities(backend: NativeSessionBackend): AgentEnvironmentCapabilities {
+  const { contextTransfer: _reported, ...native } = nativeCapabilities(backend)
   const validated = AgentEnvironmentCapabilitiesSchema.safeParse({
-    ...nativeCapabilities(backend),
-    contextTransfer: {
-      freshSession: true,
-      requestIdempotency: true,
-      lookup: true,
-    },
+    ...native,
+    ...contextTransferCapability(supportsContextTransfer(backend)),
   })
   if (!validated.success) {
     throw new RetainedSessionError('backend advertised invalid Agent Interface capabilities', 500, 'server_error')
@@ -246,18 +239,16 @@ function assertRetainedCapabilities(capabilities: AgentEnvironmentCapabilities, 
     capabilities.retainedControl.resultIdentity !== true ||
     capabilities.retainedControl.eventIdentity !== true ||
     capabilities.retainedControl.cancellationIdempotency !== true ||
-    capabilities.contextTransfer?.freshSession !== true ||
-    capabilities.contextTransfer.requestIdempotency !== true ||
-    capabilities.contextTransfer.lookup !== true ||
     !capabilities.sessions.continue ||
     !capabilities.sessions.list ||
     !capabilities.sessions.messages ||
     capabilities.nativeContinuation?.atomicBoundary !== true ||
     capabilities.nativeContinuation.requestIdempotency !== true ||
     capabilities.nativeContinuation.admissionControl !== true ||
-    !capabilities.interactions ||
-    !capabilities.interactions.replay ||
-    !capabilities.interactions.responseIdempotency
+    // A CLI that asks for nothing declares no interactions (absent means unsupported, and a turn that
+    // requests one is refused at admission); one that does ask must make its interactions replayable.
+    (capabilities.interactions !== undefined &&
+      (!capabilities.interactions.replay || !capabilities.interactions.responseIdempotency))
   ) {
     throw new RetainedSessionError(
       `backend ${JSON.stringify(backendName)} does not advertise the complete retained-session contract`,
@@ -265,4 +256,24 @@ function assertRetainedCapabilities(capabilities: AgentEnvironmentCapabilities, 
       'capability_denied',
     )
   }
+}
+
+/**
+ * Portable context is offered only where the destination backend imports the
+ * accepted selection into a fresh native session before its first turn.
+ *
+ * `attach` follows the Interface definition: provider `get(id, { contextTransfer })`
+ * verifies this receiver's durable receipt, and the receiver admits only the
+ * first turn that presents the exact transfer at the accepted coordinates.
+ * Any other dispatch to that session is refused until that turn has completed.
+ */
+function contextTransferCapability(supported: boolean): Pick<AgentEnvironmentCapabilities, 'contextTransfer'> {
+  return supported
+    ? { contextTransfer: { freshSession: true, requestIdempotency: true, lookup: true, attach: true } }
+    : {}
+}
+
+function supportsContextTransfer(backend: Backend): boolean {
+  return typeof backend.validateContextTransfer === 'function' && typeof backend.prepareContextTransfer === 'function'
+    && backend.contextTransferAvailable?.() !== false
 }

@@ -1,10 +1,10 @@
 {
   "name": "kimi-researcher",
-  "description": "Kimi K2 deep-research agent — long-context browsing, synthesis, citation. Permitted to read, search, and fetch web content; not permitted to write code. Use for competitive analysis, literature review, and multi-source synthesis tasks.",
+  "description": "Kimi K3.1 Pro deep-research agent — long-context browsing, synthesis, citation. Permitted to read, search, and fetch web content; not permitted to write code. Use for competitive analysis, literature review, and multi-source synthesis tasks.",
   "tags": ["research", "browse", "synthesis", "kimi"],
   "model": {
-    "default": "moonshot/kimi-k2-0905-preview",
-    "small": "moonshot/kimi-k2-turbo-preview",
+    "default": "moonshot/kimi-k3.1-pro",
+    "small": "moonshot/kimi-k3.1-pro",
     "provider": "moonshot"
   },
   "prompt": {

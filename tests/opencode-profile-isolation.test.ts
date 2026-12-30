@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
 import { provisionProfileWorkspace } from '../src/backends/profile-support.js'
 import { sanitizeHostEnv } from '../src/executors/host.js'
@@ -83,6 +83,10 @@ function instructionBytes(provisioned: Provisioned): string {
   return paths.map((path) => readFileSync(path, 'utf8')).join('')
 }
 
+/** This worker's live profile roots: under the host tmpdir, never in the task workspace. */
+const profileRoots = (): string[] =>
+  readdirSync(tmpdir()).filter((name) => name.startsWith(`.cli-bridge-opencode-profile-${process.pid}-`))
+
 function configDir(provisioned: Provisioned): string {
   return provisioned.env.OPENCODE_CONFIG_DIR!
 }
@@ -122,11 +126,12 @@ describe('opencode profiles in a shared task workspace', () => {
       // Declared task files still land in the shared directory.
       expect(readFileSync(join(cwd, 'inputs/shared.md'), 'utf8')).toBe('shared evidence\n')
 
-      // Each process reads its own private config directory, under the cwd so a
-      // container that binds only the workspace root sees the same path.
+      // Each process reads its own private config directory, outside the task
+      // workspace so the agent, its `git add -A` and the grader never see it.
       expect(configDir(first)).not.toBe(configDir(second))
+      expect(profileRoots()).toHaveLength(2)
       for (const provisioned of [first, second]) {
-        expect(configDir(provisioned).startsWith(`${cwd}/`)).toBe(true)
+        expect(configDir(provisioned).startsWith(`${cwd}/`)).toBe(false)
         expect(statSync(configDir(provisioned)).isDirectory()).toBe(true)
         for (const path of processConfig(provisioned).instructions as string[]) {
           expect(path.startsWith(`${configDir(provisioned)}/`)).toBe(true)
@@ -157,6 +162,10 @@ describe('opencode profiles in a shared task workspace', () => {
       // A resumed session keeps its plan identity and its own instructions.
       const resumed = provisionProfileWorkspace({ ...root }, retained(root, cwd), 'opencode', cwd)
       expect(resumed.workspacePlanDigest).toBe(first.workspacePlanDigest)
+      // Its receipt is the first turn's, though each turn's private directory is new: Runtime
+      // refuses a session whose receipt changes between turns.
+      expect(configDir(resumed)).not.toBe(configDir(first))
+      expect(resumed.receipt).toEqual(first.receipt)
       expect(instructionBytes(resumed)).toContain('ROOT-MARKER')
       expect(instructionBytes(resumed)).not.toContain('DIRECTOR-MARKER')
 
@@ -193,7 +202,6 @@ describe('opencode profiles in a shared task workspace', () => {
       }
       const provisioned = provisionProfileWorkspace(bare, null, 'opencode', cwd)
       expect(provisioned.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe('1')
-      expect(configDir(provisioned).startsWith(`${cwd}/`)).toBe(true)
       // Its own subagent is private, and the shared directory holds only the
       // task file the profile declared.
       expect(existsSync(join(cwd, '.opencode'))).toBe(false)
@@ -201,7 +209,7 @@ describe('opencode profiles in a shared task workspace', () => {
       expect(readFileSync(join(cwd, 'inputs/shared.md'), 'utf8')).toBe('shared\n')
       expect(processConfig(provisioned)).toEqual({})
       provisioned.cleanup?.()
-      expect(readdirSync(cwd).filter((name) => name.startsWith('.cli-bridge-opencode-profile-'))).toEqual([])
+      expect(profileRoots()).toEqual([])
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
@@ -211,15 +219,17 @@ describe('opencode profiles in a shared task workspace', () => {
     const cwd = workspace('oversize')
     try {
       const bash: Record<string, string> = { '*': 'deny' }
-      for (let index = 0; index < 400; index += 1) {
-        bash[`git log --oneline --since=window-${index} -- packages/probe-${index}/**`] = 'allow'
+      // Stay inside the contract's map bound (256 entries) and grow the config
+      // past the host env limit through key length instead.
+      for (let index = 0; index < 200; index += 1) {
+        bash[`git log --oneline --since=window-${index} -- packages/probe-${index}/**/${'x'.repeat(64)}`] = 'allow'
       }
       const big = request('big', 'BIG-MARKER', { bash: true }, cwd, { permissions: { bash } })
       // The refusal is raised where the value is built, before any executor is
       // chosen, so host and Docker enforce the same profile or neither runs.
       expect(() => provisionProfileWorkspace(big, null, 'opencode', cwd))
         .toThrow(/would not reach the process on the host executor/)
-      expect(readdirSync(cwd).filter((name) => name.startsWith('.cli-bridge-opencode-profile-'))).toEqual([])
+      expect(profileRoots()).toEqual([])
 
       // Anything the guard accepts is a value the host sanitizer really carries.
       const ok = request('ok', 'OK-MARKER', { bash: true }, cwd, { permissions: { bash: { '*': 'deny' } } })
@@ -291,6 +301,7 @@ describe('opencode profiles in a shared task workspace', () => {
     }
   })
 
+  // 102 synchronous provisions and cleanups: well under 5 s alone, over it on a loaded gate host (deploy check of c853f18b).
   it('leaves the shared directory as it found it once each turn ends', () => {
     const cwd = workspace('cleanup')
     try {
@@ -324,7 +335,7 @@ describe('opencode profiles in a shared task workspace', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
-  })
+  }, 30_000)
 
   it("merges an operator's own OPENCODE_CONFIG_CONTENT under the profile's keys", () => {
     const cwd = workspace('operator-env')
@@ -374,11 +385,20 @@ describe('opencode profiles in a shared task workspace', () => {
       const reply = () => {
         console.log(JSON.stringify({ type: 'text', sessionID: 'native-' + process.pid, part: { text: read() } }))
       }
-      if (!gate) reply()
-      else {
+      // Like opencode run, read the complete message before answering.
+      let prompt = ''
+      process.stdin.setEncoding('utf8')
+      process.stdin.on('data', (chunk) => { prompt += chunk })
+      process.stdin.once('end', () => {
+        if (!prompt.includes('What is your marker?')) throw new Error('missing prompt')
+        if (!gate) return reply()
+        fs.writeFileSync(gate + '.ready', '')
         const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); reply() } }, 10)
-      }
+      })
     `
+    const waitForPrompt = (gate: string) => vi.waitFor(() => {
+      expect(existsSync(gate + '.ready')).toBe(true)
+    }, { timeout: 5_000 })
     const gates = new Map<string, string>()
     const spawner: Spawner = async (_bin, _args, opts) => {
       const env = { ...opts.env, ...(gates.has(opts.sessionId ?? '') ? { TEST_GATE: gates.get(opts.sessionId ?? '') } : {}) }
@@ -401,12 +421,11 @@ describe('opencode profiles in a shared task workspace', () => {
       const gate = join(cwd, '.gate')
       const root = request('root', 'ROOT-MARKER', { bash: true }, cwd)
       gates.set(root.session_id!, gate)
-      const rootTurn = turn(root)
-      await new Promise((resolve) => setTimeout(resolve, 50))
       const director = request('director', 'DIRECTOR-MARKER', { bash: true }, cwd)
-      const directorText = await turn(director)
-      writeFileSync(gate, '')
-      const rootText = await rootTurn
+      const [rootText, directorText] = await Promise.all([
+        turn(root),
+        waitForPrompt(gate).then(() => turn(director)).finally(() => writeFileSync(gate, '')),
+      ])
 
       expect(rootText).toContain('ROOT-MARKER')
       expect(rootText).not.toContain('DIRECTOR-MARKER')
@@ -421,14 +440,13 @@ describe('opencode profiles in a shared task workspace', () => {
       expect(resumed).not.toContain('DIRECTOR-MARKER')
 
       // Every request-scoped directory is gone once the turns are over.
-      expect(readdirSync(cwd).filter((name) => name.startsWith('.cli-bridge-opencode-profile-'))).toEqual([])
+      expect(profileRoots()).toEqual([])
 
       // A turn cancelled while its process is still running releases the same
-      // directory. Only a bridge that never reaches its own cleanup — a kill or
-      // a crash mid-turn — leaves one behind, and a leftover is inert: nothing
-      // reads a config directory no process is pointed at.
+      // directory. A bridge killed mid-turn leaves one for its next start to reap.
       const cancelled = request('cancelled', 'CANCELLED-MARKER', { bash: true }, cwd)
-      gates.set(cancelled.session_id!, join(cwd, '.gate-never-written'))
+      const cancelGate = join(cwd, '.gate-never-written')
+      gates.set(cancelled.session_id!, cancelGate)
       const controller = new AbortController()
       const inFlight = (async () => {
         try {
@@ -437,10 +455,13 @@ describe('opencode profiles in a shared task workspace', () => {
           // the cancellation itself
         }
       })()
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      controller.abort()
-      await inFlight
-      expect(readdirSync(cwd).filter((name) => name.startsWith('.cli-bridge-opencode-profile-'))).toEqual([])
+      try {
+        await waitForPrompt(cancelGate)
+      } finally {
+        controller.abort()
+        await inFlight
+      }
+      expect(profileRoots()).toEqual([])
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }

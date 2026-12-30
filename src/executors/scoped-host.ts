@@ -49,23 +49,74 @@
  *   module load — cheap and definitive.
  */
 
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { spawnCaptured as spawn } from './raw-capture.js'
 import { randomBytes } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { totalmem } from 'node:os'
 import { posix } from 'node:path'
 import { promisify } from 'node:util'
 import { withLineageEnv } from '../trace/lineage.js'
-import { executorSaturatedError, hostSpawner, sanitizeHostEnv } from './host.js'
-import { applyJail } from './jail-support.js'
-import type { Spawner, SpawnResult } from './types.js'
+import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughKeys } from './host.js'
+import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
+import type { ExecutorSlot, Spawner, SpawnResult } from './types.js'
+import { assertScopedLimits, scopeLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
 
 const SLICE = 'cli-bridge-llm.slice'
 const DEFAULT_SCOPE_TASKS_MAX = 128
-const DEFAULT_SCOPE_MEMORY_MAX = '3G'
-const DEFAULT_SCOPE_MAX_CONCURRENCY = 4
-const DEFAULT_SCOPE_ACQUIRE_DEADLINE_MS = 60_000
-const DEFAULT_SCOPE_MAX_ACQUIRE_DEADLINE_MS = 900_000
+const GIB = 1024 ** 3
+
+/**
+ * Per-scope `MemoryMax` default, sized from host memory.
+ *
+ * `MemoryMax` bounds the whole scope: the harness CLI, the tools it runs, and
+ * any test workers under them. The old fixed `3G` fit a 32 GB box but killed
+ * legitimate work on the 128 GB GTR: on 2026-09-22 the kernel OOM-killed
+ * python lanes under Kimi at `anon-rss` ≈ 3.0 GB (pids 953753 and 940526),
+ * then 12 discovery-lab lanes, all in `cli-bridge-llm` scopes limited to
+ * 3145728 kB, until each bridge got a per-host override.
+ *
+ * - One eighth of host memory: one runaway lane can hold at most 1/8 of RAM,
+ *   so the default 4 concurrent scopes hold at most half the host and
+ *   interactive sessions and sshd keep the rest.
+ * - Rounded up to a whole GiB: `MemTotal` reads below installed RAM because
+ *   firmware, the kernel, and integrated-GPU carve-outs reserve some of it
+ *   (the 128 GB GTR reports 121 GiB). Rounding up keeps a 64 GB host at 8G
+ *   when up to 8 GiB is reserved.
+ * - Floor 3G: the previous fixed default, which every deployed bridge has run
+ *   with, so this change does not tighten the cap on any host. It also covers
+ *   a harness at rest (`claude --print` is 0.5 to 2 GB resident).
+ * - Ceiling 8G: about 2.6 times the largest legitimate lane observed. A lane
+ *   above that is almost always a leak or runaway test workers, and a larger
+ *   cap only delays the kill while the lane presses on the host.
+ *
+ * Sized from `os.totalmem()`, not `os.constrainedMemory()`: scopes live under
+ * `cli-bridge-llm.slice`, outside the bridge service's own cgroup, so the
+ * service's `MemoryMax` does not bound them. An aggregate cap belongs on the
+ * slice. `CLI_BRIDGE_SCOPE_MEMORY_MAX` overrides this default.
+ */
+export const SCOPE_MEMORY_FLOOR_GIB = 3
+export const SCOPE_MEMORY_CEILING_GIB = 8
+const SCOPE_MEMORY_HOST_DIVISOR = 8
+
+export function defaultScopeMemoryMax(hostMemoryBytes: number): string {
+  // Fail toward the proven floor if the host reports nothing usable.
+  if (!Number.isFinite(hostMemoryBytes) || hostMemoryBytes <= 0) return `${SCOPE_MEMORY_FLOOR_GIB}G`
+  const shareGib = Math.ceil(hostMemoryBytes / SCOPE_MEMORY_HOST_DIVISOR / GIB)
+  return `${Math.min(SCOPE_MEMORY_CEILING_GIB, Math.max(SCOPE_MEMORY_FLOOR_GIB, shareGib))}G`
+}
+
+const DEFAULT_SCOPE_MEMORY_MAX = defaultScopeMemoryMax(totalmem())
+
+/** The `MemoryMax` each scope receives: the operator override, else the host-sized default. */
+export function resolveScopeMemoryMax(
+  env: NodeJS.ProcessEnv = process.env,
+  hostDefault: string = DEFAULT_SCOPE_MEMORY_MAX,
+): string {
+  return env.CLI_BRIDGE_SCOPE_MEMORY_MAX || hostDefault
+}
 const SYSTEMD_RUN_BIN = existsSync('/usr/bin/systemd-run') ? '/usr/bin/systemd-run' : '/bin/systemd-run'
 const SYSTEMCTL_BIN = existsSync('/usr/bin/systemctl') ? '/usr/bin/systemctl' : '/bin/systemctl'
 const execFileAsync = promisify(execFile)
@@ -73,33 +124,42 @@ const execFileAsync = promisify(execFile)
 interface Waiter {
   resolve: () => void
   reject: (err: Error) => void
-  timer: NodeJS.Timeout
 }
 
-class ScopedSemaphore {
+export class ScopedSemaphore {
   private inFlight = 0
   private bulkInFlight = 0
   private readonly waiters: Record<'reserved' | 'bulk', Waiter[]> = { reserved: [], bulk: [] }
   acquires = 0
   timeouts = 0
 
-  constructor(
-    private readonly max: number,
-    private readonly acquireDeadlineMs: number,
-    private readonly maxAcquireDeadlineMs: number,
-    /**
-     * Slots inside `max` that only `reserved` callers may occupy. Mirrors the
-     * host admission lane: reserving at admission alone is not enough, because
-     * this semaphore is the tighter of the two whenever
-     * CLI_BRIDGE_SCOPE_MAX_CONCURRENCY < BRIDGE_HOST_CHAT_MAX_ACTIVE.
-     */
-    private readonly reserved: number,
-  ) {
-    if (reserved < 0 || reserved >= max) {
-      throw new Error(
-        `invalid CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY: ${reserved} — expected an integer in [0, ${max - 1}]`,
-      )
-    }
+  private max = 0
+  private acquireDeadlineMs = 0
+  private maxAcquireDeadlineMs = 0
+  /**
+   * Slots inside `max` that only `reserved` callers may occupy. Mirrors the
+   * host admission lane: reserving at admission alone is not enough, because
+   * this semaphore is the tighter of the two whenever
+   * CLI_BRIDGE_SCOPE_MAX_CONCURRENCY < BRIDGE_HOST_CHAT_MAX_ACTIVE.
+   */
+  private reserved = 0
+
+  constructor(limits: ScopedExecutorLimits) {
+    this.configure(limits)
+  }
+
+  /**
+   * Replace the limits in place. Held slots stay held; raised bounds admit
+   * waiters at once, and lowered ones admit nothing new until enough release.
+   * A waiter keeps the deadline it was queued with.
+   */
+  configure(limits: ScopedExecutorLimits): void {
+    assertScopedLimits(limits)
+    this.max = limits.maxConcurrency
+    this.reserved = limits.reservedConcurrency
+    this.acquireDeadlineMs = limits.acquireDeadlineMs
+    this.maxAcquireDeadlineMs = limits.maxAcquireDeadlineMs
+    this.admitWaiters()
   }
 
   private canAdmit(admissionClass: 'reserved' | 'bulk'): boolean {
@@ -113,8 +173,9 @@ class ScopedSemaphore {
     if (admissionClass === 'bulk') this.bulkInFlight += 1
   }
 
-  async acquire(admissionClass: 'reserved' | 'bulk' = 'bulk', requestedDeadlineMs?: number): Promise<void> {
+  async acquire(admissionClass: 'reserved' | 'bulk' = 'bulk', requestedDeadlineMs?: number, signal?: AbortSignal): Promise<void> {
     this.acquires += 1
+    signal?.throwIfAborted()
     const deadlineMs = this.resolveDeadline(requestedDeadlineMs)
     if (this.canAdmit(admissionClass)) {
       this.take(admissionClass)
@@ -122,11 +183,21 @@ class ScopedSemaphore {
     }
     await new Promise<void>((resolve, reject) => {
       const queue = this.waiters[admissionClass]
+      const onAbort = (): void => {
+        const idx = queue.indexOf(waiter)
+        if (idx < 0) return
+        queue.splice(idx, 1)
+        waiter.reject(signal?.reason instanceof Error ? signal.reason : new Error('scoped-host acquire aborted'))
+      }
+      const finish = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
       const timer = setTimeout(() => {
-        const idx = queue.findIndex((w) => w.timer === timer)
+        const idx = queue.indexOf(waiter)
         if (idx >= 0) queue.splice(idx, 1)
         this.timeouts += 1
-        reject(executorSaturatedError(
+        waiter.reject(executorSaturatedError(
           'scoped-host',
           'scoped-host-executor',
           this.inFlight,
@@ -136,7 +207,13 @@ class ScopedSemaphore {
           `lane=${admissionClass}, bulk=${this.bulkInFlight}/${this.max - this.reserved}`,
         ))
       }, deadlineMs).unref()
-      queue.push({ resolve, reject, timer })
+      const waiter: Waiter = {
+        resolve: () => { finish(); resolve() },
+        reject: (error) => { finish(); reject(error) },
+      }
+      queue.push(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (signal?.aborted) onAbort()
     })
   }
 
@@ -149,13 +226,16 @@ class ScopedSemaphore {
   release(admissionClass: 'reserved' | 'bulk' = 'bulk'): void {
     if (this.inFlight > 0) this.inFlight -= 1
     if (admissionClass === 'bulk' && this.bulkInFlight > 0) this.bulkInFlight -= 1
-    // Reserved waiters first, FIFO within a lane.
+    this.admitWaiters()
+  }
+
+  /** Reserved waiters first, FIFO within a lane. */
+  private admitWaiters(): void {
     for (const lane of ['reserved', 'bulk'] as const) {
       const queue = this.waiters[lane]
       while (queue.length > 0 && this.canAdmit(lane)) {
         const next = queue.shift()
         if (!next) break
-        clearTimeout(next.timer)
         this.take(lane)
         next.resolve()
       }
@@ -193,20 +273,27 @@ class ScopedSemaphore {
   }
 }
 
-const scopeMaxConcurrency = positiveIntEnv('CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_SCOPE_MAX_CONCURRENCY)
+let processSemaphore: ScopedSemaphore | undefined
 
-const scopedSemaphore = new ScopedSemaphore(
-  scopeMaxConcurrency,
-  positiveIntEnv('CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_SCOPE_ACQUIRE_DEADLINE_MS),
-  positiveIntEnv('CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_SCOPE_MAX_ACQUIRE_DEADLINE_MS),
-  nonNegativeIntEnv('CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, scopeMaxConcurrency - 1)),
-)
+/** This process's one scoped semaphore, built from the environment on first use, as host.ts does. */
+function scopedSemaphore(): ScopedSemaphore {
+  return processSemaphore ??= new ScopedSemaphore(scopeLimitsFromEnv(process.env))
+}
+
+/**
+ * Apply a server's scope limits to this process's one scoped semaphore. Like
+ * the host semaphore it protects the box, so it is process-wide: the server
+ * started last sets the limits every scoped spawn in this process sees.
+ */
+export function configureScopedHostExecutor(limits: ScopedExecutorLimits): void {
+  if (processSemaphore) processSemaphore.configure(limits)
+  else processSemaphore = new ScopedSemaphore(limits)
+}
 
 /** Result of the one-shot probe. `null` until first call, then cached. */
 let systemdRunUsable: boolean | null = null
 
-function probeSystemdRun(): boolean {
-  if (systemdRunUsable !== null) return systemdRunUsable
+function systemdRunReachable(): boolean {
   try {
     // systemd-run is at a stable path on every distro we support.
     // We probe by spawning `systemd-run --user --scope --quiet -- /bin/true`
@@ -214,22 +301,31 @@ function probeSystemdRun(): boolean {
     // env check. The actual call site catches spawn errors and falls
     // back per-invocation; this just avoids the overhead of trying
     // when we know systemd-run can't work.
-    if (!existsSync('/usr/bin/systemd-run') && !existsSync('/bin/systemd-run')) {
-      systemdRunUsable = false
-      return false
-    }
+    if (!existsSync('/usr/bin/systemd-run') && !existsSync('/bin/systemd-run')) return false
     // User systemd manager must be reachable. XDG_RUNTIME_DIR
     // pointing at a directory with systemd/private is the canonical
     // signal that `--user` will work.
     const xdg = process.env.XDG_RUNTIME_DIR
-    if (!xdg) { systemdRunUsable = false; return false }
-    if (!existsSync(`${xdg}/systemd/private`)) { systemdRunUsable = false; return false }
-    systemdRunUsable = true
-    return true
+    return !!xdg && existsSync(`${xdg}/systemd/private`)
   } catch {
-    systemdRunUsable = false
     return false
   }
+}
+
+/** The first spawn decides, and every later spawn reuses that answer. */
+function probeSystemdRun(): boolean {
+  if (systemdRunUsable === null) systemdRunUsable = systemdRunReachable()
+  return systemdRunUsable
+}
+
+/**
+ * What the next spawn would decide, without deciding it. A diagnostic read
+ * must not cache a transient answer (the user manager restarting while
+ * /health is polled) that would pin every later spawn to the uncapped
+ * hostSpawner fallback.
+ */
+function scopedExecutionAvailable(): boolean {
+  return systemdRunUsable ?? systemdRunReachable()
 }
 
 /**
@@ -321,37 +417,86 @@ async function resolveUnitControlGroup(unitName: string): Promise<string | null>
 }
 
 async function stopScopeUnit(unitName: string): Promise<void> {
-  if (!isOwnedScopeUnitName(unitName)) return
+  if (!isOwnedScopeUnitName(unitName)) throw new Error('refusing to stop an unowned scope unit')
   try {
     await execFileAsync(
       SYSTEMCTL_BIN,
       ['--user', '--quiet', 'stop', unitName],
       { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 },
     )
-  } catch {
-    // The unit may already have exited and auto-collected.
+  } catch (error) {
+    // A collected scope is stopped. A missing user manager is not proof.
+    const { stdout } = await execFileAsync(
+      SYSTEMCTL_BIN,
+      ['--user', 'show', '--property=LoadState', '--value', unitName],
+      { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 },
+    )
+    if (stdout.trim() !== 'not-found') throw error
   }
 }
 
-async function killCgroup(unitName: string): Promise<void> {
+/**
+ * Kill every task in one owned scope and return only once the scope is empty.
+ * A bridge restart calls this with a unit an earlier bridge process recorded.
+ */
+export async function killCgroup(unitName: string): Promise<void> {
   const controlGroup = await resolveUnitControlGroup(unitName)
   const currentControlGroup = resolveProcessControlGroup(process.pid)
   if (controlGroup && isOwnedScopeControlGroup(controlGroup, unitName, currentControlGroup)) {
     const cgPath = `/sys/fs/cgroup${controlGroup}`
+    let killed = false
     try {
       if (!statSync(cgPath).isDirectory()) throw new Error('scope cgroup is not a directory')
       // cgroup.kill (Linux 5.14+) SIGKILLs every task in the cgroup
       // atomically. Faster than walking cgroup.procs and ignores
       // pgid manipulation by descendants.
       await writeFile(`${cgPath}/cgroup.kill`, '1')
-      return
+      killed = true
     } catch {
       // fall through to systemctl
+    }
+    if (killed) {
+      for (let waited = 0; waited < 5_000; waited += 20) {
+        if (!scopePopulated(cgPath)) return
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      throw new Error(`scope ${unitName} still has tasks 5 s after cgroup.kill`)
     }
   }
   // Safe fallback: stop only the exact random unit. Never infer a kill target
   // from the launcher's PID when ownership could not be proven.
   await stopScopeUnit(unitName)
+}
+
+/**
+ * Kill and drain a scope an earlier bridge process recorded. True only when the
+ * scope still held tasks, which proves its runner outlived that bridge.
+ */
+export async function drainOrphanScope(unitName: string): Promise<boolean> {
+  const controlGroup = await resolveUnitControlGroup(unitName)
+  if (!controlGroup || !isOwnedScopeControlGroup(controlGroup, unitName, resolveProcessControlGroup(process.pid))) return false
+  if (!scopePopulated(`/sys/fs/cgroup${controlGroup}`)) return false
+  await killCgroup(unitName)
+  return true
+}
+
+/** A removed cgroup directory is an empty one. */
+function scopePopulated(cgPath: string): boolean {
+  try {
+    return /^populated 1$/mu.test(readFileSync(`${cgPath}/cgroup.events`, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
+/** The request cannot finish until its owned scope stop has settled. */
+export async function terminateScopedWorkload(
+  child: SpawnResult['child'],
+  unitName: string,
+  stopScope: (unit: string) => Promise<void> = killCgroup,
+): Promise<void> {
+  await killTree(child)
+  await stopScope(unitName)
 }
 
 export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
@@ -360,12 +505,40 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   }
 
   const admissionClass = opts.admissionClass ?? 'bulk'
-  await scopedSemaphore.acquire(admissionClass, opts.acquireDeadlineMs)
-  let semaphoreReleased = false
+  // A health probe takes no workload slot; see `SpawnOpts.probe`.
+  if (!opts.probe) await scopedSemaphore().acquire(admissionClass, opts.acquireDeadlineMs, opts.signal)
+  // The place is given back once the process is gone, and while it is parked (`ExecutorSlot`), as on the host executor.
+  let held = opts.probe !== true
+  let ended = false
+  let resuming: Promise<boolean> | null = null
+  const giveBack = (): void => {
+    if (!held) return
+    held = false
+    scopedSemaphore().release(admissionClass)
+  }
   const releaseSemaphore = (): void => {
-    if (semaphoreReleased) return
-    semaphoreReleased = true
-    scopedSemaphore.release(admissionClass)
+    ended = true
+    giveBack()
+  }
+  const slot: ExecutorSlot | undefined = opts.probe ? undefined : {
+    park: () => { if (!resuming) giveBack() },
+    resume: (deadlineMs, signal) => {
+      if (ended) return Promise.reject(new Error('the scoped process has exited and holds no executor slot'))
+      if (held) return Promise.resolve(false)
+      // One wait per parked place: a second caller joins it instead of taking a second place.
+      return resuming ??= scopedSemaphore().acquire(admissionClass, deadlineMs, signal).then(() => {
+        resuming = null
+        if (ended) {
+          scopedSemaphore().release(admissionClass)
+          throw new Error('the scoped process exited while its turn waited for an executor slot')
+        }
+        held = true
+        return true
+      }, (error: unknown) => {
+        resuming = null
+        throw error
+      })
+    },
   }
 
   // Unit name MUST be unique per spawn; collisions would refuse to
@@ -373,7 +546,7 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   const unitName = `cli-bridge-${process.pid}-${randomBytes(6).toString('hex')}.scope`
   const tasksMax = positiveIntEnv('CLI_BRIDGE_SCOPE_TASKS_MAX', DEFAULT_SCOPE_TASKS_MAX)
   const runtimeMaxSec = optionalPositiveIntEnv('CLI_BRIDGE_SCOPE_RUNTIME_MAX_SEC')
-  const memoryMax = process.env.CLI_BRIDGE_SCOPE_MEMORY_MAX || DEFAULT_SCOPE_MEMORY_MAX
+  const memoryMax = resolveScopeMemoryMax()
 
   // Wrap (bin, args) in the OS write-jail FIRST (when a spec is present),
   // then put the wrapped command inside the systemd scope: the cgroup
@@ -382,10 +555,13 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   let jailCleanup: (() => Promise<void> | void) | undefined
   let jailed
   try {
+    opts.signal?.throwIfAborted()
     jailed = await applyJail(bin, args, opts)
     jailCleanup = jailed.cleanup
+    opts.signal?.throwIfAborted()
   } catch (err) {
     releaseSemaphore()
+    if (jailCleanup) await jailCleanup()
     throw err
   }
 
@@ -399,7 +575,9 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
     `--property=TasksMax=${tasksMax}`,
     `--property=MemoryMax=${memoryMax}`,
     ...(runtimeMaxSec === null ? [] : [`--property=RuntimeMaxSec=${runtimeMaxSec}`]),
-    '--property=OOMPolicy=stop',
+    // `stop` ends the agent because one of its children ran out of memory. The kernel already kills only
+    // the largest process, and release() empties the scope, so nothing is left behind.
+    '--property=OOMPolicy=continue',
     '--',
     jailed.bin,
     ...jailed.args,
@@ -418,15 +596,18 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   }
 
   let child
+  let nativeStore: SpawnResult['effectiveNativeStore']
   try {
+    const env = resolveScopedSpawnEnv(
+      withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, spawnPassthroughKeys(opts, jailed)), opts.lineageEnv),
+      busTransportEnv,
+    )
+    nativeStore = effectiveNativeStore(opts, jailed, env)
     child = spawn(SYSTEMD_RUN_BIN, wrapped, {
       signal: opts.signal,
       stdio: opts.stdio ?? ['ignore', 'pipe', 'pipe'],
       cwd: opts.cwd,
-      env: resolveScopedSpawnEnv(
-        withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, opts.envPassthroughKeys), opts.lineageEnv),
-        busTransportEnv,
-      ),
+      env,
       // `detached: true` makes the wrapper a process-group leader, so
       // existing killTree() (kill -pgid) still works as the graceful
       // first signal. The cgroup-kill in release() is the hard backstop.
@@ -440,42 +621,48 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
 
   let spawnError: Error | null = null
   child.on('error', (err) => { spawnError = err })
-  child.once('exit', releaseSemaphore)
-  child.once('error', releaseSemaphore)
-
   let released = false
+  let scopeStop: Promise<void> | null = null
+  const stopScope = (): Promise<void> => {
+    scopeStop ??= killCgroup(unitName).catch((error) => {
+      scopeStop = null
+      throw error
+    })
+    return scopeStop
+  }
+  const cleanup = async (): Promise<void> => {
+    await stopScope()
+    releaseSemaphore()
+    if (jailCleanup) await jailCleanup()
+  }
   const release = (): void => {
     if (released) return
     released = true
-    releaseSemaphore()
-    // Fire-and-forget: writing 1 to cgroup.kill is synchronous from
-    // the kernel's perspective; the actual SIGKILLs cascade
-    // asynchronously and we don't need to await them. Errors are
-    // swallowed because by the time release() runs the scope may
-    // have already auto-collected if the child exited cleanly.
-    void killCgroup(unitName).catch(() => {})
-    // Idempotent via the `released` guard: jail temp state is torn down
-    // exactly once regardless of which path (finally / exit / error)
-    // fires release first.
-    if (jailCleanup) void Promise.resolve(jailCleanup()).catch(() => {})
+    void cleanup().catch(() => retryCleanupUntilSuccessful(cleanup))
   }
+  child.once('exit', release)
+  child.once('error', release)
 
   const result: SpawnResult = {
     child,
+    effectiveNativeStore: nativeStore,
+    terminate: () => terminateScopedWorkload(child, unitName, stopScope),
     release,
     spawnError: () => spawnError,
+    scope: unitName,
+    ...(slot ? { slot } : {}),
+    ...(jailed.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
   }
   return result
 }
 scopedHostSpawner.executionEnvironment = 'host'
 
-/** Concurrency ceiling of the scoped executor, for cross-gate coherence checks. */
-export function scopedHostConcurrencyLimits(): { max: number; reserved: number } {
-  const snap = scopedSemaphore.snapshot()
-  return { max: snap.max, reserved: snap.reserved }
-}
-
-/** Diagnostics for /metrics and /health. */
+/**
+ * Diagnostics for /metrics and /health. `memory_max` is the value the next
+ * scope receives, so an operator can confirm the host-sized default or the
+ * override without starting a run. It is `null` when systemd-run is unusable:
+ * spawns then fall back to hostSpawner and no cap bounds them.
+ */
 export function scopedHostExecutorSnapshot(): {
   in_flight: number
   max: number
@@ -489,8 +676,12 @@ export function scopedHostExecutorSnapshot(): {
   bulk_max: number
   queued_reserved: number
   queued_bulk: number
+  memory_max: string | null
 } {
-  return scopedSemaphore.snapshot()
+  return {
+    ...scopedSemaphore().snapshot(),
+    memory_max: scopedExecutionAvailable() ? resolveScopeMemoryMax() : null,
+  }
 }
 
 function positiveIntEnv(name: string, fallback: number): number {
@@ -507,16 +698,6 @@ function optionalPositiveIntEnv(name: string): number | null {
   const value = Number(raw)
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`invalid ${name}: expected a positive integer or 0 to disable`)
-  }
-  return value
-}
-
-function nonNegativeIntEnv(name: string, fallback: number): number {
-  const raw = process.env[name]
-  if (raw === undefined || raw.trim() === '') return fallback
-  const value = Number(raw)
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`invalid ${name}: ${raw} — expected a non-negative integer`)
   }
   return value
 }

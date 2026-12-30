@@ -104,6 +104,11 @@ export class InstanceLockUnavailableError extends InstanceLockError {
   }
 }
 
+/** True when `path` is, or now is, a local-user-only real directory reached without a link. */
+export function isPrivateDirectory(path: string): boolean {
+  try { return ensurePrivateDataDirectory(path) === path } catch { return false }
+}
+
 /** Create one local-user-only directory for durable bridge state. */
 export function ensurePrivateDataDirectory(inputPath: string): string {
   const requestedPath = resolve(inputPath)
@@ -124,6 +129,22 @@ export function ensurePrivateDataDirectory(inputPath: string): string {
 }
 
 const DATA_DIRECTORY_LOCK_NAME = '.cli-bridge-data-directory.pid'
+
+/** Let waiters observe a busy directory without fsyncing a reclamation lease on every poll. */
+export function tryAcquireDataDirectoryLock(path: string): DataDirectoryLock | undefined {
+  const holder = inspectLock(join(path, DATA_DIRECTORY_LOCK_NAME))
+  if (holder.kind === 'holder') {
+    const owner = processStartIdentity(holder.pid)
+    if (owner.kind === 'live' && (!holder.startIdentity || holder.startIdentity === owner.startIdentity)) return
+  }
+  try {
+    return acquireDataDirectoryLock(path)
+  } catch (error) {
+    // Another process may have just begun writing or reclaiming the lock.
+    if (!(error instanceof InstanceLockError)) throw error
+    return undefined
+  }
+}
 
 /**
  * Acquire the single writer lock for one canonical durable data directory.

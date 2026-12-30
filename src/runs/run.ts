@@ -25,9 +25,9 @@ import type {
   RunOwner,
   RunRetention,
   RunSnapshot,
+  NativeRunCapture,
   RunState,
   RunStatus,
-  SeqCanonicalEvent,
   SeqDelta,
 } from './types.js'
 
@@ -50,6 +50,10 @@ export class Run {
   private readonly ac = new AbortController()
   /** The one pump promise; its presence prevents duplicate backend consumption. */
   private settled?: Promise<void>
+  private finishing?: Promise<void>
+  private nativeCapture?: NativeRunCapture
+  /** The turn never reached the runner, so what the runner last ended was an earlier turn. */
+  private canonicalSetupFailed = false
   /** Typed failure raised before the backend produced any output. */
   private setupError: unknown
   /**
@@ -75,13 +79,16 @@ export class Run {
     private readonly commitSnapshot?: RunClaimOptions['commitSnapshot'],
     private readonly commitCanonicalEvent?: RunClaimOptions['commitCanonicalEvent'],
     private readonly onNativeControlLost?: RunClaimOptions['onNativeControlLost'],
+    readonly model?: string,
+    startAfterSeq = 0,
   ) {
     this.log = new RunReplayLog({
       runId: id,
+      startAfterSeq,
       retention,
       isClosed: () => this.isTerminal() || this.disposed,
       onIdentityExpired: () => onForget(id, this),
-      ...(commitSnapshot ? { onDeltaCommitted: () => this.persistSnapshot(false) } : {}),
+      ...(commitSnapshot ? { onDeltaCommitted: (checkpoint) => this.commitSnapshot!({ ...this.snapshot(), ...checkpoint }) } : {}),
       ...(commitDelta ? { commitDelta } : {}),
       ...(commitCanonicalEvent ? { commitCanonicalEvent } : {}),
       onCommitFailure: (error) => this.canonical.markDurabilityUnknown(error),
@@ -127,7 +134,7 @@ export class Run {
         }),
     })
     if (retention.maxLifetimeMs > 0) {
-      this.lifetimeTimer = setTimeout(() => this.expireLifetime(), retention.maxLifetimeMs)
+      this.lifetimeTimer = setTimeout(() => { void this.expireLifetime() }, retention.maxLifetimeMs)
       this.lifetimeTimer.unref?.()
     }
   }
@@ -153,6 +160,7 @@ export class Run {
       identityExpiresAt: this.log.identityExpiry(),
       ...(this.provider ? { provider: this.provider } : {}),
       ...(this.environmentId ? { environmentId: this.environmentId } : {}),
+      ...(this.model ? { model: this.model } : {}),
       ...(this.sessionId ? { sessionId: this.sessionId } : {}),
       ...(this.executionId ? { executionId: this.executionId } : {}),
       canonicalLastSeq: this.log.canonicalLastSeq(),
@@ -160,7 +168,17 @@ export class Run {
         ? null
         : this.startedAt + this.retention.maxLifetimeMs,
       profileMaterialization: this.log.profileReceipt() as ProfileMaterializationReceipt | null,
+      ...(this.nativeCapture ? { nativeCapture: this.nativeCapture } : {}),
+      ...(this.log.continuations().length ? { continuations: this.log.continuations() } : {}),
     }
+  }
+
+  /**
+   * Commit the turn's snapshot or the stopped process's copy before the terminal transaction.
+   */
+  setNativeCapture(capture: NativeRunCapture): void {
+    if (this.isTerminal()) throw new Error('Native producer commitment is already closed')
+    this.nativeCapture = Object.freeze({ ...capture })
   }
 
   setNativeControl(control: NativeSession): void {
@@ -171,6 +189,22 @@ export class Run {
     return this.native.live()
   }
 
+  /** Let go of a runner that ended by itself, so this run can take the one that replaces it. */
+  async releaseLostNativeControl(control: NativeSession): Promise<void> {
+    if (!control.isClosed()) throw new Error(`run ${this.id} still has a live native session`)
+    this.cancelOutstandingInteractions('the agent stopped')
+    if (await this.lostRunnerLeftSomething()) throw new Error(`something the runner of run ${this.id} started may still run`)
+  }
+
+  /**
+   * Waits until a runner this run lost, and what it started, have ended, and rejects while something still runs. False
+   * when nothing is left, or this run lost no runner. True when that cannot be told any more: the runner was killed
+   * together with the parent that kept what it started.
+   */
+  lostRunnerLeftSomething(): Promise<boolean> {
+    return this.native.releaseLost()
+  }
+
   /** Keep disposal pending while an asynchronous start or handoff may return a child. */
   reserveNativeControlAttachment(): () => void {
     return this.native.reserveAttachment()
@@ -178,13 +212,19 @@ export class Run {
 
   /**
    * Transfer a retained provider session to the next native run without
-   * letting the completed run close it when its replay window expires.
+   * letting the ended run close it when its replay window expires.
    */
   takeNativeControl(control: NativeSession): Promise<boolean> {
     return this.native.lane(async () => {
-      if (this.status !== 'done' || this.isCancelling()) return false
+      if (!this.leavesNativeOpen(this.status)) return false
       return this.native.releaseForHandoff(control)
     })
+  }
+
+  /** The runner outlives a turn it ended itself: a completed one, or one it failed, as at a usage limit. */
+  private leavesNativeOpen(status: RunStatus): boolean {
+    if (this.isCancelling() || this.canonicalSetupFailed) return false
+    return status === 'done' || (status === 'error' && this.native.current()?.lastTurnEnded?.() === true)
   }
 
   /** Inspect retained provider state while close and handoff are excluded. */
@@ -207,7 +247,7 @@ export class Run {
 
   /** Claim one interaction so distinct operation ids cannot answer it twice. */
   claimInteraction(id: string): PendingRunInteraction | null {
-    if (this.isTerminal()) return null
+    if (this.isTerminal() || this.finishing) return null
     return this.interactions.claim(id)
   }
 
@@ -251,14 +291,6 @@ export class Run {
     return this.canonical.subscribe(listener)
   }
 
-  assertCanonicalReplayCursor(afterSeq: number): void {
-    this.canonical.assertCursor(afterSeq)
-  }
-
-  async *attachCanonical(afterSeq = 0, readerSignal?: AbortSignal): AsyncGenerator<SeqCanonicalEvent> {
-    yield* this.canonical.attach(afterSeq, readerSignal)
-  }
-
   /** Consume one canonical event source to a terminal status, exactly once. */
   pumpCanonical(source: AsyncIterable<CanonicalEventInput>): Promise<void> {
     if (this.settled) return this.settled
@@ -268,14 +300,14 @@ export class Run {
 
   failCanonicalSetup(error: unknown): void {
     if (this.settled || this.isTerminal()) return
-    this.canonical.failSetup(error)
-    this.settled = Promise.resolve()
+    this.canonicalSetupFailed = true
+    this.settled = this.canonical.failSetup(error)
   }
 
   /** Consume one delta source to a terminal status, exactly once. */
   pump(
     source: AsyncIterable<ChatDelta>,
-    options: { terminalReceipt?: () => ProfileMaterializationReceipt | undefined } = {},
+    options: { terminalReceipt?: () => ProfileMaterializationReceipt | undefined; requireFinalOutput?: boolean } = {},
   ): Promise<void> {
     if (this.settled) return this.settled
     this.settled = this.deltas.pump(source, options)
@@ -285,8 +317,7 @@ export class Run {
   /** Commit a claimed run whose admission/backend setup failed before `pump()`. */
   failSetup(error: unknown): void {
     if (this.settled || this.isTerminal()) return
-    this.deltas.failSetup(error)
-    this.settled = Promise.resolve()
+    this.settled = this.deltas.failSetup(error)
   }
 
   isCancelling(): boolean {
@@ -351,7 +382,7 @@ export class Run {
 
   /** Signal cancellation once. Terminal proof comes later from `pump()`. */
   cancel(): boolean {
-    if (this.isTerminal() || this.cancelRequestedAt !== null) return false
+    if (this.isTerminal() || this.finishing || this.cancelRequestedAt !== null) return false
     if (this.native.current()) {
       if (this.nativeCancellationRequest) return false
       void this.requestNativeCancellation().catch((error) => {
@@ -382,7 +413,7 @@ export class Run {
     if (!native) return Promise.resolve(this.cancel())
 
     const request = this.native.lane(async (): Promise<boolean> => {
-      if (this.isTerminal() || this.cancelRequestedAt !== null || !this.native.owns(native)) {
+      if (this.isTerminal() || this.finishing || this.cancelRequestedAt !== null || !this.native.owns(native)) {
         return false
       }
       const finalization = Promise.resolve().then(() => this.native.finalizeControl(native, true))
@@ -435,49 +466,62 @@ export class Run {
     return cleanup
   }
 
-  private finish(status: Exclude<RunStatus, 'running'>): void {
+  private finish(status: Exclude<RunStatus, 'running'>): Promise<void> {
+    if (this.finishing) return this.finishing
+    this.finishing = this.commitTerminal(status)
+    return this.finishing
+  }
+
+  private async commitTerminal(status: Exclude<RunStatus, 'running'>): Promise<void> {
+    this.log.seal()
+    await this.log.flush()
+    // `cancelled` says that nothing of the run is left, and a caller may start its next work on that word. When the
+    // runner could not be proven gone, the run's end is unknown.
+    const gone = status !== 'cancelled' || !this.nativeCancellationRequest
+      || await this.nativeCancellationRequest.then(() => true, () => false)
     if (this.isTerminal() || this.disposed) return
-    // An interaction cannot remain answerable after its owning run reaches any
-    // terminal outcome, including a provider that ends without resolving its
-    // last dialog.  This also prevents a late response from reaching a native
-    // session after the canonical stream has already closed.
     try {
       this.cancelOutstandingInteractions(status === 'cancelled' ? 'run cancelled' : 'run ended')
     } catch (error) {
       this.canonical.markDurabilityUnknown(error)
     }
-    this.status = this.canonical.durabilityUnknown() ? 'unknown' : status
-    this.endedAt = Date.now()
-    if (this.lifetimeTimer) {
-      clearTimeout(this.lifetimeTimer)
-      this.lifetimeTimer = null
-    }
-    if (this.status !== 'done')
-      void this.native.finalize(false).catch((error) => {
-        console.error(`[cli-bridge] run ${this.id} finalization proof failed:`, error)
-      })
-    this.log.scheduleRetention(this.endedAt)
-    this.persistSnapshot(true)
-  }
-
-  private persistSnapshot(terminal: boolean): void {
-    if (!this.commitSnapshot) return
+    if (this.lifetimeTimer) clearTimeout(this.lifetimeTimer)
+    this.lifetimeTimer = null
+    const endedAt = Date.now()
+    let outcome: Exclude<RunStatus, 'running'> = this.canonical.durabilityUnknown() || !gone
+      ? 'unknown'
+      : this.failureError instanceof RunLifetimeExceededError ? 'error' : status
+    const terminalSnapshot = (): RunSnapshot => ({
+      ...this.snapshot(),
+      status: outcome,
+      state: 'terminal',
+      terminal: true,
+      endedAt,
+      lifetimeExpiresAt: null,
+      replay: { ...this.log.replayWindow(), expiresAt: endedAt + this.retention.replayRetentionMs },
+      identityExpiresAt: endedAt + this.retention.identityRetentionMs,
+    })
     try {
-      this.commitSnapshot(this.snapshot())
+      await this.commitSnapshot?.(terminalSnapshot())
     } catch (error) {
       this.failureError ??= error
       this.canonical.markDurabilityUnknown(error)
-      if (!terminal) throw error
-      this.status = 'unknown'
-      try {
-        this.commitSnapshot(this.snapshot())
-      } catch {
-        // The admission remains at its last durable snapshot.
+      outcome = 'unknown'
+      try { await this.commitSnapshot?.(terminalSnapshot()) } catch {
+        // The durable admission remains at its last acknowledged checkpoint.
       }
     }
+    if (this.disposed) return
+    this.status = outcome
+    this.endedAt = endedAt
+    if (outcome !== 'done' && !this.leavesNativeOpen(outcome) && !this.nativeCancellationRequest) void this.native.finalize(false).catch((error) => {
+      console.error(`[cli-bridge] run ${this.id} finalization proof failed:`, error)
+    })
+    this.log.scheduleRetention(endedAt)
+    this.log.wakeAll()
   }
 
-  private expireLifetime(): void {
+  private async expireLifetime(): Promise<void> {
     this.lifetimeTimer = null
     if (this.isTerminal() || this.disposed) return
     const error = new RunLifetimeExceededError(this.id, this.retention.maxLifetimeMs)
@@ -489,8 +533,12 @@ export class Run {
     } catch (failure) {
       this.canonical.markDurabilityUnknown(failure)
     }
-    this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
-    this.finish('error')
+    try {
+      await this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
+    } catch (failure) {
+      this.canonical.markDurabilityUnknown(failure)
+    }
+    await this.finish('error')
     console.error(`[cli-bridge] ${error.message}`)
   }
 

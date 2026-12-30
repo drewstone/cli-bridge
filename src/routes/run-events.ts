@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import type { Run } from '../runs/registry.js'
 import { RunReplayCursorError } from '../runs/registry.js'
-import { deltaToOpenAIChunk, deltaToSseComment, makeChunkMeta } from '../streaming/sse.js'
+import { deltaToBridgeOnlyFrame, deltaToOpenAIChunk, makeChunkMeta } from '../streaming/sse.js'
 
 const DEFAULT_SSE_HEARTBEAT_MS = 15_000
 
@@ -48,7 +48,7 @@ export function resolveRunEventCursor(
 export function streamRunEvents(
   c: Context,
   run: Run,
-  model: string,
+  model: string | undefined,
   afterSeq: number,
 ): Response {
   return streamChatDeltaEvents(c, (signal) => run.attach(afterSeq, signal), model)
@@ -58,7 +58,7 @@ export function streamRunEvents(
 export function streamChatDeltaEvents(
   c: Context,
   source: (signal: AbortSignal) => AsyncIterable<{ seq: number; delta: import('../backends/types.js').ChatDelta }>,
-  model: string,
+  model: string | undefined,
 ): Response {
   return streamSSE(c, async (stream) => {
     const meta = makeChunkMeta(model)
@@ -93,23 +93,20 @@ export function streamChatDeltaEvents(
     const heartbeat = setInterval(() => {
       void writeRaw(': keepalive\n\n')
     }, resolveSseHeartbeatMs())
+    let lastSeq: number | undefined
 
     try {
       if (!await writeRaw(': connected\n\n')) return
       for await (const { seq, delta } of source(readerController.signal)) {
         if (clientGone) break
+        lastSeq = seq
         if ((delta.finish_reason === 'error' || delta.finish_reason === 'timeout') && delta.error) {
           await writeSse(JSON.stringify({ error: delta.error }), seq)
           break
         }
-        const comment = deltaToSseComment(delta)
-        if (comment) {
-          if (!await writeRaw(`id: ${seq}\n${comment}`)) break
-          continue
-        }
         const chunk = deltaToOpenAIChunk(delta, meta)
         if (!chunk) {
-          if (!await writeRaw(`id: ${seq}\n: bridge-metadata\n\n`)) break
+          if (!await writeRaw(deltaToBridgeOnlyFrame(seq, delta, meta))) break
           continue
         }
         const payload = chunk.slice('data: '.length).replace(/\n\n$/, '')
@@ -119,7 +116,12 @@ export function streamChatDeltaEvents(
       if (clientGone) return
       const message = error instanceof Error ? error.message : String(error)
       const type = error instanceof RunReplayCursorError ? error.code : 'server_error'
-      await writeSse(JSON.stringify({ error: { message, type } }))
+      // Runtime's bridge parser requires an id on every JSON data frame and
+      // classifies an unnumbered one as a terminal schema violation, which
+      // replaces this error — the one the caller needs — with a protocol
+      // complaint. Number the frame with the next sequence id so the real
+      // failure survives the wire (#220).
+      await writeSse(JSON.stringify({ error: { message, type } }), lastSeq === undefined ? 0 : lastSeq + 1)
     } finally {
       clearInterval(heartbeat)
     }

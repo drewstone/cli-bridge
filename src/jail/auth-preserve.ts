@@ -13,12 +13,13 @@
  * what codex.ts already does for CODEX_HOME, generalized to every host CLI.
  */
 
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { chmod, cp, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { resolveJailRoot, type JailAuthSource } from './types.js'
+import { canonicalizeJailPath, resolveJailRoot, type JailAuthSource } from './types.js'
 
 const PI_AUTH_COPY_PREFIX = `pi-${process.pid}-`
 
@@ -47,6 +48,27 @@ const AUTH_PATHS: Record<string, readonly string[]> = {
   pi: ['.pi/agent'],
 }
 
+/**
+ * Backends whose CLI finds the AUTH_PATHS below `.config` and `.local/share` through the XDG base
+ * directories. OpenCode resolves its config and data directories as `$XDG_CONFIG_HOME/opencode`
+ * and `$XDG_DATA_HOME/opencode`, so an operator's login can live outside `$HOME`. Claude Code,
+ * Codex, Gemini CLI, Kimi Code and Pi resolve their homes from HOME or their own variable, never
+ * XDG. The jail-relative target keeps the `$HOME`-relative layout: the jail sets its own XDG paths.
+ */
+const XDG_AUTH_BACKENDS = new Set(['opencode'])
+const XDG_BASES = [['XDG_CONFIG_HOME', '.config'], ['XDG_DATA_HOME', '.local/share']] as const
+
+/** Where the backend's CLI reads `rel` on this host. The XDG spec ignores relative values. */
+function hostAuthPath(backendName: string, rel: string, home: string): string {
+  if (XDG_AUTH_BACKENDS.has(backendName)) {
+    for (const [variable, fallback] of XDG_BASES) {
+      const base = process.env[variable]
+      if (rel.startsWith(`${fallback}/`) && base && isAbsolute(base)) return join(base, rel.slice(fallback.length + 1))
+    }
+  }
+  return join(home, rel)
+}
+
 /** Kimi Code needs these seed entries, then writes sessions and logs in-jail. */
 const KIMI_SEED_ENTRIES = ['config.toml', 'credentials', 'device_id'] as const
 
@@ -71,9 +93,17 @@ const CLAUDE_SEED_ENTRIES = ['.credentials.json', 'credentials.json', 'settings.
 /** OpenCode stores credentials beside a writable database and log directory. */
 const OPENCODE_SEED_ENTRIES = ['auth.json'] as const
 
+/**
+ * OpenCode 1.19 writes `.gitignore` (and plugin install files) into its global config directory at
+ * startup, so a read-only bind exits every jailed turn with `FileSystem.writeFile` before any model
+ * call. Seed the user's config surface; OpenCode recreates its own install files in the jail.
+ */
+const OPENCODE_CONFIG_SEED_ENTRIES = ['opencode.json', 'opencode.jsonc', 'config.json', 'AGENTS.md',
+  'agent', 'agents', 'command', 'commands', 'mode', 'modes', 'plugin', 'plugins', 'tool', 'tools', 'themes'] as const
+
 /** The HOME the spawned CLIs actually read, honoring a cli-bridge-set HOME
  * override (matches how the backends resolve config/auth at runtime). */
-function backendHome(): string {
+export function backendHome(): string {
   return process.env.HOME?.trim() || homedir()
 }
 
@@ -83,7 +113,7 @@ export function authSourcesFor(backendName: string): JailAuthSource[] {
   const home = backendHome()
   const out: JailAuthSource[] = []
   for (const rel of AUTH_PATHS[backendName] ?? []) {
-    const source = join(home, rel)
+    const source = hostAuthPath(backendName, rel, home)
     // rel is already a POSIX-style jail-relative target ('.claude', '.config/opencode').
     if (existsSync(source)) out.push({ source, jailRel: rel, mode: 'read-only' })
   }
@@ -128,9 +158,9 @@ export function authSourcesFor(backendName: string): JailAuthSource[] {
     // OpenCode writes its database and logs below XDG_DATA_HOME before a turn.
     // Seed only auth.json so the jailed data directory stays small and writable.
     for (const entry of out) {
-      if (entry.jailRel !== '.local/share/opencode') continue
+      if (entry.jailRel !== '.local/share/opencode' && entry.jailRel !== '.config/opencode') continue
       entry.mode = 'seed-writable'
-      entry.only = [...OPENCODE_SEED_ENTRIES]
+      entry.only = [...(entry.jailRel === '.config/opencode' ? OPENCODE_CONFIG_SEED_ENTRIES : OPENCODE_SEED_ENTRIES)]
     }
   }
   if (backendName === 'kimi-code' || backendName === 'kimi') {
@@ -165,6 +195,87 @@ export function authSourcesFor(backendName: string): JailAuthSource[] {
     }
   }
   return out
+}
+
+/** Snapshot each global config source at its original path, preserving dynamic includes while
+ * translating paths whose meaning would change when HOME/XDG are redirected. Git parses every
+ * source and verifies the serialized entries; values never pass through a shell or argv. */
+export async function gitConfigSources(cwd = process.cwd(), writablePaths: readonly string[] = [], samePaths = false) {
+  const home = backendHome(), xdg = process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config')
+  const roots: Array<[string, string]> = process.env.GIT_CONFIG_GLOBAL ? [[resolve(cwd, process.env.GIT_CONFIG_GLOBAL), '.gitconfig']] :
+    [[join(home, '.gitconfig'), '.gitconfig'], [join(xdg, 'git/config'), '.config/git/config']]
+  const repo = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  const root = repo.status === 0 ? repo.stdout.trim() : cwd
+  type Entry = { key: string; value: string | undefined }
+  const prepared = new Map<string, Entry[]>(), hooks = new Set<string>()
+  const query = (file: string, ...args: string[]) => {
+    const result = spawnSync('git', ['config', '--file', file, '--no-includes', '--null', ...args], { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'] })
+    if (result.error || (result.status !== 0 && result.status !== 1)) throw new Error('Could not prepare global Git configuration for confinement')
+    return result.stdout
+  }
+  const quote = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t').replace(/\u0008/g, '\\b')}"`
+  const serialize = (entries: Entry[]) => entries.map(({ key, value }) => {
+    const first = key.indexOf('.'), last = key.lastIndexOf('.')
+    return `[${key.slice(0, first)}${last === first ? '' : ` ${quote(key.slice(first + 1, last))}`}]\n${key.slice(last + 1)}${value === undefined ? '' : ` = ${quote(value)}`}\n`
+  }).join('')
+  const visit = (file: string) => {
+    if (prepared.has(file) || !existsSync(file)) return
+    prepared.set(file, [])
+    const typed = new Map<string, string[]>()
+    const entries = query(file, '--list').split('\0').filter(Boolean).map((entry) => {
+      const at = entry.indexOf('\n')
+      let key = at < 0 ? entry : entry.slice(0, at), value = at < 0 ? undefined : entry.slice(at + 1)
+      if (value !== undefined && (key === 'core.hookspath' || /^include(?:if\..*)?\.path$/i.test(key))) {
+        if (!typed.has(key)) typed.set(key, query(file, '--type=path', '--get-all', key).split('\0'))
+        value = typed.get(key)!.shift()!
+        if (key === 'core.hookspath') {
+          hooks.add(resolve(root, value))
+        } else {
+          value = resolve(dirname(file), value); visit(value)
+          key = key.replace(/^(includeif\.gitdir(?:\/i)?:)(~\/|\.\/)(.*)(\.path)$/i, (_m, prefix, base, pattern, tail) =>
+            `${prefix}${join(base === '~/' ? home : dirname(file), pattern)}${tail}`)
+        }
+      }
+      return { key, value }
+    // A jail has no SSH route under any network policy, so a rewrite to SSH can only break a push.
+    }).filter(({ key }) => !/^url\.(?:ssh:\/\/|[^.@/]+@).*\.(?:push)?insteadof$/iu.test(key))
+    const text = serialize(entries)
+    const check = spawnSync('git', ['config', '--file', '-', '--no-includes', '--null', '--list'], { input: text, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] })
+    const expected = entries.map(({ key, value }) => `${key}${value === undefined ? '' : `\n${value}`}\0`).join('')
+    if (check.error || check.status !== 0 || check.stdout !== expected) throw new Error('Global Git configuration could not be preserved exactly')
+    prepared.set(file, entries)
+  }
+  for (const [file] of roots) visit(file)
+  const writable = [cwd, ...writablePaths].map(canonicalizeJailPath)
+  const parent = [tmpdir(), '/tmp', join(home, '.cache')].map(canonicalizeJailPath).find((path) => writable.every((root) => {
+    const rel = relative(root, path)
+    return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+  }))
+  if (!parent) throw new Error('Git configuration snapshots need storage outside the writable jail; configure TMPDIR outside its writable paths')
+  await mkdir(parent, { recursive: true })
+  const directory = await mkdtemp(join(parent, 'cli-bridge-git-'))
+  const cleanup = () => rm(directory, { recursive: true, force: true })
+  const snapshots = new Map([...prepared.keys()].map((path, i) => [path, join(directory, String(i))]))
+  const global = samePaths && prepared.size > 0 ? join(directory, 'global') : undefined
+  const relocate = (entries: Entry[]) => entries.map(({ key, value }) => ({ key,
+    value: samePaths && /^include(?:if\..*)?\.path$/i.test(key) && value ? snapshots.get(value) ?? value : value }))
+  const binds: Array<{ source: string; destination: string }> = [], sources: JailAuthSource[] = []
+  try {
+    for (const [destination, entries] of prepared) {
+      const source = snapshots.get(destination)!
+      const text = serialize(relocate(entries))
+      await writeFile(source, text, { mode: 0o600 }); binds.push({ source, destination: samePaths ? source : destination })
+      if (!samePaths) for (const [file, jailRel] of roots) if (file === destination) sources.push({ source, jailRel, mode: 'read-only' })
+    }
+    if (global) {
+      // Git reads XDG before ~/.gitconfig; explicit GIT_CONFIG_GLOBAL has just one root.
+      const text = roots.slice().reverse().flatMap(([path]) => prepared.get(path) ?? [])
+      await writeFile(global, serialize(relocate(text)), { mode: 0o600 }); binds.push({ source: global, destination: global })
+    }
+    const privacy = process.env.GIT_PRIVACY_DENYLIST || join(home, '.config/privacy/denylist')
+    if (existsSync(privacy)) sources.push({ source: privacy, jailRel: '.config/privacy/denylist', mode: 'read-only', envVar: 'GIT_PRIVACY_DENYLIST' })
+    return { sources, binds, global, directory, hooks: [...hooks], cleanup }
+  } catch (error) { await cleanup(); throw error }
 }
 
 /**
@@ -213,9 +324,45 @@ export async function copyAuthIntoJail(
  * scratch and git-ignored by `prepareJailHome`.
  *
  * Files are replaced via a same-directory temp + rename so a concurrent run
- * in the same workspace can never read a half-written credential.
+ * in the same workspace can never read a half-written credential. Directory
+ * seeds still use recursive `cp`; concurrent wraps that share one jail root
+ * therefore serialize through {@link withSeedAuthLock} so two `cp`s cannot
+ * race `mkdir` of the same subdirectory (measured EEXIST on
+ * `.config/opencode/plugins` under a multi-seat paper graph).
  */
 export async function seedAuthIntoJail(
+  root: string,
+  sources: JailAuthSource[] | undefined,
+): Promise<void> {
+  await withSeedAuthLock(root, () => seedAuthIntoJailUnlocked(root, sources))
+}
+
+/** In-process queue of outstanding seedAuthIntoJail work, keyed by canonical
+ * jail root. A Bridge process that wraps several seats into the same
+ * `.agent-home` must not interleave recursive directory copies. */
+const seedAuthLocks = new Map<string, Promise<unknown>>()
+
+async function withSeedAuthLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
+  const key = canonicalizeJailPath(resolve(root))
+  const previous = seedAuthLocks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const held = new Promise<void>((resolveHeld) => {
+    release = resolveHeld
+  })
+  // Chain behind the previous holder even if it rejected, so a failed seed
+  // does not leave later seats permanently blocked on a rejected promise.
+  const tail = previous.then(() => held, () => held)
+  seedAuthLocks.set(key, tail)
+  await previous.then(() => undefined, () => undefined)
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (seedAuthLocks.get(key) === tail) seedAuthLocks.delete(key)
+  }
+}
+
+async function seedAuthIntoJailUnlocked(
   root: string,
   sources: JailAuthSource[] | undefined,
 ): Promise<void> {

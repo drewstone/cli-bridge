@@ -27,7 +27,6 @@ import { profileExecutionIdentity } from '../src/backends/profile-support.js'
 import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { mountSessions } from '../src/routes/sessions.js'
 import { mountHealth } from '../src/routes/health.js'
-import { mountModels } from '../src/routes/models.js'
 import { contentToText } from '../src/backends/content.js'
 import { AdmissionGate } from '../src/admission.js'
 
@@ -1084,6 +1083,36 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
     expect(args).not.toContain('--disallowed-tools')
   })
 
+  it('loads only the project and local settings layers on every launch', () => {
+    // The host user's ~/.claude layer (CLAUDE.md, skills, plugins, hooks) is not
+    // part of any request. `--bare` would drop it too, but it never reads OAuth
+    // or the keychain, so it would sign every subscription seat out.
+    for (const mode of ['byob', 'hosted-safe'] as const) {
+      for (const transport of [{ userTextForArgv: 'summarize' }, {}]) {
+        const args = b.buildArgs(baseReq, null, mode, null, transport)
+        const i = args.indexOf('--setting-sources')
+        expect(i, mode).toBeGreaterThan(-1)
+        expect(args[i + 1]).toBe('project,local')
+        expect(args).not.toContain('--bare')
+      }
+    }
+  })
+
+  it('makes the request MCP set the only MCP surface, including when it is empty', () => {
+    // Without --strict-mcp-config the CLI adds the operator's user-scope servers
+    // and the local-scope servers ~/.claude.json keeps for the workspace path.
+    expect(b.buildArgs(baseReq, null, 'byob')).toContain('--strict-mcp-config')
+    const args = b.buildArgs(baseReq, null, 'byob', {
+      configPath: '/tmp/request-mcp.json',
+      serverNames: ['request-server'],
+      cleanup() {},
+    })
+    const i = args.indexOf('--mcp-config')
+    expect(args.slice(i, i + 3)).toEqual(['--mcp-config', '/tmp/request-mcp.json', '--strict-mcp-config'])
+    expect(args.filter((arg) => arg === '--strict-mcp-config')).toHaveLength(1)
+    expect(args[args.indexOf('--allowedTools') + 1]).toContain('request-server')
+  })
+
   it('hosted-safe mode still uses plan + disallowed-tools, not bypass', () => {
     const args = b.buildArgs(baseReq, null, 'hosted-safe')
     const i = args.indexOf('--permission-mode')
@@ -1102,21 +1131,20 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
   it('stdin carries ONLY user content when system fits in argv (default path)', () => {
     // JSON mode directive fits in argv, so stdin should contain only
     // the user message — no [SYSTEM INSTRUCTIONS] wrapper.
-    const { messages } = b.composeStdinInput(
+    const { text, blocks } = b.composeStdinInput(
       { ...baseReq, responseFormat: { type: 'json_object' } },
       null,
     )
-    expect(messages).toHaveLength(1)
-    expect(messages[0]?.role).toBe('user')
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('[SYSTEM INSTRUCTIONS]')
-    expect(messages[0]?.content).not.toContain('single JSON object')
+    expect(blocks).toEqual([{ type: 'text', text: 'summarize' }])
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('[SYSTEM INSTRUCTIONS]')
+    expect(text).not.toContain('single JSON object')
   })
 
   it('stdin user content is unwrapped when no system content present', () => {
-    const { messages } = b.composeStdinInput(baseReq, null)
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('[SYSTEM INSTRUCTIONS]')
+    const { text } = b.composeStdinInput(baseReq, null)
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('[SYSTEM INSTRUCTIONS]')
   })
 
   it('agent_profile preamble routes to argv, NOT stdin', () => {
@@ -1126,9 +1154,9 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
       ...baseReq,
       agent_profile: { name: 'x', permissions: { edit: 'allow' } } as any,
     }
-    const { messages } = b.composeStdinInput(profiled, null)
-    expect(messages[0]?.content).toBe('summarize')
-    expect(messages[0]?.content).not.toContain('permission posture')
+    const { text } = b.composeStdinInput(profiled, null)
+    expect(text).toBe('summarize')
+    expect(text).not.toContain('permission posture')
     // The profile surface summary goes to --append-system-prompt. Note what is
     // NOT here: prompt.systemPrompt. It REPLACES claude-code's own prompt, so
     // it rides --system-prompt (see tests/prompt-intent.test.ts) and can never
@@ -1139,31 +1167,19 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
     expect(args[i + 1]).toContain('permission posture')
   })
 
-  it('falls back to [SYSTEM INSTRUCTIONS] wrapper when system content exceeds argv cap', () => {
-    // Synthesize a system payload over the 120 KiB threshold. Models
-    // typically reject this as injection-shaped, but the spawn still
-    // succeeds — better than spawn E2BIG. This is the degraded
-    // failsafe path.
-    // An oversized ADDITIVE source. The replacement intent cannot exercise this
-    // path any more: it rides --system-prompt, which is a separate argument
-    // with its own budget, and wrapping a replacement into user content would
-    // stop it replacing anything at all.
-    const enormousSystemMessage = 'A'.repeat(125 * 1024)
-    const req = {
-      ...baseReq,
-      messages: [
-        { role: 'system' as const, content: enormousSystemMessage },
-        ...baseReq.messages,
-      ],
-    }
-    // argv should NOT carry --append-system-prompt because it overflows.
-    const args = b.buildArgs(req, null, 'byob')
-    expect(args).not.toContain('--append-system-prompt')
-    // stdin then folds the system content into the user message (fallback).
-    const { messages } = b.composeStdinInput(req, null)
-    expect(messages[0]?.content).toContain('[SYSTEM INSTRUCTIONS]')
-    expect(messages[0]?.content).toContain('[USER]')
-    expect(messages[0]?.content).toContain('summarize')
+  it('preserves both system roles when instructions exceed the argument limit', () => {
+    const text = 'é'.repeat(65 * 1024)
+    const req = { ...baseReq, messages: [{ role: 'system' as const, content: text }, ...baseReq.messages] }
+    const values = new Map<string, string>()
+    const args = b.buildArgs(req, null, 'byob', null, {
+      profilePrompt: { systemPrompt: 'replace ' + text, appendSystemPrompt: 'append' },
+      promptFile(kind, value) { values.set(kind, value); return kind + '.md' },
+    })
+    expect(args[args.indexOf('--system-prompt-file') + 1]).toBe('system.md')
+    expect(args[args.indexOf('--append-system-prompt-file') + 1]).toBe('append.md')
+    expect(values.get('system') === 'replace ' + text).toBe(true)
+    expect(values.get('append')?.startsWith('append\n\n' + text)).toBe(true)
+    expect(b.composeStdinInput(req, null).text).toBe('summarize')
   })
 
 })
@@ -1202,16 +1218,15 @@ describe('KimiBackend JSON mode (buildPrompt)', () => {
     expect(prompt).toContain('summarize this repo')
   })
 
-  it('refuses a system-prompt replacement instead of flattening it into the prompt', () => {
-    // kimi has no system-prompt control of either kind, and this prompt string
-    // becomes the USER turn. Accepting the field here would ship the caller's
-    // replacement as ordinary user text while kimi's own prompt kept running.
-    expect(() =>
-      b.buildPrompt(
-        { ...baseReq, agent_profile: { name: 'x', prompt: { systemPrompt: 'Be precise.' } } as any },
-        null,
-      ),
-    ).toThrow(/cannot replace its harness's system prompt/)
+  it('keeps a system-prompt replacement out of the user turn', () => {
+    // The replacement rides Kimi's project agent file; this prompt string
+    // becomes the USER turn, so the replacement text must never appear in it.
+    const prompt = b.buildPrompt(
+      { ...baseReq, agent_profile: { name: 'x', prompt: { systemPrompt: 'Be precise.' } } as any },
+      null,
+    )
+    expect(prompt).not.toContain('Be precise.')
+    expect(prompt).toContain('summarize this repo')
   })
 })
 
@@ -1220,7 +1235,7 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry().register(new FakeBackend('claude'))
     mountHealth(app, { registry })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(200)
     const body = await res.json() as { status: string; backends: Array<{ state: string }> }
     expect(body.status).toBe('ok')
@@ -1231,7 +1246,7 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry()
     mountHealth(app, { registry })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(503)
     const body = await res.json() as { status: string }
     expect(body.status).toBe('degraded')
@@ -1253,9 +1268,9 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
-    await app.request('/health')
-    await app.request('/health')
+    await app.request('/health?ready=1')
+    await app.request('/health?ready=1')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
   })
 
@@ -1270,7 +1285,7 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
+    await app.request('/health?ready=1')
     await app.request('/health?force=1')
     expect(probeCalls).toBe(2)
   })
@@ -1288,13 +1303,13 @@ describe('GET /health', () => {
         return await b.health()
       },
     })
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
     nowValue += 4_000 // within TTL
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(1)
     nowValue += 2_000 // total +6s, past 5s TTL
-    await app.request('/health')
+    await app.request('/health?ready=1')
     expect(probeCalls).toBe(2)
   })
 
@@ -1313,7 +1328,7 @@ describe('GET /health', () => {
       .register(new FakeBackend('claude')) // one healthy
     mountHealth(app, { registry }, { probeTimeoutMs: 100, cacheMs: 0 })
     const started = Date.now()
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     const elapsed = Date.now() - started
     // The endpoint must NOT block on the wedged probe.
     expect(elapsed).toBeLessThan(500)
@@ -1333,81 +1348,11 @@ describe('GET /health', () => {
     const app = new Hono()
     const registry = new BackendRegistry().register(new ThrowingBackend('codex'))
     mountHealth(app, { registry }, { cacheMs: 0 })
-    const res = await app.request('/health')
+    const res = await app.request('/health?ready=1')
     expect(res.status).toBe(503) // no healthy backends
     const body = await res.json() as { backends: Array<{ name: string; state: string; detail?: string }> }
     expect(body.backends[0]!.state).toBe('error')
     expect(body.backends[0]!.detail).toContain('binary not found')
-  })
-})
-
-describe('GET /v1/models', () => {
-  it('lists models for ready backends only', async () => {
-    const app = new Hono()
-    const registry = new BackendRegistry().register(new FakeBackend('claude-code'))
-    mountModels(app, { registry })
-    const res = await app.request('/v1/models')
-    expect(res.status).toBe(200)
-    const body = await res.json() as { data: Array<{ id: string; backend: string }> }
-    expect(body.data.length).toBeGreaterThan(0)
-    expect(body.data.some((m) => m.backend === 'claude-code')).toBe(true)
-  })
-
-  it('advertises the benchmark matrix models for ready codex and opencode backends', async () => {
-    const app = new Hono()
-    const registry = new BackendRegistry()
-      .register(new FakeBackend('codex'))
-      .register(new FakeBackend('opencode'))
-    // opencode/pi catalogs are discovered live from the CLI; point the bin at a
-    // missing binary so discovery deterministically falls back to the curated
-    // seed. This asserts the fallback contract (never empty, curated set,
-    // provider filtering); live discovery is environment-dependent and covered
-    // by lib/model-discovery's own tests.
-    mountModels(app, { registry, opencodeBin: '/nonexistent/opencode' })
-    const res = await app.request('/v1/models')
-    expect(res.status).toBe(200)
-    const body = await res.json() as { data: Array<{ id: string; backend: string }> }
-    const ids = new Set(body.data.map((m) => m.id))
-    expect(ids.has('codex/gpt-5.4')).toBe(true)
-    expect(ids.has('codex/gpt-5.5')).toBe(true)
-    expect(ids.has('opencode/zai-coding-plan/glm-5.3')).toBe(true)
-    expect(ids.has('opencode/zai-coding-plan/glm-5-turbo')).toBe(true)
-    expect(ids.has('opencode/deepseek/deepseek-v4-pro')).toBe(true)
-    expect(ids.has('opencode/deepseek/deepseek-flash')).toBe(true)
-    expect(ids.has('opencode/kimi-for-coding/k3')).toBe(true)
-    expect(ids.has('opencode/tangle-router/deepseek/deepseek-v4.1-flash')).toBe(true)
-    // Retired provider IDs must not be advertised as routable lanes.
-    expect(ids.has('opencode/kimi-for-coding/k2p7')).toBe(false)
-    expect(ids.has('opencode/deepseek/deepseek-v4-flash')).toBe(false)
-    expect(ids.has('opencode/zai/glm-5.1')).toBe(false)
-    expect(ids.has('opencode/anthropic/claude-sonnet-4-5')).toBe(false)
-  })
-
-  it('keeps the current Pi model family when live discovery is unavailable', async () => {
-    const app = new Hono()
-    const registry = new BackendRegistry().register(new FakeBackend('pi'))
-    mountModels(app, { registry, piBin: '/nonexistent/pi' })
-
-    const res = await app.request('/v1/models')
-    expect(res.status).toBe(200)
-    const body = await res.json() as { data: Array<{ id: string }> }
-    const ids = new Set(body.data.map((model) => model.id))
-
-    expect(ids.has('pi/openai-codex/gpt-5.6-luna')).toBe(true)
-    expect(ids.has('pi/openai-codex/gpt-5.6-sol')).toBe(true)
-    expect(ids.has('pi/openai-codex/gpt-5.6-terra')).toBe(true)
-    expect(ids.has('pi/deepseek/deepseek-v4.1-flash')).toBe(true)
-    expect(ids.has('pi/openai-codex/gpt-5.3-codex')).toBe(false)
-  })
-
-  it('excludes models from unavailable backends', async () => {
-    const app = new Hono()
-    const registry = new BackendRegistry()
-    mountModels(app, { registry })
-    const res = await app.request('/v1/models')
-    expect(res.status).toBe(200)
-    const body = await res.json() as { data: Array<unknown> }
-    expect(body.data).toHaveLength(0)
   })
 })
 

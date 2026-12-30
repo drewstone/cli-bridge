@@ -29,7 +29,7 @@ import {
 } from '@tangle-network/agent-interface'
 import type { Run, RunRegistry } from '../../runs/registry.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
-import { assertRetainedBoundaryMatches, RetainedBoundaryError } from './context-boundary.js'
+import { retainedBoundaryBinding, RetainedBoundaryError } from './context-boundary.js'
 import type { RetainedSessionState } from './state.js'
 import type { RetainedTurnInput } from './schema.js'
 import { parseTurn } from './schema.js'
@@ -413,7 +413,8 @@ export class RetainedNativeContinuation {
       return this.unknownSession(request, `retained session is ${retained.status}`)
     }
     try {
-      assertRetainedBoundaryMatches(retained, request.expectedBoundary)
+      // A boundary the caller names beyond the durable one is decided live inside the turn owner.
+      retainedBoundaryBinding(retained, request.expectedBoundary)
     } catch (error) {
       return this.failureForError({
         sessionId,
@@ -421,7 +422,7 @@ export class RetainedNativeContinuation {
         runId: continuationRunId(request.operationId),
       }, error)
     }
-    if (!this.runs.nativeSession(sessionId)) {
+    if (!this.runs.nativeSession(sessionId) && !this.state.reopens(retained)) {
       return this.unknownSession(request, 'native session was lost across bridge restart')
     }
     return null
@@ -548,7 +549,12 @@ export class RetainedNativeContinuation {
     let text = ''
     const textParts = new Map<string, string>()
     let usage: TokenUsage | undefined
+    let incompleteUsage = false
+    const providerModels = new Set<string>()
     for (const event of events) {
+      for (const model of Array.isArray(event.data.provider_models) ? event.data.provider_models : []) {
+        if (typeof model === 'string' && model.length > 0) providerModels.add(model)
+      }
       const normalized = event.normalized
       const part = normalized?.type === 'message.part.updated'
         ? normalized.part
@@ -562,6 +568,7 @@ export class RetainedNativeContinuation {
         text += event.data.delta
       }
       usage = addTokenUsage(usage, event.usage)
+      if (event.type === 'usage' && event.usage === undefined) incompleteUsage = true
     }
     const failure = live?.failure()
     return AgentTurnResultSchema.parse({
@@ -571,12 +578,14 @@ export class RetainedNativeContinuation {
         ? {}
         : { error: failure instanceof Error ? failure.message : `retained run ended with status ${snapshot.status}` }),
       sessionId,
-      ...(usage ? { usage } : {}),
+      ...(usage && !incompleteUsage ? { usage } : {}),
       metadata: {
         runId,
         executionId: snapshot.executionId ?? runId,
         requestDigest: snapshot.requestDigest,
         status: snapshot.status,
+        ...(providerModels.size ? { provider_models: [...providerModels] } : {}),
+        ...(snapshot.status === 'done' && providerModels.size === 1 ? { provider_model: [...providerModels][0] } : {}),
       },
       events,
     })
@@ -798,7 +807,7 @@ function ensureDifferentDigest(requestDigest: string, candidate: string): `sha25
 function environmentEvent(event: { type: string; [key: string]: unknown }): AgentEnvironmentEvent {
   const raw = event.type === 'raw' ? event.event : undefined
   const rawRecord = recordValue(raw)
-  if (rawRecord?.type === 'usage' && recordValue(rawRecord.usage)) {
+  if ((rawRecord?.type === 'usage' || rawRecord?.type === 'raw') && recordValue(rawRecord.data)) {
     return rawRecord as unknown as AgentEnvironmentEvent
   }
   return {

@@ -1,6 +1,6 @@
 /** Shared value shapes for one durable run: its output log, snapshot, and claim inputs. */
 
-import type { ChatDelta, ProfileMaterializationReceipt } from '../backends/types.js'
+import type { ChatDelta, ProfileMaterializationReceipt, RunContinuation } from '../backends/types.js'
 import type { InteractionRequest, RuntimeEventEnvelope, StreamEvent } from '@tangle-network/agent-interface'
 
 /** A buffered delta plus its per-run monotonic sequence number. */
@@ -30,8 +30,12 @@ export interface RunClaimOptions {
   executionId?: string
   provider?: string
   environmentId?: string
-  commitDelta?: (input: { runId: string; sequence: number; delta: ChatDelta }) => void
-  commitSnapshot?: (snapshot: RunSnapshot) => void
+  /** The request's model; replay frames carry it as the live stream did. */
+  model?: string
+  /** Continue a run an earlier bridge process committed through this sequence. */
+  startAfterSeq?: number
+  commitDelta?: (input: { runId: string; sequence: number; delta: ChatDelta }) => void | Promise<void>
+  commitSnapshot?: (snapshot: RunSnapshot) => void | Promise<void>
   commitCanonicalEvent?: (input: {
     runId: string
     sequence: number
@@ -69,6 +73,11 @@ export interface RunReplayWindow {
   expired: boolean
 }
 
+/** Digest-bound private producer manifest, advertised only after its files are durable. */
+export type NativeRunCapture =
+  | { status: 'retained' | 'incomplete'; path: string; sha256: string; byteLength: number }
+  | { status: 'unavailable'; reason: string }
+
 export interface RunSnapshot {
   id: string
   /** Digest of the normalized execution request bound to this id. */
@@ -90,11 +99,15 @@ export interface RunSnapshot {
   identityExpiresAt: number | null
   provider?: string
   environmentId?: string
+  model?: string
   sessionId?: string
   executionId?: string
   canonicalLastSeq: number
   lifetimeExpiresAt: number | null
   profileMaterialization: ProfileMaterializationReceipt | null
+  nativeCapture?: NativeRunCapture
+  /** Each time the bridge continued this turn after its runner died. */
+  continuations?: RunContinuation[]
 }
 
 export interface RunRetention {

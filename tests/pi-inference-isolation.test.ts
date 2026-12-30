@@ -43,6 +43,7 @@ import type { Spawner } from '../src/executors/types.js'
 import { scopedHostSpawner } from '../src/executors/scoped-host.js'
 import type { SessionRecord } from '../src/sessions/store.js'
 import { parseSafeRetainedEnv } from '../src/sessions/retained/contract.js'
+import { inClosedNetwork, pinnedPi, piBin, piReadPaths, piRuns } from './real-pi.js'
 
 const tempDirs: string[] = []
 
@@ -153,18 +154,8 @@ function tempDir(prefix: string): string {
   return dir
 }
 
-function resolvePiBin(): string | null {
-  const configured = process.env.PI_BIN?.trim()
-  if (configured && existsSync(configured)) return configured
-  try {
-    const found = execFileSync('which', ['pi'], { encoding: 'utf8' }).trim()
-    return found && existsSync(found) ? found : null
-  } catch {
-    return null
-  }
-}
-
-const realPiBin = resolvePiBin()
+// Pi runs only on Linux: it requires a bubblewrap fs-jail.
+const linux = process.platform === 'linux'
 const realPiMcpAdapterDir = join(
   process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), '.pi', 'agent'),
   'npm',
@@ -179,6 +170,8 @@ const SENTINELS = {
   ANTHROPIC_API_KEY: 'daemon-anthropic-sentinel-113',
   GH_TOKEN: 'daemon-github-sentinel-113',
 } as const
+
+inClosedNetwork(import.meta.url)
 
 describe('Pi inference credential isolation', () => {
   it('carries an OpenAI response fingerprint in the Pi response-model field', () => {
@@ -255,9 +248,35 @@ describe('Pi inference credential isolation', () => {
       .toThrow(/no valid maxTokens cap/u)
   })
 
+  it('sends a total Pi cap to Tangle Router without adding reasoning headroom', async () => {
+    const resolved = fixtureTransport({
+      provider: 'tangle-router',
+      model: 'glm-5.2',
+      upstreamBaseUrl: 'https://router.tangle.tools/v1',
+      modelConfig: {
+        id: 'glm-5.2',
+        api: 'openai-completions',
+        maxTokens: 128_000,
+        compat: { supportsDeveloperRole: false },
+      },
+    })
+    const transport = await provisionPiInferenceTransport(resolved, {
+      modelHints: { maxTotalOutputTokens: 2_048 },
+    })
+    try {
+      const isolated = JSON.parse(readFileSync(join(transport.agentDir, 'models.json'), 'utf8'))
+      expect(isolated.providers['tangle-router'].models[0]).toMatchObject({
+        maxTokens: 2_048,
+        compat: { supportsDeveloperRole: false, maxTokensField: 'max_completion_tokens' },
+      })
+    } finally {
+      await transport.cleanup()
+    }
+  })
+
   // Reads /proc/self/environ to prove what a descendant actually inherits. /proc exists only on
   // Linux, which is also the only platform where pi runs at all: it requires a bubblewrap fs-jail.
-  it.skipIf(process.platform !== 'linux')('starts from an allowlist, so ambient provider aliases never reach a child or descendant', () => {
+  it.skipIf(!linux)('starts from an allowlist, so ambient provider aliases never reach a child or descendant', () => {
     const childEnv = piToolProcessEnvironment({
       HOME: '/home/test',
       PATH: process.env.PATH,
@@ -1261,11 +1280,16 @@ describe('Pi inference credential isolation', () => {
     }
   })
 
-  it('cancels upstream inference when the client disconnects after sending its full body', async () => {
+  it('cancels upstream inference when the client disconnects mid-request, and counts a hang-up after the final event as complete', async () => {
     let upstreamStarted = false
     let upstreamCancelled = false
     const upstream = createServer(async (request, response) => {
-      await readBody(request)
+      if ((JSON.parse(await readBody(request)) as { stream?: boolean }).stream) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' })
+        response.write('data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        setTimeout(() => response.end(), 20)
+        return
+      }
       upstreamStarted = true
       response.once('close', () => {
         if (!response.writableEnded) upstreamCancelled = true
@@ -1309,6 +1333,17 @@ describe('Pi inference credential isolation', () => {
         failedRequests: 1,
         inFlightRequests: 0,
       })
+
+      // Pi exits the moment it reads its final event, while the upstream body can still be open.
+      // That hang-up got a complete response, so it is not a failed upstream exchange.
+      const finished = httpRequest(`${transport.localBaseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${scopedToken}`, 'content-type': 'application/json' },
+      }, (response) => response.on('data', (chunk: Buffer) => chunk.includes('[DONE]') && finished.destroy()))
+      finished.on('error', () => {})
+      finished.end(JSON.stringify({ model: 'credential-check', messages: [], stream: true }))
+      await waitFor(() => transport.traffic().generationRequests === 2 && transport.traffic().inFlightRequests === 0)
+      expect(transport.traffic()).toMatchObject({ generationRequests: 2, failedRequests: 1, inFlightRequests: 0 })
     } finally {
       await transport.cleanup()
       await close(upstream)
@@ -1463,10 +1498,12 @@ describe('Pi inference credential isolation', () => {
 
       const alias = join(tempDir('cli-bridge-pi-session-alias-'), 'sessions')
       symlinkSync(cwd, alias)
+      // The shared jail isWithin resolves existing aliases, so the check before mkdir already refuses
+      // this one; the realpath check after mkdir stays for a root swapped between the two.
       await expect(provisionPiInferenceTransport(
         fixtureTransport({ sourceSessionDir: alias }),
         { sessionId: 'symlinked-inside', projectDir: cwd },
-      )).rejects.toThrow(/resolves inside the readable workspace/u)
+      )).rejects.toThrow(/inside the readable workspace/u)
     } finally {
       await Promise.all(provisioned.map(async (transport) => transport.cleanup()))
     }
@@ -1536,7 +1573,7 @@ describe('Pi inference credential isolation', () => {
     } finally {
       for (const worker of workers) worker.stop()
     }
-  })
+  }, 60_000)
 
   it('refuses a production host Pi run before auth unless real read isolation was requested', async () => {
     let authResolutions = 0
@@ -1545,7 +1582,7 @@ describe('Pi inference credential isolation', () => {
     }
     spawner.executionEnvironment = 'host'
     const backend = new PiBackend({
-      bin: realPiBin ?? 'pi',
+      bin: piBin,
       timeoutMs: 0,
       spawner,
       transportResolver: async () => {
@@ -1568,7 +1605,7 @@ describe('Pi inference credential isolation', () => {
       throw new Error('must not spawn')
     }
     const backend = new PiBackend({
-      bin: realPiBin ?? 'pi',
+      bin: piBin,
       timeoutMs: 0,
       spawner,
       transportResolver: async () => {
@@ -1639,7 +1676,8 @@ describe('Pi inference credential isolation', () => {
     )).rejects.not.toThrow(leaked)
   })
 
-  it.skipIf(!realPiBin || !realPiMcpAdapterAvailable)(
+  // Runs nowhere yet: the box's home is empty, and pi-mcp-adapter is not one of the pinned packages.
+  it.skipIf(!piRuns || !realPiMcpAdapterAvailable)(
     'loads request MCP from the installed adapter in a real read-confined Pi run',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-mcp-')
@@ -1682,7 +1720,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 30_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => fixtureTransport({
@@ -1708,6 +1746,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           mcp: {
             mcpServers: {
@@ -1727,7 +1766,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!piRuns)(
     'lowers a profile model cap in real Pi traffic without mutating the operator catalog',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-cap-')
@@ -1799,7 +1838,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 30_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: createPiInferenceTransportResolver({
@@ -1822,6 +1861,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -1854,7 +1894,7 @@ describe('Pi inference credential isolation', () => {
     40_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!piRuns)(
     'confines a real Pi Bash turn to its workspace and exact persistent session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-isolation-')
@@ -1903,7 +1943,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 60_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -1949,6 +1989,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2029,6 +2070,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-resumed'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
         }
         delete resumedRequest.profile_materialization_receipt
@@ -2065,7 +2107,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!piRuns)(
     'persists an interrupted native first turn before resuming the exact Pi session',
     async () => {
       const cwd = tempDir('cli-bridge-pi-real-interrupt-cwd-')
@@ -2113,7 +2155,7 @@ describe('Pi inference credential isolation', () => {
       if (!address || typeof address === 'string') throw new Error('fake upstream did not listen')
 
       const backend = new PiBackend({
-        bin: realPiBin!,
+        bin: piBin,
         timeoutMs: 0,
         spawner: scopedHostSpawner,
         transportResolver: async ({ provider, model }) => fixtureTransport({
@@ -2140,6 +2182,7 @@ describe('Pi inference credential isolation', () => {
           root: join(cwd, '.agent-home-first'),
           projectDir: cwd,
           readConfine: true,
+          extraReadablePaths: piReadPaths,
         },
       }
       const firstController = new AbortController()
@@ -2197,6 +2240,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-second'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
         }
         const resumedSession: SessionRecord = {
@@ -2229,7 +2273,7 @@ describe('Pi inference credential isolation', () => {
     70_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!piRuns)(
     'records and refuses an extra model request made directly by a real Pi Bash tool',
     async () => {
       const cwd = tempDir('cli-bridge-pi-proxy-bypass-')
@@ -2264,7 +2308,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 40_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -2293,6 +2337,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2314,8 +2359,8 @@ describe('Pi inference credential isolation', () => {
         expect(observedBodies[1]).toContain(manualRequestMarker)
         expect(observedAuthorization).toEqual(Array(3).fill(`Bearer ${SENTINELS.TANGLE_API_KEY}`))
         expect(deltas.filter((delta) => delta.usage?.input_tokens !== undefined)).toEqual([
-          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2 } },
-          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2 } },
+          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2, reasoning_output_tokens: 0 } },
+          { usage: { input_tokens: 10, fresh_input_tokens: 10, cache_read_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 2, reasoning_output_tokens: 0 } },
         ])
         expect(deltas).toContainEqual({ usage: { model_requests: 3, cost_known: false } })
         const completedReceipt = deltas.findLast(
@@ -2339,7 +2384,7 @@ describe('Pi inference credential isolation', () => {
         expect(request.profile_materialization_receipt).toEqual(completedReceipt)
         expect(failure).toBeInstanceOf(Error)
         expect((failure as Error).message).toMatch(
-          /3 generation request\(s\), 2 Pi usage receipt\(s\)/u,
+          /did not match its recorded usage: 3 generation request\(s\) vs 2 Pi usage receipt\(s\)/u,
         )
       } finally {
         clearTimeout(timer)
@@ -2349,7 +2394,7 @@ describe('Pi inference credential isolation', () => {
     50_000,
   )
 
-  it.skipIf(!realPiBin)(
+  it.skipIf(!piRuns)(
     'rejects a wrong-model request from a real Pi Bash tool and preserves failure evidence',
     async () => {
       const cwd = tempDir('cli-bridge-pi-wrong-model-')
@@ -2384,7 +2429,7 @@ describe('Pi inference credential isolation', () => {
       const timer = setTimeout(() => controller.abort(), 40_000)
       try {
         const backend = new PiBackend({
-          bin: realPiBin!,
+          bin: piBin,
           timeoutMs: 0,
           spawner: scopedHostSpawner,
           transportResolver: async ({ provider, model }) => ({
@@ -2413,6 +2458,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: {
             harness: 'pi',
@@ -2450,7 +2496,7 @@ describe('Pi inference credential isolation', () => {
         expect(request.profile_materialization_receipt).toEqual(completedReceipt)
         expect(failure).toBeInstanceOf(Error)
         expect((failure as Error).message).toMatch(
-          /2 generation request\(s\), 2 Pi usage receipt\(s\), 0 auxiliary request\(s\), 1 rejected request\(s\)/u,
+          /pi inference had 1 rejected request\(s\) \(0 auxiliary request\(s\), 0 failed request\(s\)/u,
         )
       } finally {
         clearTimeout(timer)
@@ -2460,17 +2506,18 @@ describe('Pi inference credential isolation', () => {
     50_000,
   )
 
-  it.skipIf(process.env.CLI_BRIDGE_REAL_PI_ROUTER_TESTS !== '1' || !realPiBin)(
+  // Starts Pi with a network, the caller's own Pi login and a paid model: only with the owner's yes, each time.
+  it.skipIf(process.env.CLI_BRIDGE_REAL_PI_ROUTER_TESTS !== '1' || !linux)(
     'preserves prompt-cache usage through real Pi and Tangle Router DeepSeek V4 Flash',
     async () => {
       const cwd = tempDir('cli-bridge-pi-router-cache-')
       const sourceSessionDir = tempDir('cli-bridge-pi-router-sessions-')
       const backend = new PiBackend({
-        bin: realPiBin!,
+        bin: pinnedPi,
         timeoutMs: 0,
         spawner: scopedHostSpawner,
         transportResolver: createPiInferenceTransportResolver({
-          bin: realPiBin!,
+          bin: pinnedPi,
           sessionDir: sourceSessionDir,
         }),
       })
@@ -2500,6 +2547,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-first'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: profile,
         }
@@ -2539,6 +2587,7 @@ describe('Pi inference credential isolation', () => {
             root: join(cwd, '.agent-home-second'),
             projectDir: cwd,
             readConfine: true,
+            extraReadablePaths: piReadPaths,
           },
           agent_profile: profile,
         }

@@ -8,9 +8,9 @@
  * (Z.AI / OpenRouter / Gemini / whatever) and streams back.
  *
  * Model id scheme: `claudish/<claudish-model-spec>`. claudish's own
- * scheme is `provider@model` (`openrouter@deepseek/deepseek-r1`), so
- * callers type e.g. `bridge/claudish/openrouter@deepseek/deepseek-r1`
- * or `bridge/claudish/google@gemini-2.0-flash`. We pass the `<rest>`
+ * scheme is `provider@model` (`openrouter@deepseek/deepseek-v4.1-flash`), so
+ * callers type e.g. `bridge/claudish/openrouter@deepseek/deepseek-v4.1-flash`
+ * or `bridge/claudish/google@gemini-3.8-flash`. We pass the `<rest>`
  * verbatim to Claude Code as `--model`; claudish reads it, routes it.
  *
  * Why a separate backend and not a flag on ClaudeBackend: lets you

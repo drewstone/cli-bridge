@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3'
+import type { Database } from '../sqlite.js'
 import {
   InteractionAcknowledgementSchema,
   type InteractionAcknowledgement,
@@ -101,7 +101,7 @@ export const INTERACTION_OPERATION_COLUMNS: InteractionSchemaColumn[] = [
   { name: 'created_at', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 0 },
 ]
 
-export function createInteractionOperationSchema(db: Database.Database): void {
+export function createInteractionOperationSchema(db: Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS interaction_operations (
       operation_id TEXT PRIMARY KEY,
@@ -127,7 +127,7 @@ export class RetainedInteractionLedger implements RetainedInteractionPersistence
   private acknowledgedCount: number
   private lastAcknowledgementSweepAt = 0
 
-  constructor(private readonly db: Database.Database) {
+  constructor(private readonly db: Database) {
     this.acknowledgedCount = acknowledgedInteractionCount(db)
   }
 
@@ -358,14 +358,14 @@ export class RetainedInteractionLedger implements RetainedInteractionPersistence
   }
 }
 
-function acknowledgedInteractionCount(db: Database.Database): number {
+function acknowledgedInteractionCount(db: Database): number {
   const row = db.prepare(
     "SELECT COUNT(*) AS count FROM interaction_operations WHERE phase = 'acknowledged'",
   ).get() as { count: number }
   return row.count
 }
 
-function assertInteractionOperationCapacity(db: Database.Database): void {
+function assertInteractionOperationCapacity(db: Database): void {
   const unknown = db.prepare(
     "SELECT COUNT(*) AS count FROM interaction_operations WHERE phase = 'effect_unknown'",
   ).get() as { count: number }

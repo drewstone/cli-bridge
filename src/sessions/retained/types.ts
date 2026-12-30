@@ -61,6 +61,7 @@ export type DurableRetainedRunSnapshot =
       readonly sessionId: string
       readonly provider: string
       readonly environmentId: string
+      readonly model?: string
     }
 
 export interface RetainedSessionView {
@@ -76,15 +77,36 @@ export interface RetainedSessionView {
   created_at: string
   updated_at: string
   capabilities: AgentEnvironmentCapabilities
+  /** Whose runner setup this session loads: the caller's only (`isolated`) or the host user's too (`user`). */
+  host_configuration: 'isolated' | 'user'
   profile_materialization_receipt: Record<string, unknown> | null
   context_boundary: Record<string, unknown> | null
+  /** Controls changed mid-session (`POST /v1/sessions/:id/controls`), which every later runner of the session applies. */
+  controls?: Partial<Record<'model' | 'effort' | 'mode', string>>
   run?: DurableRetainedRunSnapshot
 }
 
 export interface RetainedSessionServiceOptions {
+  rawCaptureDir?: string | null
+  observeJournal?: import('../../backends/types.js').RetainedLaunchCapture['observe']
+  admitSubscription?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<void>
+  /**
+   * The Bridge's `BRIDGE_SUBSCRIPTIONS_ONLY`. A runner's subscription is admitted for the model it was launched with,
+   * so a mid-session model change, which no admission can re-check against that launch, is refused.
+   */
+  subscriptionsOnly?: boolean
+  prepareNativeCoordination?: (request: import('../../backends/types.js').ChatRequest, backend: string, signal: AbortSignal) => Promise<() => void>
+  /** Resolve the host jail before runner setup or a command-list read. */
+  resolveNativeJail?: (request: import('../../backends/types.js').ChatRequest, backend: string) => import('../../backends/types.js').ChatRequest['jailSpec']
   store: SessionStore
   registry: BackendRegistry
   runs: RunRegistry
+  /** Writes the change ledger rows of each turn; absent means none are written. */
+  changes?: import('../../change-ledger/recorder.js').ChangeRecorder
+  /** The Bridge's `BRIDGE_HOST_CONFIGURATION`; absent means `isolated`. */
+  hostConfiguration?: 'isolated' | 'user'
+  /** The Bridge's `BRIDGE_INTERACTION_POLICY`: it answers every turn's prompts; absent, the session and the turn choose. */
+  interactionPolicy?: 'unattended-allow' | 'unattended-deny'
   inputQueueMaxDepth?: number
   inputQueueTimeoutMs?: number
   healthProbeTimeoutMs?: number
@@ -98,4 +120,6 @@ export interface RetainedContextTransferDestination {
   executionId: string
   model: string
   profile: AgentProfile | undefined
+  cwd?: string
+  executionKind?: 'host' | 'sandbox'
 }

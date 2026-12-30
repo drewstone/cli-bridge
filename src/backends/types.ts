@@ -15,13 +15,18 @@
  */
 
 import type { SessionRecord } from '../sessions/store.js'
+import type { NativeRunCapture, RunSnapshot } from '../runs/types.js'
 import type { BridgeMode } from '../modes.js'
 import type { JailSpec } from '../jail/index.js'
+import type { EffectiveNativeStore } from '../jail/types.js'
+import type { ExecutorSlot } from '../executors/types.js'
+import type { NativeResumeBackend } from './runner-continuation.js'
 import type { CallerTrace } from '../trace/ids.js'
 import type {
   AgentEnvironmentCapabilities,
   AgentProfile,
   AgentProfileMcpServer,
+  ContextTransferRequest,
   NativeContextBoundaryProof,
   ReasoningEffort,
   RequestedInteractions,
@@ -189,25 +194,28 @@ export interface ProfileMaterializationReceipt {
   }
 }
 
-/**
- * Per-request net-jail requirement — the network sibling of `execution.jail`.
- *
- * `mode: 'net-jail'` requires deny-by-default egress for the worker process
- * tree, with an allowlist that always contains the backend's own model
- * endpoint. `allow` ASSERTS the exact enforced `host:port` list rather than
- * changing it, because a pooled worker joined its network when the bridge
- * started and cannot be re-jailed per request.
- *
- * No resolved form travels onward to the backends the way `jailSpec` does:
- * enforcement lives in the network the container was created on, so the chat
- * route either proves the jail is in force or fails the request.
- */
-export interface NetJailRequest {
-  mode?: 'off' | 'net-jail'
-  allow?: string[]
+/** Final native execution inputs, after profile and credential configuration. Never a wire field. */
+export interface NativeSubscriptionInvocation {
+  env: NodeJS.ProcessEnv
+  cwd: string
+  model: string
+  args?: string[]
+  flags?: readonly string[]
+  envPassthroughKeys?: readonly string[]
+  provider?: string | null
+  endpoint?: string
+  credentialOverride?: boolean
+  executor?: 'host' | 'test-double'
+}
+
+export interface NativeSubscriptionAdmission {
+  check(invocation: NativeSubscriptionInvocation): Promise<void>
+  require(): void
 }
 
 export interface ChatRequest {
+  /** Bound only by Bridge admission; caller JSON and worker deltas cannot supply authority. */
+  subscriptionAdmission?: NativeSubscriptionAdmission
   model: string
   messages: ChatMessage[]
   stream?: boolean
@@ -233,6 +241,11 @@ export interface ChatRequest {
   mode?: BridgeMode
   /** Approval policy for native interaction-capable retained or one-shot turns. */
   interaction_policy?: 'interactive' | 'unattended-deny' | 'unattended-allow'
+  /**
+   * `user` starts the retained runner with the host user's own setup (config.ts `HostConfiguration`). Set only by
+   * the retained-session service, from a session a loopback Bridge in that mode created; never read from caller JSON.
+   */
+  hostConfiguration?: 'user'
   /** Exact interaction kinds admitted for this turn. */
   interactions?: RequestedInteractions
   /**
@@ -241,6 +254,24 @@ export interface ChatRequest {
    * route boundary to this prompt-side `json_object` directive.
    */
   responseFormat?: { type: 'text' | 'json_object' }
+  /**
+   * The wire field is `tool_choice`; the route translates the explicit
+   * text-inference request `tool_choice: "none"` to this field. Only a
+   * backend that declares {@link Backend.textOnlyToolChoice} may receive
+   * it — such a backend MUST put zero tools in its model requests for the
+   * turn: standard semantics, no model tool calls at all, so ambient action
+   * tools AND caller-bound MCP servers are removed (analysis/trace callbacks
+   * belong outside the nested model call, on their own authority). The route
+   * refuses the request for every other backend rather than silently
+   * ignoring the field. `tool_choice: "auto"` is the native default
+   * everywhere and is translated to no field at all, so an ordinary request
+   * never carries this.
+   *
+   * This is a provider tool-list restriction for one turn, not hosted-safe
+   * isolation: it constrains what the harness offers the model, and makes
+   * no claim about where the harness itself runs.
+   */
+  toolChoice?: 'none'
   /** Optional canonical AgentProfile materialized through the selected harness's native controls. */
   agent_profile?: AgentProfile
   /**
@@ -279,6 +310,8 @@ export interface ChatRequest {
   cwd?: string
   /** Public, non-secret environment entries requested for this execution. */
   env?: Record<string, string>
+  /** In-memory coordination bearer lifted off env at chat ingress. Never serialized. */
+  runtimeCoordinationBearer?: string
   /** Canonical portable context defaults and per-turn overrides. */
   context?: Record<string, unknown>
   /** Canonical provider options preserved across retained-session restart. */
@@ -300,8 +333,8 @@ export interface ChatRequest {
          * on. `root` is clamped inside the request cwd. Resolved to a
          * {@link JailSpec} on `jailSpec` by the chat route.
          */
-        jail?: { mode?: 'off' | 'write-jail' | 'fs-jail'; root?: string }
-        netJail?: NetJailRequest
+        jail?: { mode?: 'off' | 'write-jail' | 'fs-jail'; root?: string; network?: 'none' | 'router' | 'relay' }
+        netJail?: never
         /** Caller-owned process deadline. Omit to allow the operator fallback, if configured. */
         timeoutMs?: number
         /**
@@ -322,7 +355,7 @@ export interface ChatRequest {
         // Declared on this variant too so a net-jail asked of the sandbox mode
         // reaches the gate and is REFUSED by name. Dropping it from the type
         // would make the request parse and the requirement disappear.
-        netJail?: NetJailRequest
+        netJail?: never
         /** Caller-owned task deadline. Omit to allow the operator fallback, if configured. */
         timeoutMs?: number
       }
@@ -403,6 +436,8 @@ export interface BackendFailureReason {
    * The bridge never infers one from prose.
    */
   status?: number
+  /** Absolute retry time reported by the native provider. */
+  resetAt?: string
 }
 
 /**
@@ -417,6 +452,7 @@ export interface BackendFailureReason {
  */
 export const BRIDGE_RESERVED_FAILURE_CODES: ReadonlySet<string> = new Set([
   'not_configured',
+  'subscription_required',
   'cli_missing',
   'timeout',
   'aborted',
@@ -457,13 +493,29 @@ export function terminalOutcome(
         message: `${label}: ${reason.message}`,
         type: reason.type,
         ...(reason.status === undefined ? {} : { status: reason.status }),
+        ...(reason.resetAt === undefined ? {} : { resetAt: reason.resetAt }),
       },
     }
   }
   return { finish_reason: emittedToolCall ? 'tool_calls' : 'stop' }
 }
 
+export type RunActivity =
+  | { type: 'turn.started' }
+  | {
+    type: 'tool.started' | 'tool.completed' | 'tool.failed'
+    tool: 'command_execution' | 'web_search' | 'file_change' | 'mcp_tool_call'
+    /** Per-turn ordinal. Omitted if the native instrument supplied no correlation identity. */
+    call?: number
+  }
+
 export interface ChatDelta {
+  /** Native lifecycle evidence for public progress views. Contains no generated text. */
+  activity?: RunActivity
+  /** Native final assistant candidate, distinct from progress/tool text. Never parsed by adapters. */
+  final_text?: string
+  /** Bridge-owned JSON value, published only after successful source drain and process close. */
+  final_output?: unknown
   /** Incremental text appended to the assistant message. */
   content?: string
   /**
@@ -474,8 +526,10 @@ export interface ChatDelta {
    * the backend or model does not produce reasoning.
    */
   reasoning?: string
-  /** Provider-reported response model. This is distinct from the requested route model. */
+  /** Backend response/compatibility model; this alone does not certify provider identity. */
   model?: string
+  /** Explicit provider-response observations. Absent for legacy or configured-only identity. */
+  provider_models?: string[]
   /** Provider response fingerprint, when the upstream protocol exposes one. */
   system_fingerprint?: string
   /** Tool calls the assistant emitted this delta. Each is appended. */
@@ -492,6 +546,8 @@ export interface ChatDelta {
     id: string
     name: string
     status: 'completed' | 'error'
+    /** Native process exit code, omitted when the harness reported only a status. */
+    exit_code?: number
     /** The tool's output on completion, as the harness rendered it for the model. */
     output?: string
     /** The harness's error text when `status` is `error`. */
@@ -526,6 +582,10 @@ export interface ChatDelta {
      * the non-streaming response say the same thing.
      */
     status?: number
+    /** Absolute retry time reported by the native provider. */
+    resetAt?: string
+    /** Retryability the native provider explicitly reported. */
+    retryable?: boolean
     /** Capacity refusal: the bridge never started the model. */
     capacity?: true
     /** Which executor semaphore refused, with the counts behind the refusal. */
@@ -553,6 +613,15 @@ export interface ChatDelta {
     /** Input tokens written into a provider cache. */
     cache_write_input_tokens?: number
     output_tokens?: number
+    /** Of `output_tokens`, the tokens the model spent reasoning, when the backend reports the split. */
+    reasoning_output_tokens?: number
+    /**
+     * True when this record is exactly ONE provider model call, emitted as that
+     * call finished. The trace writes one model-call span per such record. Its
+     * tokens are still incremental like any other record's, so a backend that
+     * emits these must not also emit a total covering the same calls.
+     */
+    model_call?: true
     /**
      * Billed USD cost. Valid only with `cost_known: true` and trusted provenance;
      * serializers refuse to promote an unclassified number to billed spend.
@@ -575,13 +644,16 @@ export interface ChatDelta {
   profile_materialization?: ProfileMaterializationReceipt
   /** Backend assigned id for this turn. Written to session store. */
   internal_session_id?: string
+  /** Observed host-readable home from the actual spawner, never caller-supplied environment. */
+  effective_native_store?: EffectiveNativeStore
   /**
    * Subprocess-liveness signal. Backends emit this when the upstream CLI
    * is silently buffering (no stdout for >N seconds) so the SSE writer
    * can surface a transport-level heartbeat without polluting the
-   * OpenAI delta stream. SSE writer renders as a comment
-   * (`: keepalive source=<x> elapsed=<ms>\n\n`) — OpenAI clients ignore
-   * SSE comments per spec. `collectNonStreaming` drops these entirely.
+   * OpenAI delta stream. The SSE writer renders it as a numbered frame
+   * with a `: keepalive source=<x> elapsed=<ms>` comment and an empty
+   * `choices: []` chunk (`deltaToBridgeOnlyFrame`). `collectNonStreaming`
+   * drops these entirely.
    *
    * Do NOT use `tool_calls` for liveness — synthetic tool names violate
    * the OpenAI tool_calls contract (every name must be a tool the
@@ -589,6 +661,33 @@ export interface ChatDelta {
    * AI SDK.
    */
   keepalive?: { source: string; elapsedMs: number }
+  /**
+   * The native process tree now running this turn, retained so a restarted
+   * bridge can kill and drain it before it continues the turn. Never on the wire.
+   */
+  runner?: {
+    backend: string; pid: number; scope?: string; mode: BridgeMode; cwd?: string
+    /** OpenCode records null for uncapped requests. Older records do not establish the original budget. */
+    max_tokens?: number | null
+    /** The turn's role:system texts, each split into chunks under the retained-string bound. */
+    system?: string[][]
+  }
+  /**
+   * The bridge continued this turn in the same native session after its runner
+   * died. The interrupted tool calls were never re-run by the bridge; the model
+   * was told to check their effect. Rendered on the SSE frame and in the run snapshot.
+   */
+  continuation?: RunContinuation
+}
+
+export interface RunContinuation {
+  reason: 'runner_exit' | 'bridge_restart'
+  previous_pid: number
+  /** Signal or exit that ended the previous runner, when the bridge observed it. */
+  previous_exit?: string
+  native_session_id: string
+  interrupted_tool_calls: Array<{ id: string; name: string }>
+  resumed_at: string
 }
 
 export interface BackendHealth {
@@ -602,12 +701,51 @@ export interface Backend {
   readonly name: string
   /** Operator-selected fallback used only when `execution.timeoutMs` is absent. Zero/absent means no deadline. */
   readonly defaultExecutionTimeoutMs?: number
+  /**
+   * The stream reports each tool call when it starts and its outcome when it ends, so a caller can
+   * tell a silent model from a running tool. Served as `toolCallSpans` on `/v1/capabilities`;
+   * agent-runtime runs `modelSilenceMs` only on a route that declares it.
+   */
+  readonly toolCallSpans?: boolean
+  /** Both retained turns and ordinary completions enforce a no-tools request. */
+  textOnlyTurnRejection?(profile?: AgentProfile | null): string | undefined
+  /**
+   * The stream yields provider_models when the provider reports serving a different model than requested.
+   * Served as `modelReroutes` on `/v1/capabilities` only when the caller asks with `?include=modelReroutes`:
+   * published consumers parse the default document with agent-interface's strict schema, which rejects the key.
+   */
+  readonly modelReroutes?: boolean
+  /**
+   * This backend enforces `tool_choice: "none"` with standard semantics: ZERO
+   * tools in its model requests for that turn — ambient action tools and
+   * caller-bound MCP servers alike — through a verified native control that
+   * also wins over inherited configuration (operator global config, ambient
+   * config content, agent defaults, the project layer). Without this flag the
+   * chat route REFUSES a `tool_choice: "none"` request instead of letting the
+   * backend ignore the field — a route cannot claim a control a harness does
+   * not enforce. A function further checks that the request's executor and
+   * session can honor the control before the route claims a durable identity.
+   */
+  readonly textOnlyToolChoice?: boolean | ((request: ChatRequest, session: SessionRecord | null) => void)
 
   /** Does this backend want to handle requests for `model`? */
   matches(model: string): boolean
 
+  /** Stop what the backend keeps running between requests; the server calls it once, when it closes. */
+  close?(): void | Promise<void>
+
   /** Sync health check — exit-code probe on the CLI, etc. */
   health(signal?: AbortSignal): Promise<BackendHealth>
+
+  /** Validate the exact public request before the receiver reserves native work. */
+  validateContextTransfer?(request: ContextTransferRequest): void
+  contextTransferAvailable?(): boolean
+  /** Prepare the owner transport without allocating a native session or importing history. */
+  prepareContextTransfer?(
+    request: ContextTransferRequest,
+    environmentId: string,
+    signal: AbortSignal,
+  ): Promise<PreparedContextTransfer>
 
   /**
    * Stream a chat completion. Must be an async iterator of ChatDelta.
@@ -619,6 +757,17 @@ export interface Backend {
     session: SessionRecord | null,
     signal: AbortSignal,
   ): AsyncIterable<ChatDelta>
+
+  /** Declared by a backend whose CLI resumes a session by id; see runner-continuation.ts. */
+  runRunner?: NativeResumeBackend['runRunner']
+}
+
+/** Native side effects are separated so the receiver can persist each acknowledgement. */
+export interface PreparedContextTransfer {
+  readonly profileMaterialization?: ProfileMaterializationReceipt
+  createSession(): Promise<{ nativeSessionId: string; createdAt: string }>
+  importHistory(nativeSessionId: string): Promise<void>
+  close(): Promise<void>
 }
 
 /**
@@ -629,14 +778,48 @@ export interface Backend {
  */
 export interface NativeSession {
   readonly capabilities: AgentEnvironmentCapabilities
+  /**
+   * The runner process's place in its executor's concurrency bound, when the executor can give it back while
+   * the runner idles between turns. The retained session service parks it for a session on a single-user Bridge.
+   */
+  readonly executorSlot?: ExecutorSlot
   isClosed(): boolean
+  /**
+   * The runner itself ended its last turn, with an answer or an error, and its context boundary can be read, so the
+   * session can take another. A session without this is closed after a failed turn.
+   */
+  lastTurnEnded?(): boolean
+  /** The runner answered in this session, so its own store holds a history that a new process can continue by id. */
+  hasHistory?(): boolean
   onClose(listener: (reason: Error) => void): () => void
+  /** Resolves once the closed runner and everything it started have ended, except what {@link leftBehind} says. */
   whenClosed(): Promise<void>
+  /** After `whenClosed` or `close`: something the runner started may still run where nothing can find it any more. */
+  leftBehind?(): boolean
   providerSessionId(): string | null
-  turn(prompt: string, signal: AbortSignal): AsyncIterable<unknown>
-  steer?(prompt: string): Promise<void>
+  /** Capture this turn before its terminal event, without closing the shared runner. */
+  captureTurn?(snapshot: RunSnapshot): Promise<NativeRunCapture>
+  admitSubscription?(admission: NativeSubscriptionAdmission): Promise<void>
+  turn(prompt: string, signal: AbortSignal, toolChoice?: 'none', options?: NativeTurnOptions): AsyncIterable<unknown>
+  /**
+   * Deliver input to the running turn. `operationId` is the caller's control
+   * operation; a provider that observes when the input is applied reports it
+   * in the turn's events under that id.
+   */
+  steer?(prompt: string, operationId?: string): Promise<void>
   abort(): Promise<void>
   respondToNativeInteraction(id: string, response: Record<string, unknown>): Promise<void>
+  /** The runner's commands, asked of this live runner. A session without it is listed by {@link NativeSessionBackend.nativeCommands}. */
+  commands?(signal?: AbortSignal): Promise<NativeRunnerCommand[]>
+  /**
+   * Fork the runner's session between turns: the runner opens a new session from this one's history and this
+   * one is unchanged. A wire that cannot fork refuses with a `capability_denied` BackendError naming its reason.
+   */
+  fork?(): Promise<{ nativeSessionId: string }>
+  /** Compact the runner's context between turns; refused as `fork` is where the wire cannot. */
+  compact?(): Promise<void>
+  /** Change the session's model, reasoning effort or permission mode for its next turn; refused as `fork` is. */
+  set?(control: NativeSessionControl, value: string): Promise<void>
   contextBoundary(input: {
     runId: string
     provider: string
@@ -648,15 +831,79 @@ export interface NativeSession {
   close(): Promise<void>
 }
 
+/** What {@link NativeSession.set} changes mid-session. */
+export type NativeSessionControl = 'model' | 'effort' | 'mode'
+
+/** One command the runner itself offers. A turn whose text starts with `/name` runs it. */
+export interface NativeRunnerCommand {
+  name: string
+  description?: string
+  argumentHint?: string
+  aliases?: string[]
+  /** Where the runner found it; absent when the runner does not say. */
+  source?: 'builtin' | 'user' | 'project' | 'plugin' | 'local' | 'managed' | 'skill'
+}
+
+/** What one retained turn asks of the runner beyond its text. A session that cannot honour a field ignores it. */
+export interface NativeTurnOptions {
+  /** Image files, handed to the runner as its own image input instead of a path the model must open. */
+  images?: readonly { path: string; mediaType: string }[]
+  /** `plan`: the runner plans and asks before it changes anything. Absent or `default`: an ordinary turn. */
+  permissionMode?: 'plan' | 'default'
+}
+
 /** Backend extension for exact, retained provider-native sessions. */
 export interface NativeSessionBackend extends Backend {
   readonly nativeModes: readonly NonNullable<ChatRequest['mode']>[]
+  /** True when a retained session of this backend can start with the host user's own setup (`hostConfiguration: 'user'`). */
+  readonly userHostConfiguration?: boolean
+  /** True when a retained turn's image parts reach the runner as image input ({@link NativeTurnOptions.images}). */
+  readonly nativeImageInput?: boolean
+  /** True when a retained turn can run in the runner's plan mode ({@link NativeTurnOptions.permissionMode}). */
+  readonly nativePlanMode?: boolean
+  /** True when a retained session can continue a session the runner started itself (`provider_options.nativeSessionId`). */
+  readonly nativeResume?: boolean
+  /**
+   * The runner keeps its native session state in a directory keyed by the Bridge session id: `always`, or only under
+   * the isolated host configuration. A fork the runner writes beside its parent is then not where the fork's own
+   * runner looks, so the Bridge refuses fork for it.
+   */
+  readonly nativeStatePerSession?: 'always' | 'isolated'
+  /**
+   * The runner's own commands for a session that would start from `req`, asked of the runner without a turn or a
+   * model call. The request carries no agent profile and no MCP servers, so nothing is written into the workspace.
+   */
+  nativeCommands?(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]>
   nativeCapabilities?(): AgentEnvironmentCapabilities
+  /**
+   * A client listed the models and is about to open sessions: start what the next new session of a launch this
+   * backend has seen will run on. Never throws; the Bridge calls it after it answers `GET /v1/models`.
+   */
+  expectSessions?(): void
   startNativeSession(
     req: ChatRequest,
     session: SessionRecord | null,
     signal?: AbortSignal,
+    capture?: RetainedLaunchCapture,
   ): Promise<NativeSession>
+}
+
+/** Issued by the host after an exact retained admission. Never part of the request body. */
+export interface RetainedLaunchCapture {
+  root?: string
+  snapshot: RunSnapshot
+  /** An embedded reader may inspect the host-observed home while its redactor is live. */
+  observe?: (binding: RetainedJournalBinding, values: readonly string[]) => void
+}
+
+export interface RetainedJournalBinding {
+  runId: string
+  requestDigest: string
+  sessionId: string
+  profileDigest: string
+  cwd: string
+  nativeSessionId: string
+  store: EffectiveNativeStore
 }
 
 /**
@@ -674,17 +921,26 @@ export function wantsJsonObject(req: ChatRequest): boolean {
   return req.responseFormat?.type === 'json_object'
 }
 
+export interface SubscriptionFailureMetadata {
+  cause: 'api_key_selected' | 'provider_unresolved' | 'subscription_unverified' | 'not_authenticated'
+  fix: string
+  harness: string
+  provider: string | null
+}
+
 export class BackendError extends Error {
   readonly providerDispatch?: 'not_started'
+  readonly subscription?: SubscriptionFailureMetadata
 
   constructor(
     message: string,
-    public readonly code: 'not_configured' | 'cli_missing' | 'upstream' | 'timeout' | 'aborted' | 'parse_error' | 'capability_denied',
+    public readonly code: 'subscription_required' | 'not_configured' | 'cli_missing' | 'upstream' | 'timeout' | 'aborted' | 'parse_error' | 'capability_denied',
     public readonly cause?: unknown,
-    options?: { providerDispatch?: 'not_started' },
+    options?: { providerDispatch?: 'not_started'; subscription?: SubscriptionFailureMetadata },
   ) {
     super(message)
     this.name = 'BackendError'
     this.providerDispatch = options?.providerDispatch
+    this.subscription = options?.subscription
   }
 }

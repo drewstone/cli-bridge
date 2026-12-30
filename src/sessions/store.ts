@@ -11,10 +11,8 @@
  * count + last_used drive LRU cleanup in the maintainer task.
  */
 
-import Database from 'better-sqlite3'
 import { chmodSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { z } from 'zod'
 import type {
   AgentEnvironmentCapabilities,
   InteractionAcknowledgement,
@@ -35,15 +33,11 @@ import {
   type RetainedInteractionPersistence,
   type StoredInteractionOperation,
 } from './retained/interaction-store.js'
-import {
-  containsCredentialBearingKey,
-  containsSecretShapedValue,
-  parseSafeRetainedMetadata,
-  parseSafeRetainedMcp,
-  parseSafeRetainedEnv,
-  retainedPublicRecordSchema,
-  snapshotRetainedAgentProfile,
-} from './retained/contract.js'
+import { PART_BLOCK_COLUMNS, RetainedPartText } from './retained/part-text.js'
+import { ProbeRecords } from './probe-records.js'
+import { parseSafeRetainedMetadata } from './retained/contract.js'
+import { sanitizeLegacySessionMetadata } from './legacy-metadata.js'
+import { Database } from './sqlite.js'
 
 export { parseSafeRetainedMetadata } from './retained/contract.js'
 
@@ -92,6 +86,10 @@ export interface RetainedEventRecord {
   envelope: RuntimeEventEnvelope
 }
 
+// Each stored text delta expands to the whole part at that cursor. Readers
+// fetch one page at a time and release the SQLite statement before yielding.
+export const RETAINED_EVENT_PAGE_SIZE = 32
+
 export interface RetainedRunAdmission {
   runId: string
   owner: RunOwner
@@ -128,72 +126,10 @@ export interface StoredRetainedControlOperation {
 export type ContextTransferOperationClaim =
   | { kind: 'created' | 'existing'; operation: StoredRetainedControlOperation }
   | { kind: 'coordinate_conflict'; operation: StoredRetainedControlOperation }
+  | { kind: 'session_conflict' }
 
 export interface SessionExecutionLease {
   release(): void
-}
-
-const legacyModelMetadata = z.string()
-  .min(1)
-  .max(256)
-  .regex(/^[A-Za-z0-9][A-Za-z0-9._:/+-]*$/u)
-const legacyProfileDigestMetadata = z.string().regex(/^sha256:[a-f0-9]{64}$/u)
-
-/** Keep only non-secret legacy resume hints; request inputs never cross this boundary. */
-export function sanitizeLegacySessionMetadata(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-  const source = value as Record<string, unknown>
-  const metadata: Record<string, unknown> = {}
-  const model = legacyModelMetadata.safeParse(source.model)
-  if (model.success && !containsSecretShapedValue(model.data)) metadata.model = model.data
-  const profileDigest = legacyProfileDigestMetadata.safeParse(source.profile_digest)
-  if (profileDigest.success) metadata.profile_digest = profileDigest.data
-  for (const key of ['agent_profile', 'agent_profile_binding', 'profile_materialization'] as const) {
-    const value = source[key]
-    if (key === 'agent_profile' && value !== undefined) {
-      try {
-        metadata[key] = snapshotRetainedAgentProfile(value)
-      } catch {
-        // Unsafe legacy profiles are omitted before they can be replayed.
-      }
-      continue
-    }
-    if (
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && !containsCredentialBearingKey(value)
-      && !containsSecretShapedValue(value)
-    ) {
-      metadata[key] = value
-    }
-  }
-  for (const key of ['execution', 'env', 'mcp', 'context', 'provider_options', 'metadata', 'request_metadata'] as const) {
-    const candidate = source[key]
-    if (key === 'env' && candidate !== undefined) {
-      try {
-        metadata.env = parseSafeRetainedEnv(candidate)
-      } catch {
-        // Unsafe legacy environment values are omitted before they can be replayed.
-      }
-      continue
-    }
-    if (key === 'mcp' && candidate !== undefined) {
-      try {
-        metadata.mcp = parseSafeRetainedMcp(candidate, 'legacy MCP configuration')
-      } catch {
-        // Unsafe legacy MCP configuration is omitted before it can be replayed.
-      }
-      continue
-    }
-    const parsed = retainedPublicRecordSchema.safeParse(candidate)
-    if (
-      parsed.success
-      && !containsCredentialBearingKey(parsed.data)
-      && !containsSecretShapedValue(parsed.data)
-    ) metadata[key] = parsed.data
-  }
-  return metadata
 }
 
 export class SessionExecutionAbortedError extends Error {
@@ -265,6 +201,14 @@ export class SessionIdentityConflictError extends Error {
   }
 }
 
+export class ContextTransferSessionPendingError extends Error {
+  readonly code = 'context_transfer_pending' as const
+  constructor() {
+    super('native context import is not authoritative for session dispatch')
+    this.name = 'ContextTransferSessionPendingError'
+  }
+}
+
 interface SessionExecutionWaiter {
   readonly signal?: AbortSignal
   readonly resolve: (lease: SessionExecutionLease) => void
@@ -317,6 +261,7 @@ const EXPECTED_SESSION_SCHEMA: Record<string, ExpectedColumn[]> = {
     { name: 'profile_receipt_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
     { name: 'context_boundary_json', type: 'TEXT', notnull: 0, defaultValue: null, pk: 0 },
   ],
+  retained_part_blocks: PART_BLOCK_COLUMNS,
   retained_events: [
     { name: 'session_id', type: 'TEXT', notnull: 1, defaultValue: null, pk: 1 },
     { name: 'session_sequence', type: 'INTEGER', notnull: 1, defaultValue: null, pk: 2 },
@@ -407,10 +352,12 @@ export function clampRetainedStrings(value: unknown): unknown {
 }
 
 export class SessionStore implements RetainedInteractionPersistence {
-  private db: Database.Database
+  private db: Database
+  private readonly partText!: RetainedPartText
   private readonly databasePath: string
   private readonly executionLanes = new Map<string, SessionExecutionLane>()
   private readonly interactionLedger!: RetainedInteractionLedger
+  private probes: ProbeRecords | undefined
 
   constructor(dataDir: string) {
     const privateDataDir = ensurePrivateDataDirectory(dataDir)
@@ -518,6 +465,7 @@ export class SessionStore implements RetainedInteractionPersistence {
       createInteractionOperationSchema(this.db)
       this.migrateRetainedRunCoordinates()
       this.interactionLedger = new RetainedInteractionLedger(this.db)
+      this.partText = new RetainedPartText(this.db)
       this.assertRetainedSchema()
       if (this.scrubLegacySessionMetadata()) {
         // The prior JSON may contain credentials. Remove historical WAL frames
@@ -692,16 +640,27 @@ export class SessionStore implements RetainedInteractionPersistence {
     return rows.map(row => this.hydrate(row))
   }
 
-  claimSessionIdentity(id: string, kind: 'legacy' | 'retained'): void {
-    const existing = this.db.prepare('SELECT kind FROM session_identities WHERE id = ?').get(id) as { kind: 'legacy' | 'retained' } | undefined
-    if (existing && existing.kind !== kind) {
-      throw new SessionIdentityConflictError(id, kind, existing.kind)
-    }
-    if (!existing) {
-      this.db.prepare(
-        'INSERT INTO session_identities (id, kind, created_at) VALUES (?, ?, ?)',
-      ).run(id, kind, Date.now())
-    }
+  claimSessionIdentity(id: string, kind: 'legacy' | 'retained', imported?: { operationId: string; requestDigest: string }): void {
+    this.db.transaction(() => {
+      // This check and the ordinary identity claim share a writer transaction:
+      // a chat route that observed no transfer earlier cannot race native allocation.
+      const transfer = this.findContextTransferBySessionId(id)
+      if (transfer) {
+        const acknowledgement = transfer.acknowledgement
+        const native = acknowledgement.native as { phase?: string } | undefined
+        const acknowledged = native?.phase === 'imported'
+        const ownsImport = kind === 'legacy' && imported?.operationId === transfer.operationId
+          && imported.requestDigest === transfer.requestDigest && acknowledged
+        if (!ownsImport && (acknowledgement.status !== 'accepted' || !acknowledged)) {
+          throw new ContextTransferSessionPendingError()
+        }
+      }
+      const existing = this.db.prepare('SELECT kind FROM session_identities WHERE id = ?').get(id) as { kind: 'legacy' | 'retained' } | undefined
+      if (existing && existing.kind !== kind) throw new SessionIdentityConflictError(id, kind, existing.kind)
+      if (!existing) {
+        this.db.prepare('INSERT INTO session_identities (id, kind, created_at) VALUES (?, ?, ?)').run(id, kind, Date.now())
+      }
+    }).immediate()
   }
 
   /** Check the cross-API identity fence without reserving a legacy session. */
@@ -809,8 +768,10 @@ export class SessionStore implements RetainedInteractionPersistence {
     internalId?: string | null
     cwd?: string | null
     metadata?: Record<string, unknown>
+    /** Receiver-only authority after the native checkpoint ACK; never populated from a chat body. */
+    contextTransferAdmission?: { operationId: string; requestDigest: string }
   }): SessionRecord {
-    this.claimSessionIdentity(args.externalId, 'legacy')
+    this.claimSessionIdentity(args.externalId, 'legacy', args.contextTransferAdmission)
     const now = Date.now()
     const existing = this.get(args.externalId, args.backend)
     const metadata = sanitizeLegacySessionMetadata({
@@ -993,6 +954,13 @@ export class SessionStore implements RetainedInteractionPersistence {
     return claim()
   }
 
+  unsettledOneShotRuns(): RetainedRunAdmission[] {
+    const rows = this.db.prepare(
+      "SELECT run_id FROM retained_run_admissions WHERE owner = 'one-shot' AND json_extract(snapshot_json, '$.terminal') = 0",
+    ).all() as Array<{ run_id: string }>
+    return rows.map((row) => this.getRetainedRun(row.run_id)!)
+  }
+
   getRetainedRun(runId: string): RetainedRunAdmission | null {
     const row = this.db.prepare(
       'SELECT * FROM retained_run_admissions WHERE run_id = ?',
@@ -1010,6 +978,24 @@ export class SessionStore implements RetainedInteractionPersistence {
       createdAt: row.created_at as number,
       updatedAt: row.updated_at as number,
     }
+  }
+
+  /** Group streamed writes behind one FULL WAL commit, isolating invalid requests with savepoints. */
+  commitRetainedRunWrites(writes: readonly (
+    | { method: 'appendRetainedDelta'; args: Parameters<SessionStore['appendRetainedDelta']> }
+    | { method: 'updateRetainedRun'; args: Parameters<SessionStore['updateRetainedRun']> }
+  )[]): Array<{ error?: string }> {
+    return this.db.transaction(() => writes.map((write) => {
+      try {
+        this.db.transaction(() => {
+          if (write.method === 'appendRetainedDelta') this.appendRetainedDelta(...write.args)
+          else this.updateRetainedRun(...write.args)
+        })()
+        return {}
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error) }
+      }
+    })).immediate()
   }
 
   updateRetainedRun(
@@ -1030,6 +1016,9 @@ export class SessionStore implements RetainedInteractionPersistence {
 
   appendRetainedEvent(sessionId: string, input: RuntimeEventEnvelope): RetainedEventRecord {
     RuntimeEventEnvelopeSchema.parse(input)
+    // A released savepoint can still roll back. Nested callers keep self-contained rows.
+    const nested = this.db.inTransaction
+    let committed: (() => void) | undefined
     const append = this.db.transaction((candidate: RuntimeEventEnvelope): RetainedEventRecord => {
       const existing = this.db.prepare(
         'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence = ?',
@@ -1049,6 +1038,8 @@ export class SessionStore implements RetainedInteractionPersistence {
         ...candidate,
         cursor: String(sessionSequence),
       }
+      const storage = this.partText.prepare(sessionId, sessionSequence, envelope.runId, envelope.event, nested)
+      committed = storage.committed
       this.db.prepare(
         `INSERT INTO retained_events
          (session_id, session_sequence, run_id, sequence, event_id, cursor, occurred_at, received_at, event_json)
@@ -1062,12 +1053,14 @@ export class SessionStore implements RetainedInteractionPersistence {
         envelope.cursor,
         envelope.occurredAt ?? null,
         envelope.receivedAt,
-        JSON.stringify(envelope.event),
+        storage.json,
       )
       this.db.prepare('UPDATE retained_sessions SET last_used_at = ? WHERE id = ?').run(Date.now(), sessionId)
       return { sessionId, sessionSequence, envelope }
     })
-    return append(input)
+    const result = append(input)
+    committed?.()
+    return result
   }
 
   /** Persist one OpenAI delta in the existing canonical retained event log.
@@ -1100,25 +1093,20 @@ export class SessionStore implements RetainedInteractionPersistence {
     })
   }
 
-  retainedEventsAfter(sessionId: string, afterCursor = 0): RetainedEventRecord[] {
+  retainedEventsAfter(sessionId: string, afterCursor = 0, limit = -1): RetainedEventRecord[] {
     const rows = this.db.prepare(
-      'SELECT * FROM retained_events WHERE session_id = ? AND session_sequence > ? ORDER BY session_sequence ASC',
-    ).all(sessionId, afterCursor) as Record<string, unknown>[]
-    return rows.map(row => this.hydrateRetainedEvent(row))
+      'SELECT * FROM retained_events WHERE session_id = ? AND session_sequence > ? ORDER BY session_sequence ASC LIMIT ?',
+    ).all(sessionId, afterCursor, limit) as Record<string, unknown>[]
+    const texts = new Map<number, string>()
+    return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }
 
-  retainedEventsAfterRun(sessionId: string, runId: string, afterSequence = 0): RetainedEventRecord[] {
+  retainedEventsAfterRun(sessionId: string, runId: string, afterSequence = 0, limit = -1): RetainedEventRecord[] {
     const rows = this.db.prepare(
-      'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence > ? ORDER BY sequence ASC',
-    ).all(sessionId, runId, afterSequence) as Record<string, unknown>[]
-    return rows.map(row => this.hydrateRetainedEvent(row))
-  }
-
-  latestRetainedEventForRun(sessionId: string, runId: string): RetainedEventRecord | null {
-    const row = this.db.prepare(
-      'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? ORDER BY sequence DESC LIMIT 1',
-    ).get(sessionId, runId) as Record<string, unknown> | undefined
-    return row ? this.hydrateRetainedEvent(row) : null
+      'SELECT * FROM retained_events WHERE session_id = ? AND run_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?',
+    ).all(sessionId, runId, afterSequence, limit) as Record<string, unknown>[]
+    const texts = new Map<number, string>()
+    return rows.map(row => this.hydrateRetainedEvent(row, texts))
   }
 
   retainedRun(runId: string): { sessionId: string; lastSequence: number } | null {
@@ -1210,7 +1198,10 @@ export class SessionStore implements RetainedInteractionPersistence {
          WHERE kind = 'context_transfer'
            AND (
              run_id = ? OR session_id = ?
-             OR json_extract(acknowledgement_json, '$.binding.destination.environmentId') = ?
+             OR COALESCE(
+               json_extract(acknowledgement_json, '$.binding.environmentId'),
+               json_extract(acknowledgement_json, '$.binding.destination.environmentId')
+             ) = ?
              OR json_extract(acknowledgement_json, '$.binding.destination.executionId') = ?
            )
          ORDER BY created_at ASC
@@ -1226,6 +1217,9 @@ export class SessionStore implements RetainedInteractionPersistence {
           kind: 'coordinate_conflict',
           operation: hydrateRetainedControlOperation(collision),
         }
+      }
+      if (this.db.prepare('SELECT id FROM session_identities WHERE id = ?').get(operation.sessionId)) {
+        return { kind: 'session_conflict' }
       }
       if (!this.recordRetainedControlOperation(operation)) {
         const raced = this.getRetainedControlOperation(operation.operationId)
@@ -1253,6 +1247,28 @@ export class SessionStore implements RetainedInteractionPersistence {
     return updated.changes === 1
   }
 
+  /** Cross-process ownership of one native phase; never repeat a native effect after a race. */
+  compareContextTransferAcknowledgement(
+    operationId: string,
+    requestDigest: string,
+    expected: Record<string, unknown>,
+    acknowledgement: Record<string, unknown>,
+  ): boolean {
+    return this.db.prepare(
+      `UPDATE retained_control_operations SET acknowledgement_json = ?
+       WHERE operation_id = ? AND request_digest = ? AND kind = 'context_transfer'
+         AND acknowledgement_json = ?`,
+    ).run(JSON.stringify(acknowledgement), operationId, requestDigest, JSON.stringify(expected)).changes === 1
+  }
+
+  findContextTransferBySessionId(sessionId: string): StoredRetainedControlOperation | null {
+    const row = this.db.prepare(
+      `SELECT * FROM retained_control_operations WHERE kind = 'context_transfer' AND session_id = ?
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(sessionId) as Record<string, unknown> | undefined
+    return row ? hydrateRetainedControlOperation(row) : null
+  }
+
   getRetainedControlOperation(operationId: string): StoredRetainedControlOperation | null {
     const row = this.db.prepare(
       'SELECT * FROM retained_control_operations WHERE operation_id = ?',
@@ -1266,7 +1282,10 @@ export class SessionStore implements RetainedInteractionPersistence {
     const row = this.db.prepare(
       `SELECT * FROM retained_control_operations
        WHERE kind = 'context_transfer'
-         AND json_extract(acknowledgement_json, '$.binding.destination.environmentId') = ?
+         AND COALESCE(
+           json_extract(acknowledgement_json, '$.binding.environmentId'),
+           json_extract(acknowledgement_json, '$.binding.destination.environmentId')
+         ) = ?
        ORDER BY created_at DESC
        LIMIT 1`,
     ).get(environmentId) as Record<string, unknown> | undefined
@@ -1284,7 +1303,14 @@ export class SessionStore implements RetainedInteractionPersistence {
     return null
   }
 
+  /** Backend readiness verdicts, in their own file beside the sessions (see ProbeRecords). */
+  probeRecords(): ProbeRecords {
+    if (!this.db.open) throw new Error('the session store is closed')
+    return this.probes ??= new ProbeRecords(join(dirname(this.databasePath), 'probes.sqlite'))
+  }
+
   close(): void {
+    this.probes?.close()
     for (const lane of this.executionLanes.values()) {
       for (const waiter of lane.waiters.splice(0)) {
         if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort)
@@ -1391,7 +1417,7 @@ export class SessionStore implements RetainedInteractionPersistence {
     }
   }
 
-  private hydrateRetainedEvent(row: Record<string, unknown>): RetainedEventRecord {
+  private hydrateRetainedEvent(row: Record<string, unknown>, texts?: Map<number, string>): RetainedEventRecord {
     return {
       sessionId: row.session_id as string,
       sessionSequence: row.session_sequence as number,
@@ -1402,7 +1428,7 @@ export class SessionStore implements RetainedInteractionPersistence {
         cursor: row.cursor as string,
         ...(row.occurred_at ? { occurredAt: row.occurred_at as string } : {}),
         receivedAt: row.received_at as string,
-        event: JSON.parse(row.event_json as string),
+        event: this.partText.read(row.session_id as string, row.session_sequence as number, row.event_json as string, texts),
       },
     }
   }

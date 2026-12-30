@@ -2,11 +2,14 @@
  * Host spawner — node's `spawn` wrapped in a counting semaphore.
  *
  * Two layered protections:
- *   1. Detached process group (`detached: true`, kill(-pid)) so SIGTERM
- *      reaches the whole subtree — opencode/claude/kimi each fork helpers
- *      (model HTTP client, MCP servers, ripgrep, etc.) that would otherwise
- *      orphan to PID 1. Production evidence: 9+ orphan `opencode run`
- *      processes reparented to PID 1 with elapsed > 24h, each 300-600 MB.
+ *   1. A cgroup this bridge creates for the command. SIGTERM still goes to
+ *      the detached process group first. After that grace, cgroup.kill stops
+ *      every process the tool started, including one that called setsid and
+ *      left the group. When the process cannot create a cgroup, the command
+ *      runs below a parent that outlives it (parented-command.ts), and what
+ *      reparents to that is killed. A process group alone does not. Production evidence:
+ *      9+ orphan `opencode run` processes reparented to PID 1 with elapsed
+ *      > 24h, each 300-600 MB.
  *   2. Process-wide counting semaphore so parallel clients can't
  *      fork-bomb the host. Default cap 4; each `claude --print` is
  *      500MB-2GB resident, so 16 unchecked spawns OOM a 32GB box and
@@ -17,32 +20,24 @@
  * including the idle time between turns. Size the cap at peak live sessions,
  * not at peak concurrent turns.
  *
- * Tunables:
- *   BRIDGE_HOST_MAX_CONCURRENCY (default 4)
- *   BRIDGE_HOST_ACQUIRE_DEADLINE_MS (default 60_000)
- *   BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS (default 900_000) — ceiling on the
- *   per-request `execution.acquireTimeoutMs`.
+ * Limits: `HostExecutorLimits` in ../config.ts, read from the environment on
+ * first use and replaced by `configureHostExecutor` when a server starts.
  */
 
-import { spawn } from 'node:child_process'
+import { type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
-import { applyJail } from './jail-support.js'
-import { ExecutorSaturatedError, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
-
-const DEFAULT_MAX = 4
-const DEFAULT_ACQUIRE_DEADLINE_MS = 60_000
-/**
- * Ceiling on a caller-supplied acquire deadline. 15 minutes is the settle grace
- * a supervisor already grants a worker child, and a caller that is willing to
- * spend it waiting for a slot loses nothing by waiting: the slot frees or the
- * caller learns the box is full, and neither outcome costs a model call.
- */
-const DEFAULT_MAX_ACQUIRE_DEADLINE_MS = 900_000
+import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
+import { ParentedCommand, withParent } from './parented-command.js'
+import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
+import { ExecutorSaturatedError, type ExecutorSlot, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
+import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
 
 interface Waiter {
   resolve: () => void
   reject: (err: Error) => void
-  timer: NodeJS.Timeout
 }
 
 class HostSemaphore {
@@ -52,11 +47,30 @@ class HostSemaphore {
   acquires = 0
   timeouts = 0
 
-  constructor(
-    private readonly max: number,
-    private readonly acquireDeadlineMs: number,
-    private readonly maxAcquireDeadlineMs: number,
-  ) {}
+  private max = 0
+  private acquireDeadlineMs = 0
+  private maxAcquireDeadlineMs = 0
+
+  constructor(limits: HostExecutorLimits) {
+    this.configure(limits)
+  }
+
+  /**
+   * Replace the limits in place. Held slots stay held; a raised bound admits
+   * waiters at once, and a lowered one admits nothing new until enough release.
+   * A waiter keeps the deadline it was queued with.
+   */
+  configure(limits: HostExecutorLimits): void {
+    assertHostLimits(limits)
+    this.max = limits.maxConcurrency
+    this.acquireDeadlineMs = limits.acquireDeadlineMs
+    this.maxAcquireDeadlineMs = limits.maxAcquireDeadlineMs
+    while (this.waiters.length > 0 && (this.max === 0 || this.inFlight < this.max)) {
+      const next = this.waiters.shift()!
+      this.inFlight += 1
+      next.resolve()
+    }
+  }
 
   /**
    * Wait for a slot, up to `requestedDeadlineMs` capped by the server maximum.
@@ -64,21 +78,38 @@ class HostSemaphore {
    * The refusal is a typed capacity answer, not a spawn failure: it happens
    * before the child exists, so the caller can retry it with nothing lost.
    */
-  async acquire(requestedDeadlineMs?: number): Promise<void> {
+  async acquire(requestedDeadlineMs?: number, signal?: AbortSignal): Promise<void> {
     this.acquires += 1
+    signal?.throwIfAborted()
     const deadlineMs = this.resolveDeadline(requestedDeadlineMs)
-    if (this.inFlight < this.max) {
+    if (this.max === 0 || this.inFlight < this.max) {
       this.inFlight += 1
       return
     }
     await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        const idx = this.waiters.indexOf(waiter)
+        if (idx < 0) return
+        this.waiters.splice(idx, 1)
+        waiter.reject(signal?.reason instanceof Error ? signal.reason : new Error('host acquire aborted'))
+      }
+      const finish = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
       const timer = setTimeout(() => {
-        const idx = this.waiters.findIndex((w) => w.timer === timer)
+        const idx = this.waiters.indexOf(waiter)
         if (idx >= 0) this.waiters.splice(idx, 1)
         this.timeouts += 1
-        reject(saturated('host', 'host-executor', this.inFlight, this.max, this.waiters.length, deadlineMs))
+        waiter.reject(saturated('host', 'host-executor', this.inFlight, this.max, this.waiters.length, deadlineMs))
       }, deadlineMs).unref()
-      this.waiters.push({ resolve, reject, timer })
+      const waiter: Waiter = {
+        resolve: () => { finish(); resolve() },
+        reject: (error) => { finish(); reject(error) },
+      }
+      this.waiters.push(waiter)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (signal?.aborted) onAbort()
     })
   }
 
@@ -89,9 +120,10 @@ class HostSemaphore {
   }
 
   release(): void {
-    const next = this.waiters.shift()
+    // Hand the slot to the next waiter only while it is still within the bound:
+    // a lowered bound drains held slots before it admits again.
+    const next = this.max === 0 || this.inFlight <= this.max ? this.waiters.shift() : undefined
     if (next) {
-      clearTimeout(next.timer)
       next.resolve()
       return
     }
@@ -107,9 +139,13 @@ class HostSemaphore {
       max_acquire_deadline_ms: this.maxAcquireDeadlineMs,
       acquires: this.acquires,
       timeouts: this.timeouts,
+      probes_in_flight: hostProbes.inFlight,
+      probes_started: hostProbes.started,
     }
   }
 }
+
+const hostProbes = { inFlight: 0, started: 0 }
 
 /**
  * One saturation refusal, worded so the existing prose signature survives.
@@ -151,68 +187,217 @@ export interface HostExecutorSnapshot {
   max_acquire_deadline_ms: number
   acquires: number
   timeouts: number
+  /** Health probes running outside the slots above; see `SpawnOpts.probe`. */
+  probes_in_flight: number
+  probes_started: number
 }
 
 /** Shared by the scoped-host executor, whose refusal is the same condition. */
 export { saturated as executorSaturatedError }
 
-function readEnvInt(name: string, fallback: number): number {
-  const raw = process.env[name]
-  if (!raw) return fallback
-  const n = parseInt(raw, 10)
-  return Number.isFinite(n) && n > 0 ? n : fallback
+let processSemaphore: HostSemaphore | undefined
+
+/**
+ * This process's one host semaphore, built from the environment on first use.
+ * Not at import: config.ts reaches this module through an import cycle, so its
+ * limits are not yet initialized while this module loads.
+ */
+function hostSemaphore(): HostSemaphore {
+  return processSemaphore ??= new HostSemaphore(hostLimitsFromEnv(process.env))
 }
 
-const hostSemaphore = new HostSemaphore(
-  readEnvInt('BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX),
-  readEnvInt('BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS),
-  readEnvInt('BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS),
-)
+/**
+ * Apply a server's host limits to this process's one host semaphore. The
+ * semaphore protects the box, so it is process-wide: the server started last
+ * sets the limits every spawn in this process sees.
+ */
+export function configureHostExecutor(limits: HostExecutorLimits): void {
+  if (processSemaphore) processSemaphore.configure(limits)
+  else processSemaphore = new HostSemaphore(limits)
+}
 
-export const hostSpawner: Spawner = async (bin, args, opts) => {
-  await hostSemaphore.acquire(opts.acquireDeadlineMs)
-  let released = false
-  let jailCleanup: (() => Promise<void> | void) | undefined
-  const release = (): void => {
-    if (released) return
-    released = true
-    hostSemaphore.release()
-    // Idempotent: release() guards on `released`, so the jail cleanup
-    // (e.g. an SBPL profile temp dir) fires exactly once whether release
-    // is triggered by the backend's finally block or the child exit/error
-    // listeners below.
-    if (jailCleanup) void Promise.resolve(jailCleanup()).catch(() => {})
+/**
+ * Wait until adopt() has moved this process, then replace it with the command. The wait reads the cgroup
+ * with shell builtins and sleeps through the default PATH: the child's PATH names the request's tools, which
+ * must not run here, before the jail, or stand in for grep and sleep.
+ */
+const CGROUP_HANDOFF = [
+  'name=$CLI_BRIDGE_OWNED_CGROUP',
+  'unset CLI_BRIDGE_OWNED_CGROUP',
+  'moved() { while IFS= read -r line; do case $line in *"$name"*) return 0;; esac; done < /proc/self/cgroup; return 1; }',
+  'until moved; do command -p sleep 0.02; done',
+  'exec "$@"',
+].join('; ')
+
+let cachedTrackMode: 'cgroup' | 'reaper' | 'group' | undefined
+
+/** Prefer a cgroup. A parent that takes in every orphan below it holds the command when mkdir is refused. */
+function trackMode(): 'cgroup' | 'reaper' | 'group' {
+  if (cachedTrackMode) return cachedTrackMode
+  if (process.platform !== 'linux') {
+    cachedTrackMode = 'group'
+    return cachedTrackMode
   }
   try {
+    const probe = createOwnedCgroup()
+    probe.remove()
+    cachedTrackMode = 'cgroup'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS' && code !== 'ENOSYS' && code !== 'ENOENT') {
+      throw error
+    }
+    cachedTrackMode = 'reaper'
+  }
+  return cachedTrackMode
+}
+
+/**
+ * One spawn's place in the host semaphore, taken before the process starts. `end` gives it back when the
+ * process is gone. A probe holds no place and is only counted.
+ */
+async function takeHostPlace(opts: SpawnOpts): Promise<{ end(): void; slot?: ExecutorSlot }> {
+  let ended = false
+  if (opts.probe) {
+    hostProbes.inFlight += 1
+    hostProbes.started += 1
+    return { end: () => { if (!ended) { ended = true; hostProbes.inFlight -= 1 } } }
+  }
+  await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
+  let held = true
+  let resuming: Promise<boolean> | null = null
+  const giveBack = (): void => { if (held) { held = false; hostSemaphore().release() } }
+  return {
+    end: () => { ended = true; giveBack() },
+    slot: {
+      park: () => { if (!resuming) giveBack() },
+      resume: (deadlineMs, signal) => {
+        if (ended) return Promise.reject(new Error('the host process has exited and holds no executor slot'))
+        if (held) return Promise.resolve(false)
+        // One wait per parked place: a second caller joins it instead of taking a second place.
+        return resuming ??= hostSemaphore().acquire(deadlineMs, signal).then(() => {
+          resuming = null
+          if (ended) {
+            hostSemaphore().release()
+            throw new Error('the host process exited while its turn waited for an executor slot')
+          }
+          held = true
+          return true
+        }, (error: unknown) => {
+          resuming = null
+          throw error
+        })
+      },
+    },
+  }
+}
+
+export const hostSpawner: Spawner = async (bin, args, opts) => {
+  const place = await takeHostPlace(opts)
+  let releaseRequested = false
+  let jailCleanup: (() => Promise<void> | void) | undefined
+  let child: ChildProcess | undefined
+  let owned: OwnedCgroup | undefined
+  let parented: ParentedCommand | undefined
+  let stopPromise: Promise<void> | null = null
+  const terminate = (): Promise<void> => {
+    if (!child && !owned) return Promise.resolve()
+    stopPromise ??= (async () => {
+      const pid = child?.pid
+      // The parent first: only it still finds a tool that called setsid.
+      await parented?.stop()
+      if (child) await killTree(child)
+      if (owned) await owned.kill()
+      const exit = child?.exitCode ?? 'none'
+      const signal = child?.signalCode ?? 'none'
+      if (pid !== undefined && process.platform !== 'win32' && processGroupExists(pid)) {
+        throw new Error(`host process group ${pid} is still alive after termination (exit=${exit} signal=${signal})`)
+      }
+      if (owned?.populated()) {
+        throw new Error(`owned cgroup ${owned.name} still has tasks after termination (exit=${exit} signal=${signal})`)
+      }
+      owned?.remove()
+      owned = undefined
+      if (pid !== undefined && process.platform === 'win32' && child?.exitCode === null && child?.signalCode === null) {
+        throw new Error(`host process ${pid} termination is unconfirmed`)
+      }
+    })().catch((error) => {
+      stopPromise = null
+      throw error
+    })
+    return stopPromise
+  }
+  const cleanup = async (): Promise<void> => {
+    await terminate()
+    place.end()
+    if (jailCleanup) await jailCleanup()
+  }
+  const release = (): void => {
+    if (releaseRequested) return
+    releaseRequested = true
+    // Abort emits an error before the process group exits. Keep the capacity
+    // slot until the owned group has stopped; retry jail cleanup separately.
+    void cleanup().catch(() => retryCleanupUntilSuccessful(cleanup))
+  }
+  try {
+    opts.signal?.throwIfAborted()
     // Wrap (bin, args) in the OS write-jail when a spec is present;
     // otherwise this is a pass-through and (bin, args, env) are unchanged.
     const jailed = await applyJail(bin, args, opts)
     jailCleanup = jailed.cleanup
+    opts.signal?.throwIfAborted()
+    const env = withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, spawnPassthroughKeys(opts, jailed)), opts.lineageEnv)
+    const nativeStore = effectiveNativeStore(opts, jailed, env)
+    // Linux tracks the command by a cgroup the bridge creates. A tool that
+    // calls setsid stays in that cgroup. When the cgroup cannot be created,
+    // the command runs below a parent that a setsid tool is reparented to.
+    // Elsewhere, the process group is the bound.
+    const mode = trackMode()
+    if (mode === 'cgroup') owned = createOwnedCgroup()
+    const command = mode === 'cgroup'
+      ? {
+          bin: '/bin/sh',
+          args: ['-c', CGROUP_HANDOFF, 'cli-bridge', jailed.bin, ...jailed.args],
+          env: { ...(env ?? process.env), CLI_BRIDGE_OWNED_CGROUP: owned!.name },
+        }
+      : mode === 'reaper'
+        ? { ...withParent(jailed.bin, jailed.args), env }
+        : { bin: jailed.bin, args: jailed.args, env }
+    const stdio = opts.stdio ?? ['ignore', 'pipe', 'pipe']
     // detached: true → child is the leader of a new process group whose
-    // pgid equals its pid. kill(-pid, sig) reaches every descendant. We
-    // do NOT call child.unref() — the bridge still owns the child for
-    // the lifetime of the chat() call.
-    const child = spawn(jailed.bin, jailed.args, {
+    // pgid equals its pid. We do NOT call child.unref() — the bridge still
+    // owns the child for the lifetime of the chat() call.
+    child = spawn(command.bin, command.args, {
       signal: opts.signal,
-      stdio: opts.stdio ?? ['ignore', 'pipe', 'pipe'],
+      stdio: mode === 'reaper' ? [...stdio, 'pipe'] : stdio,
       cwd: opts.cwd,
-      env: withLineageEnv(sanitizeHostEnv(jailed.env, opts.cwd, opts.envPassthroughKeys), opts.lineageEnv),
+      env: command.env,
       detached: true,
     })
-    // Synchronous error capture — Node fires 'error' on nextTick for spawn
-    // failures (ENOENT/EACCES) which runs BEFORE the awaiter's microtask;
-    // if a backend attaches its listener after `await`, the event already
-    // happened. Capturing here guarantees we don't lose it.
+    // Attach before any wait. A fast helper failure emits 'exit' on nextTick.
     let spawnError: Error | null = null
     child.on('error', (err) => { spawnError = err })
-    // Auto-release the semaphore on exit/error, regardless of whether
-    // the backend remembered to call release(). Idempotent double-call.
     child.once('exit', release)
     child.once('error', release)
+    if (mode === 'cgroup') {
+      if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
+      owned!.adopt(child.pid)
+    }
+    if (mode === 'reaper') {
+      if (child.pid !== undefined) parented = new ParentedCommand(child)
+      // A fast exit is the command's result, even if it arrives before the
+      // next event-loop turn.
+      await once(child, 'spawn')
+    }
     const result: SpawnResult = {
       child,
+      effectiveNativeStore: nativeStore,
+      terminate,
       release,
       spawnError: () => spawnError,
+      ...(parented ? { leftBehind: () => parented!.leftBehind() } : {}),
+      ...(place.slot ? { slot: place.slot } : {}),
+      ...(jailed.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
     }
     return result
   } catch (err) {
@@ -224,7 +409,7 @@ hostSpawner.executionEnvironment = 'host'
 
 /** Diagnostics for /metrics and /health. */
 export function hostExecutorSnapshot(): HostExecutorSnapshot {
-  return hostSemaphore.snapshot()
+  return hostSemaphore().snapshot()
 }
 
 /**
@@ -235,7 +420,24 @@ export function hostExecutorSnapshot(): HostExecutorSnapshot {
  * the executor agree on.
  */
 export function resolveHostAcquireDeadlineMs(requestedDeadlineMs?: number): number {
-  return hostSemaphore.resolveDeadline(requestedDeadlineMs)
+  return hostSemaphore().resolveDeadline(requestedDeadlineMs)
+}
+
+/**
+ * How the operator's host reaches the network: its proxy and the certificate authorities it trusts.
+ * A host behind a TLS-inspecting egress (a Tangle sandbox, a corporate proxy) needs both, or every
+ * harness it starts fails its first provider call (`SELF_SIGNED_CERT_IN_CHAIN`). An unconfined child
+ * reaches the network the way its host does; a jailed child gets only its jail's egress settings.
+ * `NODE_TLS_REJECT_UNAUTHORIZED` is not here: turning verification off is never inherited.
+ */
+export const OPERATOR_TRANSPORT_ENV_KEYS = [
+  'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'all_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+] as const
+
+/** The exact names a spawn carries past the host allowlist: the backend's own, plus the host transport when unconfined. */
+export function spawnPassthroughKeys(opts: Pick<SpawnOpts, 'envPassthroughKeys'>, command: { confined?: true }): readonly string[] {
+  return command.confined ? opts.envPassthroughKeys ?? [] : [...(opts.envPassthroughKeys ?? []), ...OPERATOR_TRANSPORT_ENV_KEYS]
 }
 
 export function sanitizeHostEnv(
@@ -285,6 +487,13 @@ export function sanitizeHostEnv(
   // operate (read/WRITE) in the bridge's own directory instead of the
   // request workspace, silently escaping every per-request cwd.
   if (cwd) out.PWD = cwd
+
+  // A bridged harness answers an API caller (a judge, a reviewer, a probe), not
+  // a person working in the bridge checkout. The host's coding-agent memory
+  // hooks would inject memory into every call and write every transcript into
+  // that checkout's memory bank: on 2026-10-06, 256 of the cli-bridge bank's
+  // 259 documents were trace-assess judge calls. The hooks honor this switch.
+  out.HINDSIGHT_DISABLE_HOOKS = '1'
 
   return out
 }
@@ -348,6 +557,9 @@ const PROXIED_ENV_KEYS = new Set([
   'BRIDGE_BEARER',
   'CLI_BRIDGE_BEARER',
   'CURSOR_API_KEY',
+  // Claude Code's tool search: `false` loads every MCP tool into each model request instead of deferring
+  // it behind ToolSearch, for a model endpoint that cannot search first.
+  'ENABLE_TOOL_SEARCH',
   'GEMINI_SYSTEM_MD',
   'GH_TOKEN',
   'GITHUB_TOKEN',

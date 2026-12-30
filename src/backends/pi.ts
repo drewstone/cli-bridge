@@ -1,61 +1,14 @@
-/**
- * Pi CLI backend — `pi --print --mode json` from @mariozechner/pi-coding-agent.
- *
- * Pi is a multi-provider coding agent (anthropic / openai / google / deepseek /
- * moonshot / zai-glm / custom-extension providers). The bridge fronts it the
- * same way it fronts opencode/kimi: spawn the CLI per-request, translate the
- * NDJSON event stream to OpenAI chat deltas.
- *
- * Model id scheme: `pi/<provider>/<model>` — callers select pi as the harness
- * and a provider+model registered in pi's settings (see `pi --list-models`).
- * Provider and model are both required so the bridge can pin the exact
- * credential-free child configuration before Pi starts.
- *
- * Auth: the bridge resolves provider auth before Pi starts and forwards model
- * traffic through a request-scoped loopback endpoint. Pi and every tool it
- * launches receive neither the daemon credential nor ambient GitHub/provider
- * variables.
- *
- * MCP: MCP support comes from the `pi-mcp-adapter` extension. A profile-less
- * request may use X-Mcp-Config/body `mcp.mcpServers`; an exact profile uses
- * `agent_profile.mcp`. The bridge writes the selected set to a unique config and
- * passes it through the adapter's `--mcp-config` flag. Concurrent Pi agents may
- * therefore share a task cwd without sharing control config. If the adapter is NOT
- * installed the request is REJECTED (`not_configured`) instead of
- * silently dropping the servers — a run whose tools never existed must
- * fail loudly, not score zero structurally. Detection: `pi-mcp-adapter`
- * in the pi agent dir's npm node_modules or `settings.json` packages
- * (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`);
- * `CLI_BRIDGE_PI_MCP_ADAPTER=0` can disable it explicitly.
- *
- * Event shapes we parse (from `pi --print --mode json`):
- *
- *   {"type":"session","id":"<uuid>",...}
- *   {"type":"agent_start"}
- *   {"type":"turn_start"}
- *   {"type":"message_update","assistantMessageEvent":{
- *      "type":"thinking_delta"|"text_delta"|"tool_call_start"|...,
- *      "delta":"...", "contentIndex":N, ... }}
- *   {"type":"message_update","assistantMessageEvent":{
- *      "type":"toolcall_start"|"toolcall_end",
- *      "partial":{"content":[{"type":"toolCall",...}]},
- *      "toolCall":{...} }}
- *   {"type":"tool_execution_start","toolCallId":"...","toolName":"...","args":{...}}
- *   {"type":"turn_end","message":{"usage":{...}}}
- *   {"type":"agent_end","messages":[...]}
- *
- * We surface text_delta as ChatDelta.content, pi tool-call lifecycle events
- * as OpenAI-shaped tool_calls, and thinking_delta as ChatDelta.reasoning, so
- * downstream consumers (SSE, retained_events, traces) keep both the visible
- * output and the model's reasoning. Reasoning deltas are coalesced — see
- * REASONING_FLUSH_CHARS / REASONING_FLUSH_MS below. thinking_start and
- * thinking_end are boundary markers and are dropped; a reasoning block ends
- * when the next non-reasoning delta arrives.
+/** Pi native JSON/RPC transport for explicit pi/<provider>/<model> routes.
+ * Provider credentials stay in a trusted proxy; agents/tools receive only a scoped loopback token.
+ * MCP requires the installed pi-mcp-adapter and exact profile/request configuration, otherwise refuse.
+ * Native text/thinking/tool/usage events retain their OpenAI and canonical event projections below.
  */
+import { configuredJailBackend, type LinuxJailBackend } from '../config.js'
 
 import { existsSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
+import { performance } from 'node:perf_hooks'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth, NativeSessionBackend } from './types.js'
 import { versionHealth } from './health.js'
@@ -65,25 +18,28 @@ import { nativeReasoningControl } from '@tangle-network/agent-interface'
 import type { SessionRecord } from '../sessions/store.js'
 import {
   buildCanonicalMcpServers,
-  assertPiOutputTokenRequest,
   materializeMcpServersForPi,
+  resolveMcpServers,
+} from './profile-mcp.js'
+import {
+  assertPiOutputTokenRequest,
   profileExecutionIdentity,
   provisionPiProfile,
   resolveAgentProfile,
-  resolveMcpServers,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
-import { contentToText } from './content.js'
+import { contentToText, toolResult } from './content.js'
 import { traceContextToChildEnv } from '../trace/ids.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import {
   registerJailArgumentRewrite,
   registerJailReadable,
+  registerJailWritable,
   resolveJailRoot,
   selectJailBackend,
 } from '../jail/index.js'
-import { readProcessLines, waitForProcessClose } from './process-lines.js'
+import { readProcessLines, waitForHarnessExit } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { addUsage, type CollectedUsage } from '../usage.js'
@@ -114,6 +70,7 @@ const REASONING_FLUSH_CHARS = 256
 const REASONING_FLUSH_MS = 250
 
 export interface PiBackendOptions {
+  jailEnv?: NodeJS.ProcessEnv
   bin: string
   timeoutMs: number
   /** Overrides the high finite request-inspection boundary for isolated Pi traffic. */
@@ -130,6 +87,25 @@ export interface PiBackendOptions {
   turnRetryBackoffMs?: number
 }
 
+/**
+ * The Linux fs-jails that keep Pi's Bash and descendants from host credentials and sibling sessions.
+ * Bubblewrap hides them behind namespaces. Landlock grants the run only its own paths and its own
+ * `/proc/<pid>` files, so the Bridge's environment and other runs' scoped tokens stay unreadable;
+ * its seccomp filter refuses Unix sockets and its TCP grants name only this run's inference port and
+ * relay. Landlock also refuses every spawn without the operator's host-egress assertion.
+ */
+const PI_ENFORCING_JAILS: ReadonlySet<string> = new Set(['bwrap', 'landlock'])
+
+export const PI_JAIL_REQUIREMENT = 'backend pi requires an enforced Linux fs-jail so Bash and descendants cannot read host '
+  + 'credentials or sibling sessions; set execution.jail.mode=fs-jail (or BRIDGE_JAIL_MODE=fs-jail) and enable '
+  + 'bubblewrap, or select BRIDGE_JAIL_BACKEND=landlock with its host prerequisites'
+
+/** The fs-jail backend that will wrap this Pi spawn, or null when none can enforce Pi's isolation. */
+export async function piEnforcingJail(choice: LinuxJailBackend): Promise<string | null> {
+  const backend = selectJailBackend(process.platform, choice)
+  return PI_ENFORCING_JAILS.has(backend.name) && await backend.isAvailable() ? backend.name : null
+}
+
 /** Parsed `pi/<provider>/<model>` selection. Incomplete ids are rejected before spawn. */
 interface PiModelSpec {
   provider?: string
@@ -138,14 +114,12 @@ interface PiModelSpec {
 
 export function parsePiModelId(model: string): PiModelSpec {
   const m = model.toLowerCase()
-  if (m === 'pi') return {}
   if (!m.startsWith('pi/')) return {}
   const rest = model.slice(3) // preserve original case for the model id
   const slash = rest.indexOf('/')
   if (slash === -1) return { model: rest }
   return { provider: rest.slice(0, slash), model: rest.slice(slash + 1) }
 }
-
 
 /**
  * Pi's MCP adapter keeps its compact proxy by default. A request profile,
@@ -362,6 +336,8 @@ export class PiBackend implements NativeSessionBackend {
   readonly name = 'pi'
   readonly defaultExecutionTimeoutMs: number
   readonly nativeModes = ['byob'] as const
+  /** A session's Pi files are in sessionRoot/cli-bridge/sha256(session id) (pi-inference-transport.ts `sessionDir`). */
+  readonly nativeStatePerSession = 'always'
   private readonly spawner: Spawner
   private readonly transportResolver: PiInferenceTransportResolver
 
@@ -380,19 +356,15 @@ export class PiBackend implements NativeSessionBackend {
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
-    // Report the same precondition chat() enforces, or health lies. On a host executor pi
-    // refuses every turn unless an enforced Linux fs-jail (bubblewrap) is available, because
-    // pi's Bash can otherwise read host credentials and sibling sessions. `pi --version`
-    // succeeds regardless, so a version probe alone reported `ready` on macOS — where the
-    // only jail is a write-only seatbelt — while every request failed with `not_configured`.
-    // Measured 2026-09-11: /health said `pi -> ready` and the first real turn returned 501.
+    // Retained Pi currently requires its Linux inference-isolation path.
     if (this.spawner.executionEnvironment === 'host') {
-      const jailBackend = selectJailBackend()
-      if (jailBackend.name !== 'bwrap' || !(await jailBackend.isAvailable())) {
+      const choice = configuredJailBackend(this.opts.jailEnv)
+      if (!(await piEnforcingJail(choice))) {
         return {
           name: this.name,
           state: 'unavailable',
-          detail: `pi needs an enforced Linux fs-jail (bubblewrap) on a host executor; this host offers ${jailBackend.name}`,
+          detail: `pi needs an enforced Linux fs-jail (bubblewrap, or selected Landlock) on a host executor; `
+            + `this host offers ${selectJailBackend(process.platform, choice).name}, unavailable or not enforcing`,
         }
       }
     }
@@ -409,6 +381,7 @@ export class PiBackend implements NativeSessionBackend {
       timeoutMs: this.opts.timeoutMs,
       spawner: this.spawner,
       transportResolver: this.transportResolver,
+      jailEnv: this.opts.jailEnv,
     }, req, session, signal)
   }
 
@@ -443,7 +416,10 @@ export class PiBackend implements NativeSessionBackend {
     const requestedInternalSessionId = req.session_id && !session?.internalId
       ? randomUUID()
       : undefined
+    // Each attempt grants its own transport directory, which its cleanup removes; a retry starts from the request's jail.
+    const requestJail = req.jailSpec
     for (let attempt = 1; ; attempt += 1) {
+      if (requestJail) req.jailSpec = { ...requestJail }
       let emitted = 0
       // A turn that never started is not a transient turn failure: a rejected spawn is a local
       // condition (a missing binary, an executor refusing the request) that repeats identically,
@@ -496,7 +472,7 @@ export class PiBackend implements NativeSessionBackend {
 
     if (this.spawner.executionEnvironment === undefined) {
       throw new BackendError(
-        'backend pi requires an executor that declares host or docker isolation; '
+        'backend pi requires an executor that declares host isolation; '
         + 'an undeclared executor cannot prove that Pi tools are separated from host credentials',
         'not_configured',
       )
@@ -507,25 +483,9 @@ export class PiBackend implements NativeSessionBackend {
         'not_configured',
       )
     }
-    if (this.spawner.executionEnvironment === 'docker') {
-      throw new BackendError(
-        'backend pi isolated inference uses a bridge-owned loopback transport that is not reachable from the '
-        + 'Docker network namespace; set PI_EXECUTOR=host rather than falling back to mounted provider credentials',
-        'not_configured',
-      )
-    }
     if (this.spawner.executionEnvironment === 'host') {
-      const jailBackend = selectJailBackend()
-      if (
-        !req.jailSpec?.readConfine
-        || jailBackend.name !== 'bwrap'
-        || !(await jailBackend.isAvailable())
-      ) {
-        throw new BackendError(
-          'backend pi requires an enforced Linux fs-jail so Bash and descendants cannot read host credentials '
-          + 'or sibling sessions; send execution.jail.mode=fs-jail and enable bubblewrap',
-          'not_configured',
-        )
+      if (!req.jailSpec?.readConfine || !(await piEnforcingJail(req.jailSpec.backend ?? configuredJailBackend(this.opts.jailEnv)))) {
+        throw new BackendError(PI_JAIL_REQUIREMENT, 'not_configured')
       }
       // Pi carries a scoped model token inside its private config. An operator's
       // global warn fallback must never downgrade this request to open host reads.
@@ -575,7 +535,7 @@ export class PiBackend implements NativeSessionBackend {
     // config flag. FAIL-LOUD, not fail-safe: if the caller
     // requested MCP tools pi can't provide, reject the request — a
     // silently tool-less run scores zero for the wrong reason.
-    const mcpSpecs = resolveMcpServers(req, session)
+    const mcpSpecs = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: false })
     const requestedMcpNames = mcpSpecs ? Object.keys(buildCanonicalMcpServers(mcpSpecs)) : []
     const mcpAdapterPath = requestedMcpNames.length > 0
       ? resolvePiMcpAdapterInstallPath()
@@ -597,30 +557,34 @@ export class PiBackend implements NativeSessionBackend {
     let provisioned: ReturnType<typeof provisionPiProfile> = null
     let inference: ProvisionedPiInferenceTransport | null = null
     let spawned: Awaited<ReturnType<Spawner>>
+    const prestartId = randomUUID()
+    const phaseDurations: string[] = []
+    let phase = 'resolve_inference'
+    let phaseStarted = performance.now()
+    const advancePhase = (next: string): void => {
+      phaseDurations.push(`${phase}:${Math.max(0, Math.round(performance.now() - phaseStarted))}`)
+      phase = next
+      phaseStarted = performance.now()
+    }
     try {
       const resolvedInference = await this.transportResolver({
         provider: spec.provider,
         model: spec.model,
-      }, signal, req.protectedModelCredential)
+      }, signal, req.protectedModelCredential, prestartId, req.subscriptionAdmission?.check)
+      req.subscriptionAdmission?.require()
+      if (req.subscriptionAdmission) Object.freeze(resolvedInference)
+      advancePhase('provision_transport')
       inference = await provisionPiInferenceTransport(
         resolvedInference,
         {
           ...(req.session_id ? { sessionId: req.session_id } : {}),
           ...(runCwd ? { projectDir: runCwd } : {}),
-          ...(modelHints === undefined
-            ? {}
-            : { modelHints }),
+          ...(modelHints === undefined ? {} : { modelHints }),
         },
       )
-      if (req.jailSpec) {
-        req.jailSpec.extraWritablePaths = [
-          ...new Set([
-            ...(req.jailSpec.extraWritablePaths ?? []),
-            inference.agentDir,
-            inference.sessionDir,
-          ]),
-        ]
-      }
+      advancePhase('session_and_mcp')
+      registerJailWritable(req.jailSpec, inference.agentDir, inference.sessionDir)
+      if (req.jailSpec) req.jailSpec.hostLoopbackPorts = [Number(new URL(inference.localBaseUrl).port)]
       args.push('--session-dir', inference.sessionDir)
       if (req.session_id) {
         ensurePiSessionFile(
@@ -634,10 +598,10 @@ export class PiBackend implements NativeSessionBackend {
         ? materializeMcpServersForPi(mcpSpecs, runCwd)
         : null
       if (mcpMounted) args.push('--mcp-config', mcpMounted.configPath)
+      advancePhase('profile')
       provisioned = provisionPiProfile(
         req,
         session,
-        runCwd,
         executionIdentity,
         {
           effectiveEndpoint: inference.requestScopedEndpoint
@@ -654,16 +618,14 @@ export class PiBackend implements NativeSessionBackend {
       // The task prompt remains the sole positional message. Profile system and
       // additive instructions retain their native, separate authority channels.
       args.push(prompt)
+      advancePhase('spawn')
       spawned = await this.spawner(this.opts.bin, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd: runCwd,
         env: {
           ...piToolProcessEnvironment(process.env, req.env ?? {}),
           PI_CODING_AGENT_DIR: inference.agentDir,
-          // Request-owned, never inherited: adding TRACEPARENT to the
-          // allowlist above would leak the bridge DAEMON's own ambient trace
-          // context into every child and mis-parent its spans. Absent caller
-          // correlation contributes no keys, so the env is unchanged.
+          // Only request-owned trace context may parent the child; daemon ambient context stays stripped.
           ...traceContextToChildEnv(req.childTrace),
           ...(provisioned?.env ?? {}),
           ...(requestedMcpNames.length > 0
@@ -681,18 +643,29 @@ export class PiBackend implements NativeSessionBackend {
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       })
     } catch (err) {
+      advancePhase('failed')
+      console.warn(
+        `[pi-prestart] id=${prestartId} outcome=failed code=${err instanceof BackendError ? err.code : 'other'} `
+        + `phases_ms=${phaseDurations.join(',')}`,
+      )
       mcpMounted?.cleanup()
       provisioned?.cleanup()
       await inference?.cleanup()
       throw err
     }
+    const earlySpawnError = spawned.spawnError?.()
+    const prestartFailure = earlySpawnError ? 'spawn_error' : !spawned.child.stdout ? 'missing_stdout' : null
+    advancePhase(prestartFailure ? 'failed' : 'started')
+    const prestartMessage = `[pi-prestart] id=${prestartId} outcome=${prestartFailure ? 'failed' : 'ok'} `
+      + `code=${prestartFailure ?? 'none'} phases_ms=${phaseDurations.join(',')}`
+    if (prestartFailure) console.warn(prestartMessage)
+    else console.info(prestartMessage)
     const child = spawned.child
     const releaseSpawner = spawned.release
     stage.started = true
 
     let spawnErrorMessage = ''
     child.on('error', (err) => { spawnErrorMessage = err.message })
-    const earlySpawnError = spawned.spawnError?.()
     if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
 
     // The durable run owns the deadline and delivers it through this signal.
@@ -711,14 +684,30 @@ export class PiBackend implements NativeSessionBackend {
       // Only the LAST turn decides, because pi auto-retries a transient failure and the
       // retry's turn_end supersedes it (`auto_retry_start`/`auto_retry_end`).
       let turnFailure: string | null = null
+      // Pi's AssistantMessage carries stopReason ('stop' | 'length' | 'toolUse' |
+      // ...); 'length' is the output-cap cut the CALLER needs to see — a
+      // repair turn that mistakes a cut for a complete reply re-runs into the
+      // same wall. piAssistantFailure reads stopReason for errors only, so
+      // length is captured here.
+      let lengthStop = false
       const usageCost: PiUsageCost = {
         receipts: 0,
         total: 0,
         complete: true,
       }
+      // Summary calls Pi reports without a receipt of their own: one whose usage is added into another's, and
+      // ones that failed, whose usage is lost.
+      let mergedSummaryCalls = 0
+      let failedSummaryCalls = 0
       let observedUsage: CollectedUsage | undefined
       const piToolCalls = new PiToolCallTracker()
       let responseIdentity: PiResponseIdentity | undefined
+      const recordReceipt = (receipt: PiUsageReceipt): ChatDelta => {
+        recordPiUsageCost(usageCost, receipt)
+        const usage = piTokenUsage(receipt)
+        observedUsage = addUsage(observedUsage, usage)
+        return { ...piResponseIdentityDelta(responseIdentity), usage }
+      }
       let reasoningBuffer = ''
       let reasoningBufferedAt = 0
       const takeReasoning = (): ChatDelta | null => {
@@ -807,13 +796,11 @@ export class PiBackend implements NativeSessionBackend {
         // calls when the outer run is cancelled.
         if (type === 'turn_end') {
           turnFailure = piAssistantFailure(ev.message)
+          lengthStop = (ev.message as { stopReason?: unknown } | undefined)?.stopReason === 'length'
           const receipts = piUsageReceiptsFromEvent(ev)
           if (receipts.length > 0) sawTurnUsage = true
           for (const receipt of receipts) {
-            recordPiUsageCost(usageCost, receipt)
-            const usage = piTokenUsage(receipt)
-            observedUsage = addUsage(observedUsage, usage)
-            yield { ...piResponseIdentityDelta(responseIdentity), usage }
+            yield recordReceipt(receipt)
           }
           continue
         }
@@ -824,11 +811,28 @@ export class PiBackend implements NativeSessionBackend {
         if (type === 'agent_end') {
           if (!sawTurnUsage) {
             for (const receipt of piUsageReceiptsFromEvent(ev)) {
-              recordPiUsageCost(usageCost, receipt)
-              const usage = piTokenUsage(receipt)
-              observedUsage = addUsage(observedUsage, usage)
-              yield { ...piResponseIdentityDelta(responseIdentity), usage }
+              yield recordReceipt(receipt)
             }
+          }
+          continue
+        }
+
+        // Pi summarises a long history with its own model calls. A summary that splits a turn takes two (history,
+        // then the turn's start) and reports one usage for both.
+        if (type === 'summarization_retry_scheduled') {
+          failedSummaryCalls += 1
+          continue
+        }
+        if (type === 'compaction_end') {
+          const result = record(ev.result)
+          if (!result) {
+            failedSummaryCalls += /turn prefix summarization/iu.test(String(ev.errorMessage)) ? 2 : 1
+            continue
+          }
+          const summary = String(result.summary)
+          for (const receipt of piUsageReceiptsFromEvent(result)) {
+            if (summary.includes('**Turn Context (split turn):**') && !summary.startsWith('No prior history.')) mergedSummaryCalls += 1
+            yield recordReceipt(receipt)
           }
           continue
         }
@@ -858,12 +862,11 @@ export class PiBackend implements NativeSessionBackend {
           continue
         }
 
-        const toolCall = piToolCalls.observe(ev, type)
-        if (toolCall) {
-          emittedToolCall = true
-          yield { ...piResponseIdentityDelta(responseIdentity), tool_calls: [toolCall] }
-          continue
-        }
+        const [toolCall, finished] = [piToolCalls.observe(ev, type), piToolCalls.finish(ev, type)]
+        emittedToolCall ||= toolCall !== null
+        if (toolCall) yield { ...piResponseIdentityDelta(responseIdentity), tool_calls: [toolCall] }
+        if (finished) yield { ...piResponseIdentityDelta(responseIdentity), tool_results: [finished] }
+        if (toolCall || finished) continue
 
         // message_start / message_end (top-level) — drop. We rely on
         // text_delta inside message_update for streaming content.
@@ -878,9 +881,11 @@ export class PiBackend implements NativeSessionBackend {
       const trailingReasoning = takeReasoning()
       if (trailingReasoning) yield trailingReasoning
 
-      const exitCode = await waitForProcessClose(child)
+      const { code: exitCode, signal: exitSignal } = await waitForHarnessExit(spawned)
       signal.removeEventListener('abort', onAbort)
       releaseSpawner()
+      // Pi's hang-up reaches the proxy through the jail's forwarder sockets a few ms after its exit.
+      for (let wait = 0; wait < 50 && inference!.traffic().inFlightRequests > 0; wait++) await delayBeforeRetry(20, signal)
 
       const inferenceTraffic = inference!.traffic()
       const observedModelRequests = inferenceTraffic.generationRequests
@@ -897,9 +902,18 @@ export class PiBackend implements NativeSessionBackend {
           },
         }
       }
-      const accountingMatched = inferenceTraffic.generationRequests === usageCost.receipts
+      // The generation/receipt identity is the accounting fact; rejected or
+      // in-flight requests are delivery facts. A FAILED request whose identity
+      // still balances (generations === receipts — a generation that fails
+      // while piping is counted, so the identity sees it on its own) is a
+      // surfaced, retryable anomaly, not a mismatch: folding it into the
+      // refusal killed eleven cells on 2026-08-23, every one with the stated
+      // identity holding exactly (#200).
+      const withoutReceipt = inferenceTraffic.generationRequests - usageCost.receipts
+      const generationIdentity = withoutReceipt >= 0 && withoutReceipt <= mergedSummaryCalls + failedSummaryCalls
+      if (withoutReceipt > mergedSummaryCalls) usageCost.complete = false
+      const accountingMatched = generationIdentity
         && inferenceTraffic.rejectedRequests === 0
-        && inferenceTraffic.failedRequests === 0
         && inferenceTraffic.inFlightRequests === 0
       const typedPreProviderFailure = [turnFailure, sawError]
         .filter((message): message is string => message !== null)
@@ -942,15 +956,25 @@ export class PiBackend implements NativeSessionBackend {
           profile_materialization: structuredClone(materialization),
         }
       }
-      if (this.spawner.executionEnvironment === 'host' && !accountingMatched && !typedPreProviderFailure) {
+      // A Pi that crashed mid-answer leaves a call without a receipt; its exit is the failure, reported below.
+      const crashed = exitCode !== 0 && !signal.aborted
+      if (this.spawner.executionEnvironment === 'host' && !accountingMatched && !typedPreProviderFailure && !crashed) {
+        // Name the condition that actually failed. The old single message
+        // claimed a usage mismatch even when its own numbers showed the
+        // identity holding, sending readers hunting for an accounting bug
+        // that was not there.
+        const cause = !generationIdentity
+          ? 'pi inference traffic did not match its recorded usage: '
+            + `${inferenceTraffic.generationRequests} generation request(s) vs `
+            + `${usageCost.receipts} Pi usage receipt(s)`
+          : inferenceTraffic.rejectedRequests > 0
+            ? `pi inference had ${inferenceTraffic.rejectedRequests} rejected request(s)`
+            : `pi inference still had ${inferenceTraffic.inFlightRequests} request(s) in flight`
         throw new BackendError(
-          'pi inference traffic did not match its recorded usage: '
-          + `${inferenceTraffic.generationRequests} generation request(s), `
-          + `${usageCost.receipts} Pi usage receipt(s), `
-          + `${inferenceTraffic.auxiliaryRequests} auxiliary request(s), `
-          + `${inferenceTraffic.rejectedRequests} rejected request(s), `
-          + `${inferenceTraffic.failedRequests} failed request(s), `
-          + `${inferenceTraffic.inFlightRequests} still in flight`,
+          `${cause} `
+          + `(${inferenceTraffic.auxiliaryRequests} auxiliary request(s), `
+          + `${inferenceTraffic.failedRequests} failed request(s) recorded on the receipt; `
+          + 'a balanced failure is surfaced for retry, not refused)',
           'upstream',
         )
       }
@@ -980,10 +1004,11 @@ export class PiBackend implements NativeSessionBackend {
       }
 
       if (exitCode !== 0) {
-        const detail = sawError ?? (stderr.render(300) || `exit ${exitCode ?? 'unknown'}`)
+        const status = exitCode ?? (exitSignal ? `signal ${exitSignal}` : 'unknown')
+        const detail = sawError ?? (stderr.render(300) || `exit ${status}`)
         const kind = piFailureKind(detail)
         throw piFailureError(
-          withPiCredentialSource(`pi exit ${exitCode ?? 'unknown'}: ${detail}`, kind, inference),
+          withPiCredentialSource(`pi exit ${status}: ${detail}`, kind, inference),
           kind,
           inference?.providerDispatchMarker,
         )
@@ -1008,7 +1033,7 @@ export class PiBackend implements NativeSessionBackend {
 
       yield {
         ...piResponseIdentityDelta(responseIdentity),
-        finish_reason: emittedToolCall ? 'tool_calls' : 'stop',
+        finish_reason: emittedToolCall ? 'tool_calls' : (lengthStop ? 'length' : 'stop'),
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
@@ -1053,6 +1078,7 @@ export interface PiUsageReceipt {
   cacheRead?: number
   cacheWrite?: number
   output?: number
+  reasoning?: number
   estimatedCost?: number
 }
 
@@ -1087,13 +1113,11 @@ export function piResponseIdentityFromEvent(
   for (const candidate of candidates) {
     if (!candidate) continue
     const responseModel = nonEmptyString(candidate.responseModel)
-    const configuredModel = nonEmptyString(candidate.model)
     if (!model && responseModel) model = responseModel
     if (!fingerprint) {
       fingerprint = nonEmptyString(candidate.system_fingerprint)
         ?? nonEmptyString(candidate.systemFingerprint)
     }
-    if (!model && fingerprint && configuredModel) model = configuredModel
     if (model && fingerprint) break
   }
   if (!model) return undefined
@@ -1107,7 +1131,7 @@ export function piResponseIdentityFromEvent(
   }
 }
 
-function mergePiResponseIdentity(
+export function mergePiResponseIdentity(
   current: PiResponseIdentity | undefined,
   next: PiResponseIdentity,
 ): PiResponseIdentity {
@@ -1142,10 +1166,11 @@ function mergePiResponseIdentity(
   }
 }
 
-function piResponseIdentityDelta(identity: PiResponseIdentity | undefined): Pick<ChatDelta, 'model' | 'system_fingerprint'> {
+export function piResponseIdentityDelta(identity: PiResponseIdentity | undefined): Pick<ChatDelta, 'model' | 'provider_models' | 'system_fingerprint'> {
   if (!identity) return {}
   return {
     model: identity.model,
+    provider_models: [identity.model],
     ...(identity.systemFingerprint ? { system_fingerprint: identity.systemFingerprint } : {}),
   }
 }
@@ -1297,12 +1322,14 @@ function piUsageFromRecord(usage: Record<string, unknown>): PiUsageReceipt | und
     usage.output ?? usage.outputTokens ?? usage.completion_tokens,
     'output',
   )
+  const reasoning = piTokenCount(usage.reasoning ?? usage.reasoningTokens ?? usage.reasoning_tokens, 'reasoning')
   if (
     nativeInput === undefined
     && openAiInput === undefined
     && cacheRead === undefined
     && cacheWrite === undefined
     && output === undefined
+    && reasoning === undefined
   ) {
     return undefined
   }
@@ -1321,6 +1348,7 @@ function piUsageFromRecord(usage: Record<string, unknown>): PiUsageReceipt | und
     ...(cacheRead !== undefined ? { cacheRead } : {}),
     ...(cacheWrite !== undefined ? { cacheWrite } : {}),
     ...(output !== undefined ? { output } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
     ...(cost !== undefined ? { estimatedCost: cost } : {}),
   }
 }
@@ -1332,6 +1360,7 @@ export function piTokenUsage(receipt: PiUsageReceipt): NonNullable<ChatDelta['us
     ...(receipt.cacheRead !== undefined ? { cache_read_input_tokens: receipt.cacheRead } : {}),
     ...(receipt.cacheWrite !== undefined ? { cache_write_input_tokens: receipt.cacheWrite } : {}),
     ...(receipt.output !== undefined ? { output_tokens: receipt.output } : {}),
+    ...(receipt.reasoning !== undefined ? { reasoning_output_tokens: receipt.reasoning } : {}),
   }
 }
 
@@ -1366,26 +1395,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-/**
- * Pi's `partial` object can carry assembled text in
- * `partial.content[N].text` — walk it for a last-resort delta when the
- * top-level `delta` field is missing on a text event.
- */
-function extractTextFromPartial(partial: unknown): string {
-  if (!partial || typeof partial !== 'object') return ''
-  const obj = partial as Record<string, unknown>
-  const content = obj.content
-  if (!Array.isArray(content)) return ''
-  let out = ''
-  for (const block of content) {
-    if (block && typeof block === 'object') {
-      const b = block as Record<string, unknown>
-      if (b.type === 'text' && typeof b.text === 'string') out += b.text
-    }
-  }
-  return out
-}
-
 type ToolCallDelta = NonNullable<ChatDelta['tool_calls']>[number]
 
 export class PiToolCallTracker {
@@ -1410,6 +1419,14 @@ export class PiToolCallTracker {
       name,
       arguments: stringifyToolArguments(args),
     }
+  }
+
+  /** A finished call's outcome (`tool_execution_end`), under the id that announced the call. */
+  finish(ev: Record<string, unknown>, eventType: string): NonNullable<ChatDelta['tool_results']>[number] | null {
+    if (normalizePiEventType(eventType) !== 'tool_execution_end') return null
+    const tool = this.pickNestedTool(ev)
+    const [id, name] = [this.pickToolCallId(ev, tool), this.pickToolName(ev, tool)]
+    return id && name ? toolResult(id, name, ev.isError === true, (ev.result as { content?: unknown } | undefined)?.content ?? ev.result) : null
   }
 
   private shouldDefer(normalized: string, args: unknown): boolean {
@@ -1527,9 +1544,8 @@ function isEmptyToolArguments(value: unknown): boolean {
 
 function stringifyToolArguments(value: unknown): string {
   if (typeof value === 'string') return value
-  if (value === undefined || value === null) return '{}'
   try {
-    return JSON.stringify(value)
+    return JSON.stringify(value ?? {})
   } catch {
     return '{}'
   }

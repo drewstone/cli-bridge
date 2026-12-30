@@ -1,0 +1,2 @@
+# An unrecognized change selects the full suite. Only the first shard runs the Git grant checks.
+test:affected * first-shard

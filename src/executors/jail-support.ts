@@ -12,18 +12,28 @@
  * Both the host and scoped-host spawners call this so the wrap logic lives
  * in exactly one place.
  */
+import { configuredJailBackend } from '../config.js'
 
 import { selectJailBackend } from '../jail/index.js'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join } from 'node:path'
+import type { EffectiveNativeStore } from '../jail/types.js'
 import type { JailBackend } from '../jail/index.js'
 import { BackendError } from '../backends/types.js'
+import { opencodeSessionDatabase } from '../backends/opencode-database.js'
 import type { SpawnOpts } from './types.js'
 
 export interface JailedCommand {
   bin: string
   args: string[]
   env: NodeJS.ProcessEnv | undefined
+  effectiveNativeStore?: EffectiveNativeStore
+  effectiveHome?: string
   /** Tear-down for backend-owned jail temp state; run once in release(). */
   cleanup?: () => Promise<void> | void
+  exitStatusCarriesSignal?: boolean
+  /** The command runs inside a jail, whose own egress settings replace the host's. */
+  confined?: true
 }
 
 const ENABLE_HINT =
@@ -36,7 +46,7 @@ export async function applyJail(
   bin: string,
   args: string[],
   opts: SpawnOpts,
-  backend: JailBackend = selectJailBackend(),
+  backend: JailBackend = selectJailBackend(process.platform, opts.jail?.backend ?? configuredJailBackend()),
 ): Promise<JailedCommand> {
   if (!opts.jail) return { bin, args, env: opts.env }
 
@@ -45,7 +55,7 @@ export async function applyJail(
     // unconfined would be a silent security downgrade, so fail closed by
     // default. Operators who knowingly accept unconfined execution can opt out
     // with BRIDGE_JAIL_FALLBACK=warn.
-    if (process.env.BRIDGE_JAIL_FALLBACK === 'warn' && !opts.jail.requireEnforcement) {
+    if (opts.jail.fallback === 'warn' && !opts.jail.requireEnforcement) {
       if (!warnedFallback) {
         warnedFallback = true
         console.warn(
@@ -69,16 +79,42 @@ export async function applyJail(
 
   // Only the executor knows that the jail will actually run. Apply backend-
   // declared path translations here, after availability is proven; the
-  // explicit warn fallback above must preserve the normal host/Docker argv.
+  // explicit warn fallback above must preserve the normal host argv.
   const rewrittenArgs = rewriteJailArguments(args, opts.jail.argumentRewrites)
   const wrap = await backend.wrap(bin, rewrittenArgs, opts.jail)
   // Merge any jail-supplied env onto the child env. The merged result
   // still flows through sanitizeHostEnv at the spawn site, so the host
   // env allowlist continues to apply.
-  const env = opts.jail.environment || wrap.env
-    ? { ...(opts.env ?? {}), ...(opts.jail.environment ?? {}), ...(wrap.env ?? {}) }
-    : opts.env
-  return { bin: wrap.bin, args: wrap.args, env, cleanup: wrap.cleanup }
+  const env = wrap.env ? { ...(opts.env ?? {}), ...wrap.env } : opts.env
+  return {
+    bin: wrap.bin, args: wrap.args, env, cleanup: wrap.cleanup, confined: true,
+    effectiveNativeStore: wrap.effectiveNativeStore, effectiveHome: wrap.effectiveHome,
+    ...(wrap.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
+  }
+}
+
+/** Called after host sanitization; jail mappings take precedence over launcher environment. */
+export function effectiveNativeStore(opts: SpawnOpts, command: JailedCommand, env: NodeJS.ProcessEnv | undefined): EffectiveNativeStore | undefined {
+  if (opts.nativeStore === 'opencode') {
+    const database = env?.OPENCODE_DB
+    if (!command.effectiveHome || !opts.sessionId || !database || !isAbsolute(database)) return undefined
+    const home = realpathSync(command.effectiveHome)
+    if (database !== opencodeSessionDatabase(home, opts.sessionId)) return undefined
+    return { harness: 'opencode', root: dirname(database), basis: 'host-jail', database: basename(database) }
+  }
+  if (opts.nativeStore === 'claude-code') {
+    const home = command.effectiveHome ?? env?.HOME
+    const canonical = home && join(home, '.claude')
+    const root = env?.CLAUDE_CONFIG_DIR || canonical
+    if (command.effectiveHome && root && root === canonical) mkdirSync(root, { recursive: true, mode: 0o700 })
+    if (!root || !isAbsolute(root) || !existsSync(root)) return undefined
+    const resolved = realpathSync(root)
+    const confined = command.effectiveHome && resolved === join(realpathSync(command.effectiveHome), '.claude')
+    return { harness: 'claude-code', root: resolved, basis: confined ? 'host-jail' : 'host-environment' }
+  }
+  if (opts.nativeStore !== 'codex') return undefined
+  const root = command.effectiveNativeStore?.root ?? env?.CODEX_HOME
+  return root && isAbsolute(root) ? { harness: 'codex', root: realpathSync(root), basis: command.effectiveNativeStore?.basis ?? 'host-environment' } : undefined
 }
 
 export function rewriteJailArguments(

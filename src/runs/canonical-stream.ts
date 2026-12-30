@@ -7,9 +7,10 @@
  * the durability flag lives here, next to the only code that can set it.
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
 import type { RunReplayLog } from './replay-log.js'
-import type { CanonicalEventInput, CanonicalEventListener, RunStatus, SeqCanonicalEvent } from './types.js'
+import type { CanonicalEventInput, CanonicalEventListener, RunStatus } from './types.js'
 
 export interface CanonicalStreamHost {
   /** The run's own abort signal; only explicit cancellation raises it. */
@@ -21,8 +22,16 @@ export interface CanonicalStreamHost {
   recordFailure(error: unknown): void
   /** Replace the recorded failure; a setup failure supersedes an earlier one. */
   setFailure(error: unknown): void
-  finish(status: Exclude<RunStatus, 'running'>): void
+  finish(status: Exclude<RunStatus, 'running'>): Promise<void>
 }
+
+/**
+ * The longest the pump commits events before it lets the event loop run. A source that is behind resolves each next
+ * event at once, so without a turn the whole backlog runs as microtasks while no socket is read or written: status
+ * reads, this run's own event stream, and the provider's next frames all wait. On Tangle Sandbox (2026-12-15) a long
+ * OpenCode reasoning part kept Braid's event stream silent for 45 s and its status reads unanswered for 61 s.
+ */
+const PUMP_SLICE_MS = 20
 
 export class CanonicalRunStream {
   private durabilityFailed = false
@@ -40,14 +49,6 @@ export class CanonicalRunStream {
     return this.log.subscribeCanonical(listener)
   }
 
-  assertCursor(afterSeq: number): void {
-    this.log.assertCanonicalReplayCursor(afterSeq)
-  }
-
-  attach(afterSeq: number, readerSignal?: AbortSignal): AsyncGenerator<SeqCanonicalEvent> {
-    return this.log.attachCanonical(afterSeq, readerSignal)
-  }
-
   /** True once a commit failed and the run's outcome can no longer be proven. */
   durabilityUnknown(): boolean {
     return this.durabilityFailed
@@ -62,7 +63,12 @@ export class CanonicalRunStream {
     let terminal: 'done' | 'error' | 'cancelled' = 'done'
     let terminalEvent: CanonicalEventInput | null = null
     try {
+      let turn = performance.now()
       for await (const input of source) {
+        if (performance.now() - turn >= PUMP_SLICE_MS) {
+          await nextTurn()
+          turn = performance.now()
+        }
         if (input.event.type === 'status' && (input.event.status === 'completed' || input.event.status === 'failed')) {
           terminalEvent = input
           if (input.event.status === 'failed') terminal = 'error'
@@ -85,7 +91,7 @@ export class CanonicalRunStream {
         terminal = 'error'
         this.append({ event: { type: 'status', status: 'failed', detail: error.message } })
       }
-      this.host.finish(terminal)
+      await this.host.finish(terminal)
     } catch (error) {
       this.host.recordFailure(error)
       // Once a commit has failed, a later terminal event cannot repair the
@@ -114,12 +120,12 @@ export class CanonicalRunStream {
           }
         }
       }
-      this.host.finish(this.durabilityFailed ? 'unknown' : this.host.signal.aborted ? 'cancelled' : 'error')
+      await this.host.finish(this.durabilityFailed ? 'unknown' : this.host.signal.aborted ? 'cancelled' : 'error')
     }
   }
 
   /** Commit a claimed run whose setup failed before the source existed. */
-  failSetup(error: unknown): void {
+  async failSetup(error: unknown): Promise<void> {
     this.host.setFailure(error)
     const cancelled = this.host.signal.aborted
     try {
@@ -134,6 +140,6 @@ export class CanonicalRunStream {
       // A storage failure has no safe second persistence path; terminal state
       // still records that this run never became executable.
     }
-    this.host.finish(cancelled ? 'cancelled' : 'error')
+    await this.host.finish(cancelled ? 'cancelled' : 'error')
   }
 }

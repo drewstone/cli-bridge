@@ -24,13 +24,16 @@ import { RetainedSessionError } from './types.js'
 import { wireIdentifierSchema } from '../../runs/identifiers.js'
 import {
   isBoundedJsonValue,
+  retainedJsonProblem,
   retainedEnvSchema,
   retainedExecutionSchema,
   retainedInputPartSchema,
   retainedPublicRecordSchema,
+  retainedRuntimeAttachmentsSchema,
   RETAINED_MAX_CWD_LENGTH,
   RETAINED_MAX_JSON_ARRAY_LENGTH,
   RETAINED_MAX_TEXT_LENGTH,
+  RETAINED_MAX_TURN_MESSAGE_LENGTH,
 } from './contract.js'
 
 export {
@@ -40,6 +43,7 @@ export {
   RETAINED_MAX_JSON_MAP_ENTRIES,
   RETAINED_MAX_JSON_NODES,
   RETAINED_MAX_TEXT_LENGTH,
+  RETAINED_MAX_TURN_MESSAGE_LENGTH,
 } from './contract.js'
 
 export const RETAINED_MAX_HTTP_BODY_BYTES = 1_048_576
@@ -64,9 +68,14 @@ const createSchema = z.strictObject({
   cwd: z.string().max(RETAINED_MAX_CWD_LENGTH).optional(),
   mode: z.enum(['byob', 'hosted-safe', 'hosted-sandboxed']).optional(),
   interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
-  agent_profile: boundedJsonSchema.optional(),
+  /** Whose runner setup the session loads; absent means the Bridge's own mode. `user` needs a Bridge in that mode. */
+  host_configuration: z.enum(['isolated', 'user']).optional(),
+  agent_profile: z.unknown().superRefine((value, ctx) => {
+    const message = retainedJsonProblem(value, ['agent_profile'])
+    if (message) ctx.addIssue({ code: 'custom', message })
+  }).optional(),
   mcp: boundedJsonRecordSchema.optional(),
-  runtime_attachments: z.strictObject({ mcp: boundedJsonRecordSchema }).optional(),
+  runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),
   metadata: boundedJsonRecordSchema.optional(),
   execution: retainedExecutionSchema.optional(),
   env: retainedEnvSchema.optional(),
@@ -75,21 +84,24 @@ const createSchema = z.strictObject({
 })
 
 const turnSchema = z.strictObject({
-  message: z.string().min(1).max(RETAINED_MAX_TEXT_LENGTH).optional(),
+  message: z.string().min(1).max(RETAINED_MAX_TURN_MESSAGE_LENGTH).optional(),
   parts: z.array(retainedInputPartSchema).min(1).max(RETAINED_MAX_JSON_ARRAY_LENGTH).optional(),
   turn_id: idSchema.optional(),
   execution_id: idSchema.optional(),
   run_id: idSchema.optional(),
   provider: idSchema.optional(),
   environment_id: idSchema.optional(),
+  tool_choice: z.literal('none').optional(),
   context_transfer: contextTransferSchema.optional(),
   interactions: boundedJsonSchema.optional(),
+  /** Who answers this turn's permission prompts; absent means the session's policy. */
+  interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
   context: boundedJsonRecordSchema.optional(),
   provider_options: boundedJsonRecordSchema.optional(),
   metadata: boundedJsonRecordSchema.optional(),
   execution: retainedExecutionSchema.optional(),
   env: retainedEnvSchema.optional(),
-  runtime_attachments: z.strictObject({ mcp: boundedJsonRecordSchema }).optional(),
+  runtime_attachments: retainedRuntimeAttachmentsSchema.optional(),
 })
 
 const steerSchema = z.strictObject({
@@ -104,9 +116,18 @@ export type RetainedTurnInput = Omit<z.infer<typeof turnSchema>, 'interactions'>
 }
 
 export function parseCreate(value: unknown): RetainedCreateInput {
+  if (value && typeof value === 'object' && 'execution' in value) {
+    const execution = value.execution
+    if (execution && typeof execution === 'object' && 'netJail' in execution) {
+      throw new RetainedSessionError('execution.netJail is no longer supported', 400, 'invalid_request_error')
+    }
+  }
   const parsed = createSchema.safeParse(value)
-  if (!parsed.success)
-    throw new RetainedSessionError('invalid retained-session creation request', 400, 'invalid_request_error')
+  if (!parsed.success) {
+    const profile = parsed.error.issues.find(issue => issue.code === 'custom' && issue.path[0] === 'agent_profile')
+    const message = profile?.message ?? 'invalid retained-session creation request'
+    throw new RetainedSessionError(message, 400, 'invalid_request_error')
+  }
   if (parsed.data.id && parsed.data.session_id && parsed.data.id !== parsed.data.session_id) {
     throw new RetainedSessionError('id and session_id must match when both are supplied', 400, 'invalid_request_error')
   }
@@ -121,6 +142,12 @@ export function parseCreate(value: unknown): RetainedCreateInput {
 }
 
 export function parseTurn(value: unknown): RetainedTurnInput {
+  if (value && typeof value === 'object' && 'execution' in value) {
+    const execution = value.execution
+    if (execution && typeof execution === 'object' && 'netJail' in execution) {
+      throw new RetainedSessionError('execution.netJail is no longer supported', 400, 'invalid_request_error')
+    }
+  }
   const parsed = turnSchema.safeParse(value)
   if (!parsed.success)
     throw new RetainedSessionError('invalid retained-session turn request', 400, 'invalid_request_error')

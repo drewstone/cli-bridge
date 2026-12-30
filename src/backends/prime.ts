@@ -1,38 +1,21 @@
 /**
  * Prime Agent backend — drives prime-agent (the `@earendil-works` fork of the
- * Pi coding agent, package `@earendil-works/pi-coding-agent`) in `--mode rpc`:
- * JSONL commands on stdin, JSONL responses plus raw agent events on stdout.
+ * Pi coding agent) on H-prime's harness row: `--mode acp`, through the shared
+ * ACP client and the one live-session adapter (live-session-native.ts), for
+ * one-shot turns and retained sessions alike.
  *
  * Model id scheme: `prime/<provider>/<model>` — provider and model are both
  * required so the run binds to an explicit entry in the materialized
  * `models.json` before the CLI starts. There is no ambient default model in an
- * isolated agent dir, so a bare `prime` id has nothing to run.
+ * isolated agent dir, so a bare `prime` id has nothing to run. The model is the
+ * session's `model` config option, `[provider, model]` as JSON; reasoning
+ * effort is the row's `--thinking` flag.
  *
- * Transport choice, verified against the fork's source (v0.7.0 lineage):
- *
- *   - Every non-daemon client mode (print/json/rpc/acp) rides the fork's
- *     background daemon by default (`shouldUseDaemonClient` in main.ts). That
- *     daemon is spawned `detached` + `unref` on a shared per-uid socket
- *     (`$TMPDIR/prime-agent-<uid>/daemon.sock`), outlives the request, and
- *     would carry one session's HOME into every later session on the box.
- *   - `--mode rpc` with `PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND=1`
- *     runs the whole session in an owned worker inside this backend's own
- *     process tree (cli/owned-session-worker.ts): no daemon, and the worker
- *     self-terminates when its IPC channel to the frontend drops, so a
- *     SIGKILLed request cannot orphan it.
- *   - `--daemon-socket <per-run path>` is passed as a fail-closed backstop: if
- *     a future fork release drops the legacy frontend and reaches for a
- *     daemon anyway, that daemon binds a socket private to this run instead of
- *     the shared per-uid one, so cross-session state bleed stays impossible.
- *   - `--mode acp` has no daemon-free path in the fork
- *     (`classifyOwnedSessionWorkerInvocation` recognizes rpc/json/print only),
- *     and ACP's `session/update` stream collapses the tool/usage detail the
- *     rpc stream carries — so ACP is deliberately not used.
- *
- * The rpc stdout stream interleaves `{type:'response',...}` command replies
- * with the same AgentEvent lineage the Pi backend already parses
- * (`message_update` / `turn_end` / `agent_end` / `tool_execution_*`), so event
- * translation is shared with pi.ts rather than forked.
+ * `--daemon-socket <per-run path>` keeps any daemon prime-agent reaches private
+ * to this run instead of the shared per-uid socket, so one session's HOME never
+ * rides into another's. Usage: prime's ACP surface reports none (the row's
+ * `usage` is `session-store`), so a turn's usage is read from the run's own
+ * session files (`primeSessionUsage`).
  *
  * Isolation (fail-closed): prime-agent persists self-modification state
  * (`<agentDir>/harness/harness_state.json`) that rides every future system
@@ -52,17 +35,21 @@
  * fork's `PRIME_*` knobs pass by prefix there, and the apiKey names are
  * declared per spawn as `envPassthroughKeys`.
  *
- * Vision: images in the request ride the rpc `prompt` command's native
- * `images` field (base64 + mimeType) instead of being flattened away.
+ * Vision: images in the request ride the prompt as ACP image blocks.
  *
  * AgentProfile coverage is the SHARED prime agent-dir lowering in
  * `@tangle-network/agent-profile-materialize` — the same implementation
  * sdk-provider-prime runs in-sandbox, so the two executors driving this fork
  * cannot disagree about what it can honor. It accepts prompt replace/append,
  * instructions, inline skills and subagents, and refuses every other dimension
- * loudly with the fork evidence. This file keeps only what is genuinely
- * transport-specific: the rpc argv/stream contract, host-process isolation
- * (HOME + XDG + per-run daemon socket), and operator credential handling.
+ * loudly with the fork evidence. MCP is the one exception lowered here: the
+ * shared reader still refuses it with the TypeScript fork's (0.7) evidence,
+ * while prime-agent 0.10 (the Rust build) mounts a settings.json `mcpServers`
+ * entry in its REPL as `mcp.call_tool(server, tool, args)` (measured on
+ * 0.10.3), so this backend writes the request's servers there. This file keeps
+ * only what is genuinely transport-specific: the argv,
+ * host-process isolation (HOME + XDG + per-run daemon socket), MCP settings,
+ * and operator credential handling.
  *
  * Known fork defect this backend defends against: a spontaneously crashed
  * IPython kernel is never re-provisioned headlessly. Every later `ipython`
@@ -71,11 +58,13 @@
  * caller's whole `execution.timeoutMs` against a permanently broken tool.
  */
 
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import type { AgentProfile } from '@tangle-network/agent-interface'
+import { join, resolve } from 'node:path'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
 import {
   assertPrimeModelAgreement,
   matchPrimeKernelDeadMarker,
@@ -83,7 +72,6 @@ import {
   parsePrimeModelsJson,
   PRIME_HARNESS_STATE_ENV_DENYLIST,
   PRIME_KERNEL_ENV_PASSTHROUGH,
-  PRIME_MCP_UNSUPPORTED_REASON,
   primeAgentDirEnv,
   primeProfileNeedsAgentDir,
   primeApiKeyEnvNames,
@@ -95,7 +83,10 @@ import {
   readPrimeProfileControls,
   writePrimeAgentFile,
 } from '@tangle-network/agent-profile-materialize'
-import type { Backend, BackendHealth, ChatDelta, ChatMessage, ChatRequest } from './types.js'
+import type { AgentEnvironmentCapabilities, AgentProfile } from '@tangle-network/agent-interface'
+import type {
+  BackendHealth, ChatDelta, ChatMessage, ChatRequest, McpServerSpec, NativeSession, NativeSessionBackend,
+} from './types.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
 import { versionHealth } from './health.js'
 import { assertModeSupported } from '../modes.js'
@@ -103,26 +94,24 @@ import type { SessionRecord } from '../sessions/store.js'
 import {
   assertProfileRequestAuthority,
   resolveAgentProfile,
-  resolveMcpServers,
-  resolvePromptMessages,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
+import {
+  resolveMcpServers,
+} from './profile-mcp.js'
+import {
+  resolvePromptMessages,
+} from './profile-prompt.js'
 import { contentToText, extractImageAttachments } from './content.js'
 import { scopedHostSpawner } from '../executors/scoped-host.js'
+import { OPERATOR_TRANSPORT_ENV_KEYS } from '../executors/host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
-import { readProcessLines, waitForProcessClose } from './process-lines.js'
-import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { openNativeSession, type AcpUsage, type LiveNativeSession } from './live-session-native.js'
+import { liveChat, rowLaunch } from './wire-backend.js'
 import { terminateSpawned } from '../executors/process-tree.js'
-import { registerJailReadable } from '../jail/index.js'
-import {
-  piAssistantFailure,
-  piFailureKind,
-  PiToolCallTracker,
-  piTokenUsage,
-  piUsageReceiptsFromEvent,
-  recordPiUsageCost,
-  type PiUsageCost,
-} from './pi.js'
+import { registerJailReadable, registerJailWritable } from '../jail/index.js'
+import { hostRequestJail } from '../jail/host-request.js'
+import { piUsageReceiptsFromEvent } from './pi.js'
 
 export interface PrimeBackendOptions {
   bin: string
@@ -140,6 +129,8 @@ export interface PrimeBackendOptions {
   persistentAgentDir?: string
   /** Subprocess spawner. Defaults to the scoped host spawner. */
   spawner?: Spawner
+  /** The operator's jail settings; a retained session resolves its own jail from them, as the chat route does. */
+  jailEnv?: NodeJS.ProcessEnv
 }
 
 /** Parsed `prime/<provider>/<model>` selection. Incomplete ids are rejected before spawn. */
@@ -184,6 +175,8 @@ const PRIME_INHERITED_ENV_KEYS: readonly string[] = [
   'NVM_DIR',
   'PNPM_HOME',
   ...PRIME_KERNEL_ENV_PASSTHROUGH,
+  // The host's route to the network: kept for an unconfined child, dropped by the host spawner for a jailed one.
+  ...OPERATOR_TRANSPORT_ENV_KEYS,
 ]
 
 export function primeProcessEnvironment(
@@ -223,6 +216,146 @@ export function primeApiKeyEnv(
     if (typeof value === 'string' && value.length > 0) out[name] = value
   }
   return out
+}
+
+/** The env-shaped `apiKey` name a models.json provider declares as its
+ *  credential source, undefined when the provider is absent or uses a literal
+ *  or command form. Same env-shape predicate as the materialize package's
+ *  `primeApiKeyEnvNames`, scoped to one provider so an unrelated provider's
+ *  missing key never blocks a run. */
+export function primeProviderApiKeyEnvName(
+  modelsConfig: Record<string, unknown>,
+  provider: string,
+): string | undefined {
+  const providers = (modelsConfig as { providers?: Record<string, unknown> }).providers
+  const block = providers?.[provider]
+  if (!block || typeof block !== 'object') return undefined
+  const apiKey = (block as { apiKey?: unknown }).apiKey
+  return typeof apiKey === 'string' && /^[A-Z_][A-Z0-9_]*$/.test(apiKey) ? apiKey : undefined
+}
+
+/** Fail closed on a run whose provider names an apiKey env var the bridge
+ *  environment does not set. Prime resolves apiKey env-var first and LITERAL
+ *  second, so the unset name would silently fly as the credential string —
+ *  the provider answers `401 … Your api key: ****_KEY is invalid` and the
+ *  operator learns about a bridge-env gap from a confused upstream error
+ *  instead of a config error that names it. */
+export function assertPrimeProviderApiKeyForwarded(
+  modelsConfig: Record<string, unknown>,
+  provider: string,
+  env: NodeJS.ProcessEnv,
+  source: string,
+): void {
+  const name = primeProviderApiKeyEnvName(modelsConfig, provider)
+  if (name === undefined) return
+  const value = env[name]
+  if (typeof value === 'string' && value.length > 0) return
+  throw new BackendError(
+    `models.json (${source}) provider '${provider}' names apiKey env var ${name}, but it is not set in the `
+      + 'bridge environment; prime would send the variable NAME as the literal credential. '
+      + `Set ${name} for the bridge process or rotate the models.json entry.`,
+    'not_configured',
+  )
+}
+
+/**
+ * The request's MCP servers in the `mcpServers` schema of prime-agent 0.10's
+ * `<agentDir>/settings.json`, the file `prime-agent mcp add` writes and its
+ * Python runtime mounts as `mcp.call_tool(server, tool, args)` in the REPL
+ * (prime-agent-runtime rlm/mcp.py): stdio `{type, command, args, env}`, whose
+ * env values must be `{env: NAME}` references into the agent's own
+ * environment, and streamable HTTP `{type: 'http', url, headers}`. A stdio env
+ * value therefore rides the prime process env under the generated name its
+ * reference points at. Null when nothing is requested.
+ */
+export function primeMcpSettings(
+  specs: Record<string, McpServerSpec> | null,
+): { servers: Record<string, Record<string, unknown>>; env: Record<string, string> } | null {
+  if (!specs) return null
+  const servers: Record<string, Record<string, unknown>> = {}
+  const env: Record<string, string> = {}
+  const refuse = (name: string, reason: string): never => {
+    throw new BackendError(`backend prime cannot mount MCP server ${JSON.stringify(name)}: ${reason}`, 'not_configured')
+  }
+  for (const [name, spec] of Object.entries(specs)) {
+    if (spec.enabled === false) continue
+    if (spec.timeout !== undefined) refuse(name, 'prime-agent 0.10 reads no per-server tool-call timeout')
+    if (spec.type === 'sse') refuse(name, 'prime-agent 0.10 mounts stdio and streamable-HTTP MCP servers only')
+    if (spec.type === 'http' || (spec.type === undefined && !spec.command && spec.url)) {
+      if (!spec.url) refuse(name, 'an HTTP server needs a url')
+      servers[name] = {
+        type: 'http',
+        url: spec.url,
+        ...(spec.headers && Object.keys(spec.headers).length > 0 ? { headers: spec.headers } : {}),
+      }
+      continue
+    }
+    if (!spec.command) refuse(name, 'a stdio server needs a command')
+    const references: Record<string, { env: string }> = {}
+    for (const [key, value] of Object.entries(spec.env ?? {})) {
+      // prime resolves each reference from its own environment, which carries no empty value.
+      if (value === '') refuse(name, `env ${JSON.stringify(key)} is empty, and prime-agent 0.10 reads MCP env only by reference`)
+      const source = `CLI_BRIDGE_PRIME_MCP_ENV_${Object.keys(env).length}`
+      env[source] = value
+      references[key] = { env: source }
+    }
+    servers[name] = {
+      type: 'stdio',
+      command: spec.command,
+      ...(spec.args && spec.args.length > 0 ? { args: spec.args } : {}),
+      ...(Object.keys(references).length > 0 ? { env: references } : {}),
+    }
+  }
+  return Object.keys(servers).length > 0 ? { servers, env } : null
+}
+
+/**
+ * Put exactly `servers` (none when null) in the agent dir's settings.json,
+ * keeping every other setting prime itself wrote there. Atomic and owner-only,
+ * like models.json: prime reads the file at startup, and a header may carry a
+ * credential.
+ */
+export function writePrimeMcpSettings(agentDir: string, servers: Record<string, unknown> | null): void {
+  const path = join(agentDir, 'settings.json')
+  if (!existsSync(path) && !servers) return
+  const settings: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error(`${path} is not a JSON object`)
+  const { mcpServers: previous, ...rest } = settings as Record<string, unknown>
+  if (!servers && previous === undefined) return
+  writePrimeAgentFile(path, `${JSON.stringify(servers ? { ...rest, mcpServers: servers } : rest, null, 2)}\n`)
+}
+
+/**
+ * What a retained prime session proves. prime asks no permission and offers no
+ * other interaction (its tools run unconditionally), so it declares none, and
+ * a turn that requests one is refused at admission.
+ */
+export function primeNativeCapabilities(): AgentEnvironmentCapabilities {
+  return {
+    profile: {
+      namedProfiles: false,
+      systemPrompt: { replace: true, append: true },
+      instructions: true,
+      tools: false,
+      permissions: false,
+      mcp: true,
+      subagents: true,
+      resources: { files: false, instructions: true, tools: false, skills: true, agents: false, commands: false },
+      hooks: false,
+      modes: false,
+      runtimeUpdate: false,
+      validation: true,
+    },
+    streaming: { live: true, replay: true, detach: true, turnIdempotency: true },
+    retainedControl: { exactRunIdentity: true, resultIdentity: true, eventIdentity: true, cancellationIdempotency: true },
+    nativeContinuation: { atomicBoundary: true, requestIdempotency: true, admissionControl: true },
+    sessions: { continue: true, list: true, messages: true },
+    workspace: { read: true, write: true, exec: true, git: true, upload: false, download: false },
+    branching: { checkpoint: false, fork: false },
+    placement: true,
+    usage: true,
+    confidential: false,
+  }
 }
 
 /**
@@ -278,6 +411,23 @@ function translatePrimeProfileError<T>(run: () => T): T {
   }
 }
 
+/** One prime run, prepared and not yet started (see `PrimeBackend.prepareRun`). */
+interface PreparedPrimeRun {
+  provider: string
+  model: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  envPassthroughKeys: string[]
+  runCwd: string | undefined
+  home: ProvisionedPrimeHome
+}
+
+/** Bound on every ACP request except a prompt (initialize, session/new, session/load, cancel). */
+const PRIME_REQUEST_TIMEOUT_CAP_MS = 30_000
+
+const PRIME_ROW = HARNESS_ROWS.prime
+const PRIME_LAUNCH = rowLaunch(PRIME_ROW, 'acp')
+
 interface ProvisionedPrimeHome {
   home: string
   agentDir: string
@@ -292,9 +442,10 @@ interface ProvisionedPrimeHome {
   cleanup: () => void
 }
 
-export class PrimeBackend implements Backend {
+export class PrimeBackend implements NativeSessionBackend {
   readonly name = 'prime'
   readonly defaultExecutionTimeoutMs: number
+  readonly nativeModes = ['byob'] as const
   private readonly spawner: Spawner
 
   constructor(private readonly opts: PrimeBackendOptions) {
@@ -325,11 +476,103 @@ export class PrimeBackend implements Backend {
     return versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
   }
 
+  nativeCapabilities(): AgentEnvironmentCapabilities {
+    return primeNativeCapabilities()
+  }
+
+  /**
+   * One retained `prime-agent --mode acp` per session (H-prime's row), launched exactly like a one-shot turn:
+   * the same isolated HOME and agent dir, models.json, MCP settings, profile flags and env allowlist.
+   */
+  async startNativeSession(
+    req: ChatRequest,
+    session: SessionRecord | null,
+    signal?: AbortSignal,
+  ): Promise<NativeSession> {
+    // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
+    req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
+    return (await this.open(req, session, resolvePromptMessages(req, session, this.name), signal)).session
+  }
+
   async *chat(
     req: ChatRequest,
     session: SessionRecord | null,
     signal: AbortSignal,
   ): AsyncIterable<ChatDelta> {
+    const promptMessages = resolvePromptMessages(req, session, this.name)
+    const promptText = buildPromptText(promptMessages)
+    if (!promptText) {
+      throw new BackendError('backend prime received no prompt text', 'parse_error')
+    }
+    const native = await this.open(req, session, promptMessages, signal)
+    const images = this.imageFiles(req, native.promptDir)
+    yield* liveChat(native.session, promptText, signal, this.name, PRIME_LAUNCH.kind, {
+      options: { images },
+      // A crashed IPython kernel is never re-provisioned headlessly, so every later `ipython` call fails with a
+      // known marker: the session is unrecoverable rather than retryable. The model's own text is not scanned,
+      // so an answer that quotes a marker cannot fail the run.
+      inspect: (event) => {
+        if (event.kind === 'text' || event.kind === 'reasoning') return
+        const marker = matchPrimeKernelDeadMarker(JSON.stringify(event))
+        if (marker !== undefined) {
+          throw new BackendError(
+            `prime IPython kernel died (${JSON.stringify(marker)}) and prime-agent never `
+            + 're-provisions it headlessly; this session is unrecoverable — start a new one',
+            'upstream',
+          )
+        }
+      },
+    })
+  }
+
+  /** The request's images as files in the run's prompt dir, which the jail exposes readable. */
+  private imageFiles(req: ChatRequest, promptDir: string): Array<{ path: string; mediaType: string }> {
+    return extractImageAttachments(req.messages).map((image, index) => {
+      const path = join(promptDir, `image-${index}`)
+      writeFileSync(path, image.data, { mode: 0o600 })
+      return { path, mediaType: image.mediaType }
+    })
+  }
+
+  /** Start prime on its ACP wire and open (or load) the session; the run's HOME is released when it closes. */
+  private async open(
+    req: ChatRequest,
+    session: SessionRecord | null,
+    promptMessages: ChatMessage[],
+    signal?: AbortSignal,
+  ): Promise<{ session: LiveNativeSession; promptDir: string }> {
+    this.assertRunnable(req)
+    const prepared = this.prepareRun(req, session, promptMessages)
+    const spawned = await this.spawnRun(req, prepared, signal)
+    const spawnError = spawned.spawnError?.()
+    if (spawnError) {
+      await terminateSpawned(spawned)
+      spawned.release()
+      prepared.home.cleanup()
+      throw new BackendError(`prime spawn failed: ${spawnError.message}`, 'upstream', spawnError)
+    }
+    const home = prepared.home
+    const live = await openNativeSession(PRIME_LAUNCH, spawned, {
+      name: this.name,
+      capabilities: primeNativeCapabilities(),
+      cwd: prepared.runCwd ?? process.cwd(),
+      // MCP servers ride the agent dir's settings.json (prepareRun), where prime-agent mounts them in its REPL.
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      setup: { config: [{ id: 'model', value: JSON.stringify([prepared.provider, prepared.model]) }] },
+      usageSource: () => primeSessionUsage(home),
+      requestTimeoutMs: this.defaultExecutionTimeoutMs > 0
+        ? Math.min(this.defaultExecutionTimeoutMs, PRIME_REQUEST_TIMEOUT_CAP_MS)
+        : PRIME_REQUEST_TIMEOUT_CAP_MS,
+      cleanup: async () => {
+        await shutdownPrimeDaemon(this.opts.bin, home.daemonSocketPath, prepared.env)
+        home.cleanup()
+      },
+    }, signal)
+    return { session: live, promptDir: home.promptDir }
+  }
+
+  private assertRunnable(req: ChatRequest): void {
     assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
       'prime-agent has native tools (ipython/bash/files); hosted-safe requires a verified tool-disable path')
 
@@ -339,7 +582,15 @@ export class PrimeBackend implements Backend {
         'not_configured',
       )
     }
+  }
 
+  /**
+   * Everything a prime run needs before its process starts: the model binding,
+   * the profile and MCP lowering into the run's own agent dir, the argv and the
+   * child env. Shared by one-shot turns and retained sessions so the two cannot
+   * launch prime differently. The returned HOME is the caller's to clean up.
+   */
+  private prepareRun(req: ChatRequest, session: SessionRecord | null, promptMessages: ChatMessage[]): PreparedPrimeRun {
     const spec = parsePrimeModelId(req.model)
     if (!spec.provider || !spec.model) {
       throw new BackendError(
@@ -349,16 +600,17 @@ export class PrimeBackend implements Backend {
       )
     }
 
-    // FAIL-LOUD on MCP, whether it arrives request-scoped or as
-    // agent_profile.mcp (resolveMcpServers merges both; entries with
-    // enabled:false are OFF, not requested). The fork evidence is the shared
-    // refusal reason, so this backend and the in-sandbox adapter cite the same
-    // facts and a fork change moves one string.
-    const mcpSpecs = resolveMcpServers(req, session)
-    if (mcpSpecs && Object.keys(mcpSpecs).length > 0) {
+    // MCP servers, request-scoped or agent_profile.mcp (resolveMcpServers
+    // merges both; entries with enabled:false are OFF), become the run's own
+    // `<agentDir>/settings.json` mcpServers: prime-agent 0.10 mounts them in
+    // its Python REPL as `mcp.call_tool(server, tool, args)`.
+    const mcpSpecs = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: false })
+    const mcp = primeMcpSettings(mcpSpecs)
+    if (mcp && this.opts.persistentAgentDir) {
       throw new BackendError(
-        `backend prime cannot mount MCP servers (requested: ${Object.keys(mcpSpecs).join(', ')}): `
-        + PRIME_MCP_UNSUPPORTED_REASON,
+        `backend prime cannot mount MCP servers (requested: ${Object.keys(mcp.servers).join(', ')}) into `
+        + 'PRIME_PERSISTENT_AGENT_DIR: they live in the agent dir\'s settings.json, which is operator-owned; '
+        + 'drop the persistent dir or the MCP servers',
         'not_configured',
       )
     }
@@ -368,7 +620,10 @@ export class PrimeBackend implements Backend {
     if (profile) {
       assertProfileRequestAuthority(req, session)
       assertPrimeProfileBinding(profile, { provider: spec.provider, model: spec.model })
-      profileControls = translatePrimeProfileError(() => readPrimeProfileControls(profile))
+      // The Bridge lowers agent_profile.mcp itself (above); the shared reader
+      // still refuses it with the 0.7 fork's evidence, so it reads the rest.
+      const { mcp: _loweredByBridge, ...forkProfile } = profile
+      profileControls = translatePrimeProfileError(() => readPrimeProfileControls(forkProfile as AgentProfile))
       // Prompts and skills are bound by flag, so they land in this run's own
       // prompt dir and are safe against any agent dir. Instructions and the
       // subagent roster are located BY the agent dir and have no flag, so they
@@ -382,25 +637,28 @@ export class PrimeBackend implements Backend {
         )
       }
     }
-    const promptMessages = resolvePromptMessages(req, session, this.name)
-    const promptText = buildPromptText(promptMessages)
-    if (!promptText) {
-      throw new BackendError('backend prime received no prompt text', 'parse_error')
-    }
-    const images = extractImageAttachments(req.messages).map((image) => ({
-      type: 'image' as const,
-      data: image.data.toString('base64'),
-      mimeType: image.mediaType,
-    }))
-
-    const args: string[] = ['--mode', 'rpc', '--provider', spec.provider, '--model', spec.model]
+    // The model is the session's `model` config option (`open`); the row's launch carries no model flag.
+    const args: string[] = [...PRIME_LAUNCH.args]
     const requestedReasoningEffort = resolveRequestedReasoningEffort(req, session)
     const thinking = translatePrimeProfileError(() =>
       primeThinkingLevel(requestedReasoningEffort),
     )
     if (thinking) args.push('--thinking', thinking)
 
-    const home = this.provisionHome(req.session_id)
+    const home = this.provisionHome(req.session_id, spec.provider)
+    try {
+      // A session's agent dir outlives its turns, so every run rewrites the
+      // MCP set, an empty one included: a server an earlier turn mounted must
+      // not stay mounted for a turn that no longer asks for it.
+      if (!this.opts.persistentAgentDir) writePrimeMcpSettings(home.agentDir, mcp?.servers ?? null)
+    } catch (err) {
+      home.cleanup()
+      throw new BackendError(
+        `prime could not write its MCP settings: ${err instanceof Error ? err.message : String(err)}`,
+        'upstream',
+        err,
+      )
+    }
     // The shared lowering writes the profile's prompt files and skills into
     // this run's prompt dir, its instructions and subagent roster into the
     // agent dir, and returns the flags that bind them. The prune runs even when
@@ -455,309 +713,76 @@ export class PrimeBackend implements Backend {
       }
       args.push('--append-system-prompt', appendPath)
     }
-    if (req.session_id) {
-      args.push('--session-dir', home.sessionArtifactDir)
-      // The artifact dir is exclusive to this bridge session, so `--continue`
-      // deterministically resumes its single most-recent session. The fork
-      // dropped upstream Pi's `--session <id>` flag; resume-by-dir replaces it.
-      if (session?.internalId) args.push('--continue')
-    } else {
-      args.push('--no-session')
-    }
+    // The session dir is the run's own (per bridge session, or ephemeral), so the session files the usage
+    // reader sums are this session's alone; a continued session is loaded by its id over ACP.
+    args.push('--session-dir', home.sessionArtifactDir)
     args.push('--daemon-socket', home.daemonSocketPath)
 
     const runCwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
-    if (req.jailSpec) {
-      // The socket dir lives under the HOST tmpdir, which every jail mode
-      // hides: write-jail binds the host root read-only and fs-jail replaces
-      // /tmp with an empty tmpfs. The fork's daemon supervisor takes a lockfile
-      // beside the socket before it listens, so an unexposed dir dies as
-      // "Prime Agent daemon exited during startup" with EACCES/ENOENT on
-      // `<socket>.lock` in the daemon log (reproduced against fork be9e2fa0).
-      // The prompt dir carries --append-system-prompt and profile files; an
-      // fs-jail that cannot see the path makes the fork take it as literal
-      // prompt text (resource-loader.ts resolves a path only when it exists).
-      req.jailSpec.extraWritablePaths = [
-        ...new Set([
-          ...(req.jailSpec.extraWritablePaths ?? []),
-          home.home,
-          home.sessionArtifactDir,
-          home.socketDir,
-        ]),
-      ]
-      registerJailReadable(req.jailSpec, home.promptDir)
-    }
+    // The socket dir lives under the HOST tmpdir, which every jail mode
+    // hides: write-jail binds the host root read-only and fs-jail replaces
+    // /tmp with an empty tmpfs. The fork's daemon supervisor takes a lockfile
+    // beside the socket before it listens, so an unexposed dir dies as
+    // "Prime Agent daemon exited during startup" with EACCES/ENOENT on
+    // `<socket>.lock` in the daemon log (reproduced against fork be9e2fa0).
+    // The prompt dir carries --append-system-prompt and profile files; an
+    // fs-jail that cannot see the path makes the fork take it as literal
+    // prompt text (resource-loader.ts resolves a path only when it exists).
+    //
+    // The request cwd is where the caller asked the agent to RUN; a jail
+    // confines it, it must not silently revoke it. An fs-jail without the
+    // cwd registered cannot even read the working directory — a
+    // file-delivered trajectory (traces' prime engine passes cwd with
+    // trajectory.otlp.jsonl inside) would vanish for the agent.
+    registerJailWritable(req.jailSpec, home.home, home.sessionArtifactDir, home.socketDir, runCwd ?? '')
+    registerJailReadable(req.jailSpec, home.promptDir)
 
-    let spawned: Awaited<ReturnType<Spawner>>
+    const requestEnv = {
+      HOME: home.home,
+      XDG_DATA_HOME: join(home.home, '.local', 'share'),
+      XDG_CONFIG_HOME: join(home.home, '.config'),
+      XDG_CACHE_HOME: join(home.home, '.cache'),
+      ...primeAgentDirEnv(home.agentDir),
+      ...home.apiKeyEnv,
+      ...(mcp?.env ?? {}),
+    }
+    return {
+      provider: spec.provider,
+      model: spec.model,
+      args,
+      env: primeProcessEnvironment(process.env, requestEnv),
+      // The host executors re-filter the child env through their own
+      // allowlist; the apiKey names a models.json picks are arbitrary
+      // (DEEPSEEK_API_KEY, TANGLE_ROUTER_KEY, ...), so they are declared
+      // by exact name or the fork resolves the bare name as the literal key.
+      // The MCP env references are declared the same way.
+      envPassthroughKeys: [...Object.keys(home.apiKeyEnv), ...Object.keys(mcp?.env ?? {})],
+      runCwd,
+      home,
+    }
+  }
+
+  /** Start the run's prime process; a spawn that throws releases the run's HOME. */
+  private async spawnRun(
+    req: ChatRequest,
+    prepared: PreparedPrimeRun,
+    signal?: AbortSignal,
+  ): Promise<Awaited<ReturnType<Spawner>>> {
     try {
-      spawned = await this.spawner(this.opts.bin, args, {
+      return await this.spawner(this.opts.bin, prepared.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
-        cwd: runCwd,
-        env: primeProcessEnvironment(process.env, {
-          HOME: home.home,
-          XDG_DATA_HOME: join(home.home, '.local', 'share'),
-          XDG_CONFIG_HOME: join(home.home, '.config'),
-          XDG_CACHE_HOME: join(home.home, '.cache'),
-          ...primeAgentDirEnv(home.agentDir),
-          PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND: '1',
-          ...home.apiKeyEnv,
-        }),
-        // The host executors re-filter the child env through their own
-        // allowlist; the apiKey names a models.json picks are arbitrary
-        // (DEEPSEEK_API_KEY, TANGLE_ROUTER_KEY, ...), so they are declared
-        // by exact name or the fork resolves the bare name as the literal key.
-        envPassthroughKeys: Object.keys(home.apiKeyEnv),
+        cwd: prepared.runCwd,
+        env: prepared.env,
+        envPassthroughKeys: prepared.envPassthroughKeys,
+        ...(signal ? { signal } : {}),
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
         ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
         ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
       })
     } catch (err) {
-      home.cleanup()
+      prepared.home.cleanup()
       throw err
-    }
-    const child = spawned.child
-    const releaseSpawner = spawned.release
-
-    let spawnErrorMessage = ''
-    child.on('error', (err) => { spawnErrorMessage = err.message })
-    const earlySpawnError = spawned.spawnError?.()
-    if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
-
-    const onAbort = (): void => { void terminateSpawned(spawned) }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      if (!child.stdin || !child.stdout) {
-        throw new BackendError('prime subprocess is missing stdio pipes', 'upstream')
-      }
-      // One shot over the rpc channel: state (for the session id), the prompt,
-      // then EOF — stdin end is the fork's own idle-then-exit signal, so the
-      // worker terminates itself after the turn settles.
-      child.stdin.write(`${JSON.stringify({ id: 'bridge-get-state', type: 'get_state' })}\n`)
-      child.stdin.write(`${JSON.stringify({
-        id: 'bridge-prompt',
-        type: 'prompt',
-        message: promptText,
-        ...(images.length > 0 ? { images } : {}),
-      })}\n`)
-      child.stdin.end()
-
-      let internalSessionId: string | undefined
-      const stderr = new BoundedDiagnosticBuffer()
-      let emittedContent = false
-      let emittedToolCall = false
-      let sawError: string | null = null
-      let promptFailure: string | null = null
-      let sawTurnUsage = false
-      // Only the LAST turn decides: the fork auto-retries transient provider
-      // failures and the retry's turn_end supersedes the failed one.
-      let turnFailure: string | null = null
-      let kernelDeadMarker: string | undefined
-      const usageCost: PiUsageCost = { receipts: 0, total: 0, complete: true }
-      const toolCalls = new PiToolCallTracker()
-
-      child.stderr?.on('data', (b) => { stderr.append(b) })
-
-      const progressIntervalMs = Math.max(10, Number(process.env.PRIME_PROGRESS_MS ?? 30_000))
-
-      for await (const next of readProcessLines({ child, stdout: child.stdout, progressIntervalMs })) {
-        if (next.kind === 'progress') {
-          yield { keepalive: { source: 'prime', elapsedMs: next.elapsedMs } }
-          continue
-        }
-
-        const line = next.line
-        if (!line.trim()) continue
-        let ev: Record<string, unknown>
-        try {
-          ev = JSON.parse(line) as Record<string, unknown>
-        } catch {
-          continue
-        }
-
-        const type = String(ev.type ?? '')
-        const assistantEvent = type === 'message_update' ? record(ev.assistantMessageEvent) : undefined
-        const assistantEventType = assistantEvent ? String(assistantEvent.type ?? '') : ''
-
-        // Kernel death: a crashed IPython kernel is never re-provisioned
-        // headlessly, so every later `ipython` call fails with a known marker
-        // and the session is unrecoverable rather than retryable. Scan every
-        // non-prose frame — tool results, errors, turn failures. The model's
-        // own text rides text_delta/thinking_delta and is deliberately
-        // excluded, so an answer that quotes a marker cannot fail the run.
-        if (
-          kernelDeadMarker === undefined
-          && assistantEventType !== 'text_delta'
-          && assistantEventType !== 'thinking_delta'
-        ) {
-          kernelDeadMarker = matchPrimeKernelDeadMarker(line)
-        }
-
-        // Command replies. A failed prompt is the run's failure; any other
-        // failed reply is retained as context for the terminal verdict.
-        if (type === 'response') {
-          const command = String(ev.command ?? '')
-          if (ev.success === false) {
-            const message = typeof ev.error === 'string' && ev.error
-              ? ev.error
-              : `prime rpc ${command || 'command'} failed`
-            if (command === 'prompt') promptFailure = message
-            else if (!sawError) sawError = message
-            continue
-          }
-          if (command === 'get_state' && !internalSessionId) {
-            const data = record(ev.data)
-            const sessionId = data?.sessionId
-            if (typeof sessionId === 'string' && sessionId) {
-              internalSessionId = sessionId
-              yield { internal_session_id: internalSessionId }
-            }
-          }
-          continue
-        }
-
-        if (type === 'error' || ev.error !== undefined) {
-          sawError = String(
-            ev.message
-            ?? record(ev.error)?.message
-            ?? (typeof ev.error === 'string' ? ev.error : undefined)
-            ?? 'prime error',
-          )
-          continue
-        }
-
-        // One usage receipt per model call, emitted immediately: waiting for
-        // agent_end loses completed calls when the outer run is cancelled.
-        if (type === 'turn_end') {
-          turnFailure = piAssistantFailure(ev.message)
-          const receipts = piUsageReceiptsFromEvent(ev)
-          if (receipts.length > 0) sawTurnUsage = true
-          for (const receipt of receipts) {
-            recordPiUsageCost(usageCost, receipt)
-            yield { usage: { ...piTokenUsage(receipt), model_requests: 1, cost_known: false } }
-          }
-          continue
-        }
-
-        if (type === 'agent_end') {
-          if (!sawTurnUsage) {
-            for (const receipt of piUsageReceiptsFromEvent(ev)) {
-              recordPiUsageCost(usageCost, receipt)
-              yield { usage: { ...piTokenUsage(receipt), model_requests: 1, cost_known: false } }
-            }
-          }
-          continue
-        }
-
-        if (type === 'message_update') {
-          const ame = assistantEvent
-          if (!ame) continue
-          const ameType = assistantEventType
-          if (ameType === 'text_delta') {
-            const delta = typeof ame.delta === 'string' ? ame.delta : ''
-            if (delta) {
-              emittedContent = true
-              yield { content: delta }
-            }
-          }
-          const toolCall = toolCalls.observe(ame, ameType)
-          if (toolCall) {
-            emittedToolCall = true
-            yield { tool_calls: [toolCall] }
-          }
-          continue
-        }
-
-        const toolCall = toolCalls.observe(ev, type)
-        if (toolCall) {
-          emittedToolCall = true
-          yield { tool_calls: [toolCall] }
-          continue
-        }
-
-        // agent_start / turn_start / message_start / message_end / unknown
-        // additions — drop silently; the stream may gain event types.
-      }
-
-      const exitCode = await waitForProcessClose(child)
-      signal.removeEventListener('abort', onAbort)
-      releaseSpawner()
-
-      // Prime prices calls from its local model catalog: an estimate, never
-      // provider-billed spend.
-      if (usageCost.receipts > 0 && usageCost.complete) {
-        yield {
-          usage: {
-            estimated_cost: usageCost.total,
-            cost_known: false,
-            cost_provenance: 'catalog-estimate',
-            cost_scope: 'total',
-          },
-        }
-      }
-
-      if (signal.aborted) {
-        yield { finish_reason: 'error' }
-        return
-      }
-
-      kernelDeadMarker ??= matchPrimeKernelDeadMarker(stderr.render(4000))
-
-      // A kernel-dead sighting OUTRANKS every other failure shape: whatever the
-      // turn reported, the session is unrecoverable rather than retryable, and
-      // the caller must be told that rather than left to retry into the same
-      // dead tool (or to burn its whole deadline against a wedged one).
-      if (kernelDeadMarker !== undefined) {
-        throw new BackendError(
-          `prime IPython kernel died (${JSON.stringify(kernelDeadMarker)}) and prime-agent never `
-          + 're-provisions it headlessly; this session is unrecoverable — start a new one',
-          'upstream',
-        )
-      }
-
-      if (spawnErrorMessage) {
-        throw new BackendError(`prime spawn failed: ${spawnErrorMessage}`, 'upstream')
-      }
-
-      if (promptFailure) {
-        throw new BackendError(`prime prompt rejected: ${promptFailure}`, piFailureKind(promptFailure))
-      }
-
-      if (exitCode !== 0) {
-        const retainedStderr = stderr.render()
-        const detail = [sawError, retainedStderr]
-          .filter((part): part is string => Boolean(part))
-          .join('\nstderr:\n')
-          || `exit ${exitCode ?? 'unknown'}`
-        throw new BackendError(
-          describePrimeExit({
-            exitCode,
-            signal: child.signalCode,
-            detail,
-            daemonSocketPath: home.daemonSocketPath,
-          }),
-          primeExitFailureKind(sawError, retainedStderr),
-        )
-      }
-
-      // A failed provider call must never complete as success — the fork exits
-      // 0 with the failure only on the assistant message, and any text it did
-      // stream is a truncated answer.
-      if (turnFailure) {
-        throw new BackendError(`prime assistant turn failed: ${turnFailure}`, piFailureKind(turnFailure))
-      }
-
-      if (sawError && !emittedContent && !emittedToolCall) {
-        throw new BackendError(`prime error: ${sawError}`, 'upstream')
-      }
-
-      yield { finish_reason: emittedToolCall ? 'tool_calls' : 'stop' }
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-      await terminateSpawned(spawned)
-      try { releaseSpawner() } catch { /* best effort */ }
-      home.cleanup()
     }
   }
 
@@ -767,7 +792,7 @@ export class PrimeBackend implements Backend {
    * otherwise. The daemon socket lives in its own short tmp dir in both cases
    * because AF_UNIX socket paths cap near 104 bytes and stateDir may be deep.
    */
-  private provisionHome(sessionId: string | undefined): ProvisionedPrimeHome {
+  private provisionHome(sessionId: string | undefined, provider: string | undefined): ProvisionedPrimeHome {
     mkdirSync(this.opts.stateDir, { recursive: true })
     const ephemeral = sessionId === undefined
     const base = ephemeral
@@ -794,6 +819,9 @@ export class PrimeBackend implements Backend {
       // file carries the operator's real credentials.
       writePrimeAgentFile(join(agentDir, 'models.json'), text)
       apiKeyEnv = primeApiKeyEnv(parsed, process.env)
+      if (provider !== undefined) {
+        assertPrimeProviderApiKeyForwarded(parsed, provider, process.env, this.opts.modelsJsonPath)
+      }
     } else if (this.opts.persistentAgentDir) {
       // The operator dir's own models.json names the env vars its apiKeys
       // resolve from; forward exactly those, because prime resolves an apiKey
@@ -804,7 +832,11 @@ export class PrimeBackend implements Backend {
       const operatorModels = join(this.opts.persistentAgentDir, 'models.json')
       if (existsSync(operatorModels)) {
         const text = readFileSync(operatorModels, 'utf8')
-        apiKeyEnv = primeApiKeyEnv(parsePrimeModelsJson(text, operatorModels), process.env)
+        const parsed = parsePrimeModelsJson(text, operatorModels)
+        apiKeyEnv = primeApiKeyEnv(parsed, process.env)
+        if (provider !== undefined) {
+          assertPrimeProviderApiKeyForwarded(parsed, provider, process.env, operatorModels)
+        }
       }
     }
 
@@ -831,64 +863,17 @@ export class PrimeBackend implements Backend {
 }
 
 /**
- * The fork's daemon-launch failures (cli/daemon-launch.ts). Each embeds the
- * daemon log path and its tail, the only place the daemon's own error
- * survives: the daemon is spawned detached with stdio ignored.
+ * prime-agent 0.10.5 serves each run from a daemon it starts at the run's socket, in a session of its own, so the
+ * daemon outlives the ACP process the Bridge stops, keeps running, and keeps the session's runtime lease: the
+ * session's next run is refused ("This session is currently open in another Rust build of Prime Agent"). A run
+ * ends by shutting its daemon down at that socket; `--force` also stops a worker that does not answer.
  */
-const PRIME_DAEMON_LAUNCH_FAILURE =
-  /Prime Agent daemon exited during startup|Failed to spawn Prime Agent daemon|Timed out waiting for daemon to start/u
-
-/**
- * Classify a non-zero exit from the structured signal when the fork gave one
- * (an rpc error reply or an `error` event), else from the first line of
- * stderr only. The message carries the whole retained stderr, but the daemon
- * log tail it now includes is kilobytes of timestamped, line-numbered text; a
- * `401` inside `04:50:15.401Z` or `chunk.js:4031` must not turn a daemon
- * crash into a never-retried `not_configured`. The first line is where the
- * fork prints a CLI-level auth refusal, the case the stderr scan exists for.
- */
-export function primeExitFailureKind(
-  sawError: string | null | undefined,
-  retainedStderr: string,
-): 'not_configured' | 'upstream' {
-  if (sawError) return piFailureKind(sawError)
-  const firstLine = retainedStderr.split('\n').find((line) => line.trim() !== '') ?? ''
-  return piFailureKind(firstLine.slice(0, 300))
-}
-
-/**
- * Render a non-zero prime-agent exit with what an operator needs to act
- * without rebuilding the bridge's environment by hand: the exit status (or
- * the terminating signal) and the retained stderr in full. The diagnostic
- * buffer already bounds memory (head + tail, omissions marked), so nothing
- * here clips it again — a 300-byte clip is what hid the daemon log tail and
- * exit code behind `[... clipped ...]` in cli-bridge#194.
- *
- * A daemon-launch failure gets one more line: this backend asks for the
- * owned-worker frontend precisely so no daemon is reached, and the pinned fork
- * (be9e2fa0) honors that for `--mode rpc`, so reaching the daemon means either
- * the build behind PRIME_BIN ignores the request or something between the
- * bridge and the fork dropped the variable (a wrapper script, an env filter —
- * the host sanitizer did exactly that before cli-bridge#194).
- */
-export function describePrimeExit(input: {
-  exitCode: number | null
-  signal: NodeJS.Signals | null | undefined
-  detail: string
-  daemonSocketPath: string
-}): string {
-  const status = input.exitCode ?? (input.signal ? `signal ${input.signal}` : 'unknown')
-  const lines = [`prime exit ${status}: ${input.detail}`]
-  if (PRIME_DAEMON_LAUNCH_FAILURE.test(input.detail)) {
-    lines.push(
-      `[bridge] prime-agent reached its background daemon (socket ${input.daemonSocketPath}) although the bridge `
-      + 'requested the owned-worker frontend (PRIME_AGENT_INTERNAL_LEGACY_OWNED_WORKER_FRONTEND=1): either the build '
-      + 'behind PRIME_BIN ignores that frontend for --mode rpc (fork be9e2fa0 honors it) or a PRIME_BIN wrapper or env '
-      + 'filter between the bridge and the fork dropped the variable; the daemon\'s own error is in the daemon log '
-      + 'named above',
-    )
-  }
-  return lines.join('\n')
+async function shutdownPrimeDaemon(bin: string, socketPath: string, env: NodeJS.ProcessEnv): Promise<void> {
+  if (!existsSync(socketPath)) return
+  await new Promise<void>((resolve) => {
+    // `shutdown` takes its daemon from the environment only (0.10.5 refuses `--daemon-socket` there).
+    execFile(bin, ['shutdown', '--force', '--json'], { env: { ...env, PRIME_AGENT_DAEMON_SOCKET: socketPath }, timeout: 15_000 }, () => resolve())
+  })
 }
 
 /** Preserve a single user task exactly; serialize only genuine multi-message input. */
@@ -907,8 +892,43 @@ function buildPromptText(messages: ChatMessage[]): string {
     .join('\n\n')
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined
+/**
+ * The running token totals of one run's prime session, from its session files: prime-agent's ACP surface reports
+ * no usage, and writes each model call's usage on that call's assistant message row. The session dir is the run's
+ * own, so its root files are this session's; a subagent's calls are in `session-artifacts/<root id>/` below the
+ * agent dir (or beside the session dir), however deep, and in no root file.
+ */
+async function primeSessionUsage(home: ProvisionedPrimeHome): Promise<AcpUsage | undefined> {
+  const totals: Required<AcpUsage> = { inputTokens: 0, outputTokens: 0, thoughtTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 }
+  let calls = 0
+  const entries = async (dir: string) => readdir(dir, { withFileTypes: true }).catch(() => [])
+  const scan = async (file: string): Promise<void> => {
+    for (const line of (await readFile(file, 'utf8').catch(() => '')).split('\n')) {
+      let row: { type?: unknown; message?: { role?: unknown } } | undefined
+      try { row = JSON.parse(line) as typeof row } catch { continue }
+      if (row?.type !== 'message' || row.message?.role !== 'assistant') continue
+      for (const receipt of piUsageReceiptsFromEvent({ message: row.message })) {
+        calls += 1
+        totals.inputTokens += receipt.input ?? 0
+        totals.outputTokens += receipt.output ?? 0
+        totals.thoughtTokens += receipt.reasoning ?? 0
+        totals.cachedReadTokens += receipt.cacheRead ?? 0
+        totals.cachedWriteTokens += receipt.cacheWrite ?? 0
+      }
+    }
+  }
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    for (const entry of await entries(dir)) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && depth < 16) await walk(path, depth + 1)
+      else if (entry.isFile() && entry.name.endsWith('.jsonl')) await scan(path)
+    }
+  }
+  const artifactRoots = new Set([resolve(home.agentDir, 'session-artifacts'), resolve(home.sessionArtifactDir, '..', 'session-artifacts')])
+  for (const entry of await entries(home.sessionArtifactDir)) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+    await scan(join(home.sessionArtifactDir, entry.name))
+    for (const root of artifactRoots) await walk(join(root, entry.name.slice(0, -'.jsonl'.length)), 0)
+  }
+  return calls > 0 ? totals : undefined
 }

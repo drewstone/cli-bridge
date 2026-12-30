@@ -90,7 +90,7 @@ export function mountRuns(app: Hono, deps: {
         return streamChatDeltaEvents(
           c,
           (signal) => retainedChatDeltas(retained.runEvents(id, cursor.value, signal)),
-          'cli-bridge',
+          retainedSnapshot.model,
         )
       }
       return streamRetainedRunEvents(c, (signal) => retained.runEvents(id, cursor.value, signal))
@@ -104,13 +104,6 @@ export function mountRuns(app: Hono, deps: {
         if (error instanceof RunReplayCursorError) return replayCursorError(c, error)
         return retainedRunError(c, error)
       }
-      if (deps.retainedStore?.getRetainedRun(id)?.owner === 'one-shot') {
-        return streamChatDeltaEvents(
-          c,
-          (signal) => retainedChatDeltas(retained.runEvents(id, cursor.value, signal)),
-          'cli-bridge',
-        )
-      }
       return streamRetainedRunEvents(c, (signal) => retained.runEvents(id, cursor.value, signal))
     }
     try {
@@ -119,8 +112,9 @@ export function mountRuns(app: Hono, deps: {
       if (error instanceof RunReplayCursorError) return replayCursorError(c, error)
       throw error
     }
-    setRunHeaders(c, run.snapshot())
-    return streamRunEvents(c, run, 'cli-bridge', cursor.value)
+    const snapshot = run.snapshot()
+    setRunHeaders(c, snapshot)
+    return streamRunEvents(c, run, snapshot.model, cursor.value)
   })
 
   // POST (not DELETE) — cancelling mutates the run's lifecycle and is the
@@ -312,6 +306,19 @@ async function exactCancellation(
   const cancelRequested = runs.cancel(runId)
   const snapshot = await terminalSnapshot(run, waitMs.value)
   setRunHeaders(c, snapshot)
+  if (snapshot.status === 'unknown') {
+    const unknown = cancellationAcknowledgement({
+      operationId: request.operationId,
+      requestDigest: request.requestDigest,
+      run: request.run,
+      status: 'unknown',
+      effect: 'unknown',
+      message: 'the run ended without proof of its outcome; its runner may still be alive',
+      retryable: false,
+    })
+    persistExactAcknowledgement(store, request, unknown)
+    return c.json(unknown)
+  }
   const effect = snapshot.status === 'cancelled'
     ? 'cancelled' as const
     : snapshot.terminal

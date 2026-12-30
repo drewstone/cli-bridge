@@ -1,8 +1,9 @@
+import { isWithin } from '../jail/types.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { Readable, Transform } from 'node:stream'
+import { join, resolve } from 'node:path'
+import { PassThrough, Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { zstdDecompress } from 'node:zlib'
 import {
@@ -22,9 +23,10 @@ import {
 } from 'node:fs'
 import type { AgentProfileModelHints } from '@tangle-network/agent-interface'
 import { assertPiModelMetadataCompatibility } from './profile-support.js'
-import { resolvePiAuthCredential } from './pi-auth-credential.js'
+import { admitGeneration, type InferencePressure, RetryLater } from './inference-pressure.js'
+import { PiAuthResolutionError, resolvePiAuthCredential } from './pi-auth-credential.js'
 import { readPiSelectedModel, type PiCatalogModel } from './pi-catalog-rpc.js'
-import { BackendError } from './types.js'
+import { BackendError, type NativeSubscriptionAdmission } from './types.js'
 
 export const PI_API_MODES = [
   'anthropic-messages',
@@ -91,6 +93,8 @@ export type PiInferenceTransportResolver = (
   selection: PiInferenceSelection,
   signal: AbortSignal,
   credential?: PiInferenceCredentialOverride,
+  diagnosticId?: string,
+  admitSubscription?: NativeSubscriptionAdmission['check'],
 ) => Promise<ResolvedPiInferenceTransport>
 
 export interface ProvisionedPiInferenceTransport {
@@ -340,6 +344,33 @@ export function applyPiModelHints(
   return { modelConfig: isolatedModelConfig, appliedMaxTotalOutputTokens: requested }
 }
 
+function modelConfigForRouterTotalCap(
+  resolved: ResolvedPiInferenceTransport,
+  applied: AppliedPiModelHints,
+): Record<string, unknown> {
+  if (
+    applied.appliedMaxTotalOutputTokens === undefined ||
+    resolved.apiMode !== 'openai-completions' ||
+    new URL(resolved.upstreamBaseUrl).origin !== 'https://router.tangle.tools'
+  ) return applied.modelConfig
+
+  const compat = applied.modelConfig.compat
+  if (compat !== undefined && (!isRecord(compat) || Array.isArray(compat))) {
+    throw new BackendError('backend pi Tangle Router model compat must be an object', 'not_configured')
+  }
+  if (compat?.maxTokensField !== undefined && compat.maxTokensField !== 'max_completion_tokens') {
+    throw new BackendError(
+      'backend pi cannot enforce a total completion cap with Tangle Router compat.maxTokensField=max_tokens',
+      'not_configured',
+    )
+  }
+  // Router adds reasoning headroom to max_tokens. This spelling retains the profile's total cap.
+  return {
+    ...applied.modelConfig,
+    compat: { ...compat, maxTokensField: 'max_completion_tokens' },
+  }
+}
+
 /**
  * Resolve the same provider credential Pi would use, but do so in a trusted,
  * tool-free helper process before the coding agent starts.
@@ -365,7 +396,7 @@ export function createPiInferenceTransportResolver(options: {
       ?? join(sourceAgentDir, 'sessions'),
   )
 
-  return async (selection, signal, credential) => {
+  return async (selection, signal, credential, diagnosticId, admitSubscription) => {
     const config = readConfiguredTransport(sourceAgentDir, selection)
       ?? await readCatalogTransport({
         bin: options.bin,
@@ -373,6 +404,10 @@ export function createPiInferenceTransportResolver(options: {
         env: trustedEnv,
         signal,
       })
+    const credentialEnv = { ...trustedEnv, PI_CODING_AGENT_DIR: sourceAgentDir }
+    await admitSubscription?.({ env: credentialEnv, cwd: process.cwd(), model: `pi/${selection.provider}/${selection.model}`,
+      provider: selection.provider, endpoint: config.upstreamBaseUrl, credentialOverride: credential !== undefined, executor: 'host' })
+    if (admitSubscription) Object.freeze(credentialEnv)
     if (credential !== undefined) {
       const expectedDigest = `sha256:${createHash('sha256').update(credential.token).digest('hex')}` as const
       const expectedBaseUrlDigest = `sha256:${createHash('sha256').update(credential.baseUrl).digest('hex')}` as const
@@ -408,14 +443,18 @@ export function createPiInferenceTransportResolver(options: {
         provider: selection.provider,
         model: selection.model,
         apiMode: config.apiMode,
-        env: trustedEnv,
+        env: credentialEnv,
+        subscriptionOnly: admitSubscription !== undefined,
         signal,
+        diagnosticId,
       })
     } catch (error) {
+      const authFailure = error instanceof PiAuthResolutionError ? error : null
       throw new BackendError(
         `backend pi cannot establish isolated inference auth for ${selection.provider}/${selection.model} `
-        + `(credential source: ${credentialSource})`,
-        'not_configured',
+        + `(credential source: ${credentialSource})`
+        + (authFailure ? `: ${authFailure.message}` : ''),
+        authFailure?.backendCode ?? 'not_configured',
         error,
       )
     }
@@ -442,22 +481,9 @@ export function createPiInferenceTransportResolver(options: {
 export const PI_REQUEST_SCOPED_CREDENTIAL_SOURCE =
   'request-scoped protected model credential (x-cli-bridge-model-credential header)'
 
-/**
- * Name where `pi auth print-api-key` takes the provider credential from, so a
- * provider 401 reads as the file or variable to fix instead of as a bad key.
- *
- * Mirrors pi's own precedence (core/provider-composer.ts): a stored credential
- * for the provider in the agent dir's auth.json wins over the provider's
- * `apiKey` in models.json, which pi resolves as a `!command`, a `$VAR` /
- * `${VAR}` template, or a literal — and a bare identifier is an env var name
- * in the pi line the prime fork descends from but a literal in the upstream
- * 0.8x line, so a bare identifier is reported with the presence of a variable
- * of that name and left for the operator to read against their pi build.
- * Only paths, pi's own credential type names, and the env var names pi itself
- * reads are rendered, never the apiKey string or any part of it: the message
- * crosses the HTTP boundary, a bare identifier may BE the key (an
- * identifier-shaped literal such as a hex or `sk_live_` token), and the
- * literal text of a template is key material too.
+/** Describe native credential precedence without rendering credential material.
+ * Stored provider auth wins over models.json apiKey, then Pi built-ins. Config keys may be commands,
+ * templates, or bare literals/env names depending on Pi version; expose paths and presence only.
  */
 export function describePiCredentialSource(
   sourceAgentDir: string,
@@ -653,7 +679,7 @@ function readConfiguredTransport(
     : typeof provider.api === 'string'
       ? provider.api.trim()
       : ''
-  const upstreamBaseUrl = validateUpstreamBaseUrl(baseUrl, selection)
+  const upstreamBaseUrl = validateUpstreamBaseUrl(baseUrl, `pi provider ${selection.provider}/${selection.model}`)
   if (!(PI_API_MODES as readonly string[]).includes(api)) {
     throw new BackendError(
       `backend pi provider ${selection.provider}/${selection.model} has unsupported or missing api mode "${api}"`,
@@ -744,7 +770,7 @@ async function readCatalogTransport(options: {
   return {
     provider: options.selection.provider,
     model: options.selection.model,
-    upstreamBaseUrl: validateUpstreamBaseUrl(model.baseUrl.trim(), options.selection),
+    upstreamBaseUrl: validateUpstreamBaseUrl(model.baseUrl.trim(), `pi provider ${options.selection.provider}/${options.selection.model}`),
     apiMode: api as PiApiMode,
     providerConfig: { api },
     modelConfig,
@@ -773,27 +799,27 @@ function copySafeModelFields(
   return modelConfig
 }
 
-function validateUpstreamBaseUrl(baseUrl: string, selection: PiInferenceSelection): string {
+export function validateUpstreamBaseUrl(baseUrl: string, label: string): string {
   let parsed: URL
   try {
     parsed = new URL(baseUrl)
   } catch {
     throw new BackendError(
-      `backend pi provider ${selection.provider}/${selection.model} has invalid baseUrl "${baseUrl}"`,
+      `backend ${label} has an invalid baseUrl`,
       'not_configured',
     )
   }
   const localHttp = parsed.protocol === 'http:' && isLocalHostname(parsed.hostname)
   if ((parsed.protocol !== 'https:' && !localHttp) || parsed.username || parsed.password) {
     throw new BackendError(
-      `backend pi provider ${selection.provider}/${selection.model} baseUrl must be HTTPS `
+      `backend ${label} baseUrl must be HTTPS `
       + 'or loopback HTTP, without embedded credentials',
       'not_configured',
     )
   }
   if (parsed.search || parsed.hash) {
     throw new BackendError(
-      `backend pi provider ${selection.provider}/${selection.model} baseUrl cannot contain query or fragment data`,
+      `backend ${label} baseUrl cannot contain query or fragment data`,
       'not_configured',
     )
   }
@@ -813,7 +839,8 @@ export async function provisionPiInferenceTransport(
 ): Promise<ProvisionedPiInferenceTransport> {
   assertExactModelBinding(resolved)
   const applied = applyPiModelHints(resolved.modelConfig, options.modelHints)
-  const proxy = await startScopedProxy(resolved)
+  const modelConfig = modelConfigForRouterTotalCap(resolved, applied)
+  const proxy = await startScopedInferenceProxy(resolved)
   let agentDir: string | null = null
   try {
     // The fs jail mounts a fresh /tmp and then re-exposes this exact directory.
@@ -829,15 +856,14 @@ export async function provisionPiInferenceTransport(
           ...resolved.providerConfig,
           baseUrl: proxy.localBaseUrl,
           apiKey: proxy.scopedApiKey,
-          models: [applied.modelConfig],
+          models: [modelConfig],
         },
       },
     }
-    writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(models, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-      flag: 'wx',
-    })
+    const privateNewFile = { encoding: 'utf8', mode: 0o600, flag: 'wx' } as const
+    writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(models, null, 2)}\n`, privateNewFile)
+    // The proxy relays HTTP POST only; Pi's default `auto` first tries a Codex WebSocket it refuses.
+    writeFileSync(join(agentDir, 'settings.json'), '{"transport":"sse"}\n', privateNewFile)
     // Pi may create package/cache state at startup. Keep every write in the
     // request directory; never point it back at the credential-bearing source.
     mkdirSync(join(agentDir, 'npm'), { mode: 0o700 })
@@ -878,6 +904,11 @@ interface ScopedProxy {
   traffic(): PiInferenceTrafficSnapshot
   close(): Promise<void>
 }
+
+type ScopedInferenceTarget = Pick<ResolvedPiInferenceTransport,
+  'model' | 'apiMode' | 'upstreamBaseUrl' | 'upstreamApiKey' | 'resolveUpstreamApiKey' | 'maxRequestBytes'> & {
+    pressure?: InferencePressure
+  }
 
 interface CompressedInspectionBudget {
   active: number
@@ -933,7 +964,7 @@ export function stripProviderDispatchMarker(message: string, marker: string | un
   return message.replaceAll(providerDispatchMarkerText(marker), '').trim()
 }
 
-async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise<ScopedProxy> {
+export async function startScopedInferenceProxy(resolved: ScopedInferenceTarget): Promise<ScopedProxy> {
   const scopedApiKey = scopedInferenceCredential(resolved.apiMode)
   const providerDispatchMarker = randomBytes(24).toString('base64url')
   const traffic: PiInferenceTrafficSnapshot = {
@@ -945,9 +976,16 @@ async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise
     inFlightRequests: 0,
   }
   const compressedInspectionBudget: CompressedInspectionBudget = { active: 0 }
+  const active = new Map<AbortController, Promise<void>>()
+  let closing: Promise<void> | undefined
   const server = createServer((request, response) => {
+    if (closing) {
+      response.destroy()
+      return
+    }
     traffic.requests += 1
-    void forwardRequest(
+    const abort = new AbortController()
+    const exchange = forwardRequest(
       request,
       response,
       resolved,
@@ -955,7 +993,9 @@ async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise
       providerDispatchMarker,
       traffic,
       compressedInspectionBudget,
-    )
+      abort,
+    ).finally(() => active.delete(abort))
+    active.set(abort, exchange)
   })
   server.on('clientError', (_error, socket) => socket.destroy())
 
@@ -966,29 +1006,31 @@ async function startScopedProxy(resolved: ResolvedPiInferenceTransport): Promise
     throw new BackendError('backend pi isolated inference proxy did not expose a TCP address', 'not_configured')
   }
 
-  let closed = false
+  // Closing sockets alone returns before waiting sends and streaming leases have settled.
+  async function stop(): Promise<void> {
+    const stopped = closeServer(server)
+    for (const request of active.keys()) request.abort()
+    server.closeAllConnections()
+    await Promise.all([stopped, ...active.values()])
+  }
   return {
     localBaseUrl: `http://127.0.0.1:${address.port}`,
     scopedApiKey,
     providerDispatchMarker,
     traffic: () => ({ ...traffic }),
-    close: async () => {
-      if (closed) return
-      closed = true
-      server.closeAllConnections()
-      await closeServer(server)
-    },
+    close: () => closing ??= stop(),
   }
 }
 
 async function forwardRequest(
   request: IncomingMessage,
   response: ServerResponse,
-  resolved: ResolvedPiInferenceTransport,
+  resolved: ScopedInferenceTarget,
   scopedApiKey: string,
   providerDispatchMarker: string,
   traffic: PiInferenceTrafficSnapshot,
   compressedInspectionBudget: CompressedInspectionBudget,
+  abort: AbortController,
 ): Promise<void> {
   if (!request.socket.remoteAddress || !isLoopbackAddress(request.socket.remoteAddress)) {
     traffic.rejectedRequests += 1
@@ -1019,7 +1061,6 @@ async function forwardRequest(
     return
   }
 
-  const abort = new AbortController()
   const abortClientRequest = (): void => abort.abort()
   request.once('aborted', abortClientRequest)
   response.once('close', () => {
@@ -1162,10 +1203,30 @@ async function forwardRequest(
     return
   }
 
+  let admission: Awaited<ReturnType<typeof admitGeneration>> | undefined
+  if (requestKind === 'generation' && resolved.pressure) {
+    try {
+      admission = await admitGeneration(resolved.pressure, resolved.upstreamBaseUrl, upstreamApiKey, abort.signal)
+      abort.signal.throwIfAborted()
+    } catch (error) {
+      traffic.rejectedRequests += 1
+      await admission?.finish?.(false)
+      if (error instanceof RetryLater && !response.destroyed) {
+        response.setHeader('retry-after', error.seconds)
+        writeProxyError(response, 429, error.message)
+      } else {
+        writeProxyError(response, 503, 'could not admit shared inference request')
+      }
+      return
+    }
+  }
+
   if (requestKind === 'generation') traffic.generationRequests += 1
   else traffic.auxiliaryRequests += 1
   traffic.inFlightRequests += 1
 
+  let hungUp: boolean | undefined
+  let delivered = false
   try {
     const hasBody = method !== 'GET' && method !== 'HEAD'
     const upstream = await fetch(upstreamUrl, {
@@ -1191,14 +1252,16 @@ async function forwardRequest(
     })
 
     if (!upstream.ok) {
+      if (upstream.status === 429 && admission) {
+        await admission.refused(upstream.headers.get('retry-after')).catch(() => {
+          console.warn('Could not share provider rate limit with other Bridge processes')
+        })
+      }
       // Error responses are small JSON envelopes in the supported OpenAI-compatible
       // protocols. Buffer them once so the exact Router proof survives Pi's adapter,
       // while still redacting the upstream credential before it reaches the child.
       const rawBody = await upstream.text()
-      const body = annotateProviderDispatchFailureBody(
-        rawBody,
-        providerDispatchMarker,
-      ).split(upstreamApiKey).join(scopedApiKey)
+      const body = annotateProviderDispatchFailureBody(rawBody, providerDispatchMarker).split(upstreamApiKey).join(scopedApiKey)
       const redactedBody = upstreamAccountId !== null && scopedAccountId !== null
         ? body.split(upstreamAccountId).join(scopedAccountId)
         : body
@@ -1210,10 +1273,17 @@ async function forwardRequest(
 
     response.writeHead(upstream.status, responseHeaders)
     if (!upstream.body) {
+      delivered = true
       response.end()
       return
     }
     const body = Readable.fromWeb(upstream.body as never)
+    // Pi exits once it reads its final event, possibly before the upstream body ends. A client that leaves
+    // before the upstream errs is no upstream failure (a response Pi lost still lacks its usage receipt).
+    const clientLeft = (): void => { hungUp ??= !response.writableFinished }
+    request.once('aborted', clientLeft)
+    response.once('close', clientLeft)
+    body.once('error', () => { hungUp ??= false })
     const identity = resolved.apiMode === 'openai-completions'
       && upstream.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
       ? createOpenAiResponseIdentityStream()
@@ -1222,15 +1292,10 @@ async function forwardRequest(
     const accountRedaction = upstreamAccountId !== null && scopedAccountId !== null
       ? createCredentialRedactionStream(upstreamAccountId, scopedAccountId)
       : undefined
-    if (identity) {
-      if (accountRedaction) await pipeline(body, identity, redaction, accountRedaction, response)
-      else await pipeline(body, identity, redaction, response)
-    } else {
-      if (accountRedaction) await pipeline(body, redaction, accountRedaction, response)
-      else await pipeline(body, redaction, response)
-    }
+    await pipeline(body, identity ?? new PassThrough(), redaction, accountRedaction ?? new PassThrough(), response)
+    delivered = true
   } catch (error) {
-    traffic.failedRequests += 1
+    if (!hungUp) traffic.failedRequests += 1
     if (response.headersSent) {
       response.destroy(error instanceof Error ? error : undefined)
       return
@@ -1238,6 +1303,9 @@ async function forwardRequest(
     writeProxyError(response, 502, 'upstream request failed')
   } finally {
     traffic.inFlightRequests -= 1
+    await admission?.finish?.(delivered).catch(() => {
+      console.warn('Could not clear shared inference backoff')
+    })
   }
 }
 
@@ -1485,9 +1553,9 @@ function decodePathSegment(value: string): string | null {
   }
 }
 
-class RequestTooLargeError extends Error {}
+export class RequestTooLargeError extends Error {}
 
-async function readRequestBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
+export async function readRequestBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const contentLength = request.headers['content-length']
   if (contentLength !== undefined) {
     const declaredBytes = Number(contentLength)
@@ -1695,11 +1763,6 @@ function provisionSessionDirectory(
   mkdirSync(sessionDir, { recursive: true, mode: 0o700 })
   chmodSync(sessionDir, 0o700)
   return sessionDir
-}
-
-function isWithin(base: string, candidate: string): boolean {
-  const rel = relative(base, candidate)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 function isHopByHopHeader(name: string): boolean {

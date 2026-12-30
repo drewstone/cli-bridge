@@ -1,19 +1,12 @@
-/**
- * Jail module entry point — pick the OS-appropriate write-jail backend
- * and wrap a CLI invocation in it.
- *
- *   selectJailBackend(platform) → JailBackend   (linux→bwrap, darwin→seatbelt, else noop)
- *   wrapInJail(bin, args, spec) → JailWrap       (falls back to noop if unavailable)
- *
- * The bridge is NOT wired to this yet; that is a separate step.
- */
-
+import { type LinuxJailBackend } from '../config.js'
+import { LinuxLandlockJail } from './linux-landlock.js'
 import { LinuxBwrapJail } from './linux-bwrap.js'
 import { MacosSeatbeltJail } from './macos-seatbelt.js'
 import type { JailBackend, JailSpec, JailWrap } from './types.js'
 
 export type { JailBackend, JailSpec, JailWrap } from './types.js'
 export { resolveJailRoot } from './types.js'
+export { LinuxLandlockJail } from './linux-landlock.js'
 export { LinuxBwrapJail } from './linux-bwrap.js'
 export { MacosSeatbeltJail } from './macos-seatbelt.js'
 
@@ -28,8 +21,7 @@ export class NoopJail implements JailBackend {
    * caller asking "can this host enforce a write-jail?" must hear "no". This
    * is what lets applyJail() fail closed on unsupported platforms (where
    * selectJailBackend returns NoopJail) instead of silently running
-   * unconfined. wrapInJail still uses it as the explicit pass-through
-   * fallback, which does not consult this flag.
+   * unconfined.
    */
   isAvailable(): boolean {
     return false
@@ -61,9 +53,14 @@ export function registerJailReadable(spec: JailSpec | null | undefined, ...paths
   spec.extraReadablePaths = [...merged]
 }
 
+/** Bind host paths read-write into any jail (fs-jail or write-jail); a no-op without one. */
+export function registerJailWritable(spec: JailSpec | null | undefined, ...paths: string[]): void {
+  if (spec) spec.extraWritablePaths = [...new Set([...(spec.extraWritablePaths ?? []), ...paths.filter(Boolean)])]
+}
+
 /**
  * Register one exact argv translation that applies only when a jail really
- * wraps the command. This keeps the ordinary host/Docker argv valid when a
+ * wraps the command. This keeps the ordinary host argv valid when a
  * requested jail is unavailable and the operator explicitly permits fallback.
  */
 export function registerJailArgumentRewrite(
@@ -88,38 +85,11 @@ export function registerJailArgumentRewrite(
   ]
 }
 
-/** Register one child environment override that applies only when a jail is
- * available and actually wraps the command. */
-export function registerJailEnvironment(
-  spec: JailSpec | null | undefined,
-  name: string,
-  value: string,
-): void {
-  if (!spec) return
-  const existing = spec.environment?.[name]
-  if (existing !== undefined && existing !== value) {
-    throw new Error(`conflicting jail environment override for ${name}`)
-  }
-  spec.environment = { ...(spec.environment ?? {}), [name]: value }
-}
-
-export function selectJailBackend(platform: NodeJS.Platform = process.platform): JailBackend {
+export function selectJailBackend(
+  platform: NodeJS.Platform, choice: LinuxJailBackend,
+): JailBackend {
+  if (choice === 'landlock') return new LinuxLandlockJail()
   if (platform === 'linux') return new LinuxBwrapJail()
   if (platform === 'darwin') return new MacosSeatbeltJail()
   return noopJail
-}
-
-/**
- * Wrap `bin`/`args` in the given (or auto-selected) jail backend. If the
- * backend cannot run on this host, fall back to the no-op pass-through so
- * callers always get a usable JailWrap rather than an error.
- */
-export async function wrapInJail(
-  bin: string,
-  args: string[],
-  spec: JailSpec,
-  backend: JailBackend = selectJailBackend(),
-): Promise<JailWrap> {
-  const active = (await backend.isAvailable()) ? backend : noopJail
-  return active.wrap(bin, args, spec)
 }

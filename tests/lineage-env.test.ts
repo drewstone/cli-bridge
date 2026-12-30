@@ -1,9 +1,10 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-
 import { hostSpawner } from '../src/executors/host.js'
 import { lineageChildEnv, withLineageEnv } from '../src/trace/lineage.js'
+
+
 
 const RUN = `run_${'a'.repeat(32)}`
 const PARENT = `run_${'b'.repeat(32)}`
@@ -106,25 +107,10 @@ describe('every backend forwards lineage beside the jail', () => {
     const dir = join(__dirname, '..', 'src', 'backends')
     for (const file of readdirSync(dir).filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
       const source = readFileSync(join(dir, file), 'utf8')
-      const jails = source.split('{ jail: req.jailSpec }').length - 1
+      // A Coding Plan launch may substitute its own jail (`codingPlan?.jail ?? req.jailSpec`); it is still the request's jail forward.
+      const jails = source.match(/\{ jail: (?:\S+ \?\? )?req\.jailSpec \}/g)?.length ?? 0
       const lineages = source.split('{ lineageEnv: req.childLineage }').length - 1
       expect({ file, lineages }).toEqual({ file, lineages: jails })
     }
-  })
-})
-
-describe('docker executor', () => {
-  it('passes request lineage into docker exec, including the cleared Claude session', async () => {
-    const { buildDockerExecArgs } = await import('../src/executors/docker.js')
-    const lineageEnv = lineageChildEnv(headers({ 'x-tangle-run-id': RUN, 'x-tangle-edge-kind': 'spawned' }), { LINEAGE_HOST: 'box-a' })
-    const argv = buildDockerExecArgs('ctr', 'claude', ['-p'], { env: { TANGLE_RUN_ID: PARENT }, lineageEnv })
-    const env = argv.flatMap((arg, i) => (argv[i - 1] === '-e' ? [arg] : []))
-    expect(env).toContain(`TANGLE_RUN_ID=${RUN}`)
-    expect(env).toContain('TANGLE_CLAUDE_SESSION=')
-    expect(env).not.toContain(`TANGLE_RUN_ID=${PARENT}`)
-    expect(env.find((e) => e.startsWith('OTEL_RESOURCE_ATTRIBUTES='))).toBe(
-      `OTEL_RESOURCE_ATTRIBUTES=tangle.run.id=${RUN},tangle.edge.kind=spawned,host.name=box-a`,
-    )
-    expect(argv.slice(-3)).toEqual(['ctr', 'claude', '-p'])
   })
 })

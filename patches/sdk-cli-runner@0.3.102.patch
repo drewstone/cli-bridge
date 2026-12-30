@@ -1,0 +1,44 @@
+diff --git a/dist/wire/acp-updates.mjs b/dist/wire/acp-updates.mjs
+index 6ea6755..eef3d7c 100644
+--- a/dist/wire/acp-updates.mjs
++++ b/dist/wire/acp-updates.mjs
+@@ -252,14 +252,16 @@ function createAcpUpdateDecoder(usage) {
+ 			...input
+ 		};
+ 		if (status !== "completed" && status !== "failed") {
+-			if (chunk && status !== void 0 && status !== "pending") call.output = (call.output ?? "") + chunk;
++			if (chunk && status !== void 0 && status !== "pending") call.output = chunk;
++			if (call.running && update.rawInput === void 0) return [];
++			if (status !== void 0 && status !== "pending") call.running = true;
+ 			return [{
+ 				...event,
+ 				phase: "update",
+ 				...call.output === void 0 ? {} : { output: call.output }
+ 			}];
+ 		}
+-		if (chunk) call.output = (call.output ?? "") + chunk;
++		if (chunk) call.output = chunk;
+ 		const output = !chunk && update.rawOutput !== void 0 ? update.rawOutput : call.output;
+ 		return [{
+ 			...event,
+diff --git a/dist/wire/opencode-http.mjs b/dist/wire/opencode-http.mjs
+index a4f29c1..475de45 100644
+--- a/dist/wire/opencode-http.mjs
++++ b/dist/wire/opencode-http.mjs
+@@ -554,7 +554,7 @@ function nativeTurnFailure(raw, description) {
+ 	const upstreamCode = upstreamErrorCode(data.responseBody);
+ 	const transportCode = upstreamTransportCode(raw);
+ 	const closedHop = upstreamClosedHop(raw);
+-	const reason = providerReason(data.message) ?? providerReason(bodyReason(data.responseBody));
++	const reason = providerReason(bodyReason(data.message)) ?? providerReason(bodyReason(data.responseBody));
+ 	const reportedStatus = transportCode === "opencode_connection_reset" ? void 0 : statusCode;
+ 	const message = `${description} (${name}${reportedStatus === void 0 ? "" : ` ${reportedStatus}`})${upstreamCode === void 0 ? "" : ` (upstream code ${upstreamCode})`}${reason ? `: ${reason}` : ""}`;
+ 	return {
+@@ -563,6 +563,7 @@ function nativeTurnFailure(raw, description) {
+ 			name,
+ 			data: {
+ 				message,
++				...reason === void 0 ? {} : { reason },
+ 				...reportedStatus === void 0 ? {} : { statusCode: reportedStatus },
+ 				...upstreamCode === void 0 ? {} : { upstreamCode },
+ 				...transportCode === void 0 ? {} : { transportCode },

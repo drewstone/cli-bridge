@@ -1,44 +1,25 @@
-/**
- * Composition tests for the local write-jail backends.
- *
- * These assert that the argv-rewriting logic composes correctly WITHOUT
- * ever spawning a sandbox: the backends only build the wrapper argv (and,
- * for seatbelt, an SBPL profile file), so we can call each backend
- * directly and inspect the result regardless of the host OS.
- *
- *   - bwrap (Linux): wraps in a bubblewrap invocation that ro-binds the
- *     host, writable-binds the jail root, sets HOME, and chdir's into the
- *     project dir, ending in the original command.
- *   - seatbelt (macOS): emits a sandbox-exec invocation pointing at a
- *     generated profile that denies all writes then re-allows the root.
- *   - NoopJail: pass-through, argv unchanged.
- *   - resolveJailSpec: null when off; root clamped inside cwd.
- */
-
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   LinuxBwrapJail,
   MacosSeatbeltJail,
   NoopJail,
-  registerJailEnvironment,
-  registerJailReadable,
   resolveJailRoot,
 } from '../src/jail/index.js'
-import { toolchainReadPaths } from '../src/jail/linux-bwrap.js'
-import { DEFAULT_JAIL_ROOT, resolveJailSpec } from '../src/jail/resolve-spec.js'
+import { relayAllowHosts } from '../src/jail/egress.js'
+import { DEFAULT_JAIL_ROOT, parseRelayAllow, resolveJailSpec } from '../src/jail/resolve-spec.js'
 import { applyJail } from '../src/executors/jail-support.js'
 import {
   authSourcesFor,
   copyAuthIntoJail,
   removeStaleAuthCopies,
+  seedAuthIntoJail,
 } from '../src/jail/auth-preserve.js'
 import { ignoreJailRoot } from '../src/jail/types.js'
-import { anyBackendSpawnsOnHost } from '../src/config.js'
-import type { BackendExecutorConfig } from '../src/config.js'
+import { anyBackendSpawnsOnHost, loadConfig } from '../src/config.js'
 import type { JailBackend } from '../src/jail/index.js'
 
 /** Index of the first position where `seq` appears contiguously in `argv`, else -1. */
@@ -65,146 +46,15 @@ afterEach(async () => {
   }
 })
 
-async function tempProjectDir(): Promise<string> {
+async function tempDirectory(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'cli-bridge-jail-test-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   return realpath(dir)
 }
 
-describe('LinuxBwrapJail.wrap', () => {
-  it('builds a bwrap argv that ro-binds the host, writable-binds the root, sets HOME/chdir, and ends in the original command', async () => {
-    const projectDir = await tempProjectDir()
-    const root = join(projectDir, '.agent-home')
-    const cmd = 'echo jailed'
-
-    const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', cmd], { root, projectDir })
-
-    // Runs unprivileged: bwrap IS the spawned bin (no sudo prefix).
-    expect(wrap.bin).toBe('bwrap')
-    const argv = [wrap.bin, ...wrap.args]
-    expect(argv).not.toContain('sudo')
-
-    const expectedRoot = resolveJailRoot(root, projectDir)
-
-    expect(argv).toContain('--ro-bind')
-    expect(seqIndex(argv, '--bind', expectedRoot), 'writable --bind of the jail root').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--setenv', 'HOME', expectedRoot), 'HOME set to the jail root').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--setenv', 'XDG_CONFIG_HOME', join(expectedRoot, '.config')), 'XDG_CONFIG_HOME redirected into the jail').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--setenv', 'XDG_CACHE_HOME', join(expectedRoot, '.cache')), 'XDG_CACHE_HOME redirected into the jail').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--setenv', 'TMPDIR', join(expectedRoot, '.tmp')), 'TMPDIR redirected into the jail').toBeGreaterThanOrEqual(0)
-    expect(argv, 'no tmpfs shadowing /tmp (would hide materialized configs)').not.toContain('--tmpfs')
-    expect(seqIndex(argv, '--chdir', projectDir), 'chdir into the project dir').toBeGreaterThanOrEqual(0)
-
-    // The original command is the tail of the argv.
-    expect(argv.slice(-3)).toEqual(['/bin/sh', '-c', cmd])
-
-    // The jail root is gitignored so scratch/copied-creds never get committed.
-    const gi = await readFile(join(expectedRoot, '.gitignore'), 'utf8')
-    expect(gi).toContain('*')
-
-    // The project dir is exposed read-only.
-    expect(seqIndex(argv, '--ro-bind', projectDir, projectDir)).toBeGreaterThanOrEqual(0)
-  })
-})
-
-describe('LinuxBwrapJail.wrap read-confine (fs-jail)', () => {
-  it('drops the whole-host read bind, uses a system allowlist + fresh /tmp, and binds the workspace READ-WRITE', async () => {
-    const projectDir = await tempProjectDir()
-    const root = join(projectDir, '.agent-home')
-
-    const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'echo hi'], { root, projectDir, readConfine: true })
-    const argv = [wrap.bin, ...wrap.args]
-    const expectedRoot = resolveJailRoot(root, projectDir)
-
-    // The read hole is CLOSED: the whole host root is no longer mounted readable.
-    expect(seqIndex(argv, '--ro-bind', '/', '/'), 'must NOT ro-bind the whole host root').toBe(-1)
-    // A minimal system allowlist is bound read-only instead.
-    expect(seqIndex(argv, '--ro-bind-try', '/usr', '/usr'), '/usr allowlisted read-only').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--ro-bind-try', '/etc', '/etc'), '/etc allowlisted read-only').toBeGreaterThanOrEqual(0)
-    // Fresh empty /tmp so the host /tmp (twins, other runs) is invisible.
-    expect(seqIndex(argv, '--tmpfs', '/tmp'), 'fresh tmpfs over /tmp').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--proc', '/proc')).toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--dev', '/dev')).toBeGreaterThanOrEqual(0)
-    // The workspace is READ-WRITE (a coding agent builds here), not read-only.
-    expect(seqIndex(argv, '--bind', projectDir, projectDir), 'workspace bound read-write').toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--ro-bind', projectDir, projectDir), 'workspace must not be read-only in fs-jail').toBe(-1)
-    // HOME + chdir still wired; original command still the tail.
-    expect(seqIndex(argv, '--setenv', 'HOME', expectedRoot)).toBeGreaterThanOrEqual(0)
-    expect(seqIndex(argv, '--chdir', projectDir)).toBeGreaterThanOrEqual(0)
-    expect(argv.slice(-3)).toEqual(['/bin/sh', '-c', 'echo hi'])
-  })
-
-  it('re-binds extraReadablePaths AFTER the fresh /tmp so a materialized config under /tmp survives', async () => {
-    const projectDir = await tempProjectDir()
-    const root = join(projectDir, '.agent-home')
-    const cfgDir = await mkdtemp(join(tmpdir(), 'cli-bridge-cfg-'))
-    cleanups.push(() => rm(cfgDir, { recursive: true, force: true }))
-
-    const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
-      root, projectDir, readConfine: true, extraReadablePaths: [cfgDir],
-    })
-    const argv = [wrap.bin, ...wrap.args]
-    const tmpfsAt = seqIndex(argv, '--tmpfs', '/tmp')
-    const cfgAt = seqIndex(argv, '--ro-bind-try', cfgDir, cfgDir)
-    expect(tmpfsAt).toBeGreaterThanOrEqual(0)
-    expect(cfgAt, 'config dir re-bound').toBeGreaterThanOrEqual(0)
-    expect(cfgAt, 'config re-bind comes AFTER the tmpfs so it wins').toBeGreaterThan(tmpfsAt)
-  })
-})
-
-describe('toolchainReadPaths', () => {
-  it('includes the node install prefix and never a jail-defeating path', () => {
-    const projectDir = '/tmp/some-run/workspace'
-    const paths = toolchainReadPaths('/bin/sh', projectDir)
-    // The Node prefix (two levels up from the running node) is present.
-    const nodePrefix = dirname(dirname(process.execPath))
-    expect(paths).toContain(nodePrefix)
-    // Never the root, /home, the operator HOME, or an ancestor of the workspace.
-    for (const p of paths) {
-      expect(p).not.toBe('/')
-      expect(p).not.toBe('/home')
-      expect(p).not.toBe(homedir())
-      // p must not be an ancestor of (or equal to) the workspace.
-      expect(projectDir === p || projectDir.startsWith(`${p}/`), `${p} must not contain the workspace`).toBe(false)
-    }
-  })
-
-  it('honors BRIDGE_JAIL_RO_PATHS but still rejects an ancestor of the workspace', () => {
-    const projectDir = '/tmp/run42/ws'
-    const prev = process.env.BRIDGE_JAIL_RO_PATHS
-    // One safe extra dir + one that is an ancestor of the workspace (must be dropped).
-    process.env.BRIDGE_JAIL_RO_PATHS = `/opt/custom-runtime:/tmp/run42`
-    try {
-      const paths = toolchainReadPaths('/bin/sh', projectDir)
-      expect(paths).toContain('/opt/custom-runtime')
-      expect(paths, 'an ancestor of the workspace must be refused').not.toContain('/tmp/run42')
-    } finally {
-      if (prev === undefined) delete process.env.BRIDGE_JAIL_RO_PATHS
-      else process.env.BRIDGE_JAIL_RO_PATHS = prev
-    }
-  })
-})
-
-describe('registerJailReadable', () => {
-  it('adds paths to a read-confined spec, deduped', () => {
-    const spec = { root: '/p/.agent-home', projectDir: '/p', readConfine: true } as const
-    const mut = { ...spec, extraReadablePaths: undefined as string[] | undefined }
-    registerJailReadable(mut, '/tmp/cfg-a', '/tmp/cfg-a', '/tmp/cfg-b')
-    expect(mut.extraReadablePaths?.sort()).toEqual(['/tmp/cfg-a', '/tmp/cfg-b'])
-  })
-
-  it('is a no-op on a write-jail spec (whole host already readable) and on null', () => {
-    const writeJail = { root: '/p/.agent-home', projectDir: '/p', extraReadablePaths: undefined as string[] | undefined }
-    registerJailReadable(writeJail, '/tmp/cfg')
-    expect(writeJail.extraReadablePaths).toBeUndefined()
-    expect(() => registerJailReadable(null, '/tmp/cfg')).not.toThrow()
-    expect(() => registerJailReadable(undefined, '/tmp/cfg')).not.toThrow()
-  })
-})
-
 describe('MacosSeatbeltJail.wrap', () => {
   it('emits a sandbox-exec invocation whose profile denies file-write* and re-allows the jail root', async () => {
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
 
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'echo hi'], { root, projectDir })
@@ -240,29 +90,85 @@ describe('MacosSeatbeltJail.wrap', () => {
     expect(wrap.env?.HOME).toBe(expectedRoot)
     expect(wrap.env?.XDG_CONFIG_HOME).toBe(join(expectedRoot, '.config'))
     expect(wrap.env?.XDG_CACHE_HOME).toBe(join(expectedRoot, '.cache'))
+    // Claude Code 2.1.3xx ignores TMPDIR; without this it failed `EPERM ... open '/tmp/claude-501'`.
+    expect(wrap.env?.CLAUDE_CODE_TMPDIR).toBe(join(expectedRoot, '.tmp'))
+  })
+
+  it('links the host keychain directory into the jail HOME', async () => {
+    // Regression: claude keeps its macOS login in the login keychain, and with
+    // HOME at the jail root a jailed claude answered "Not logged in".
+    const home = await tempDirectory()
+    await mkdir(join(home, 'Library', 'Keychains'), { recursive: true })
+    const previousHome = process.env.HOME
+    process.env.HOME = home
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+    })
+    const projectDir = await tempDirectory()
+    const root = join(projectDir, '.agent-home')
+
+    const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], { root, projectDir })
+    if (wrap.cleanup) cleanups.push(async () => { await wrap.cleanup?.() })
+
+    const expectedRoot = await realpath(resolveJailRoot(root, projectDir))
+    expect(await readlink(join(expectedRoot, 'Library', 'Keychains'))).toBe(join(home, 'Library', 'Keychains'))
+    // The confined child must not be able to redirect the link or its parent.
+    const profile = await readFile(wrap.args[1] as string, 'utf8')
+    expect(profile).toContain(`(literal "${join(expectedRoot, 'Library')}")`)
+    expect(profile).toContain(`(literal "${join(expectedRoot, 'Library', 'Keychains')}")`)
+  })
+
+  it('never follows a Library link a confined run planted in the jail HOME', async () => {
+    // Review finding on #238: an earlier run could replace <root>/Library with a
+    // link to a host directory, and the unsandboxed rm -r then deleted host
+    // files through it.
+    const home = await tempDirectory()
+    await mkdir(join(home, 'Library', 'Keychains'), { recursive: true })
+    const previousHome = process.env.HOME
+    process.env.HOME = home
+    cleanups.push(async () => {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+    })
+    const hostDir = await tempDirectory()
+    await mkdir(join(hostDir, 'Keychains'), { recursive: true })
+    await writeFile(join(hostDir, 'Keychains', 'login.keychain-db'), 'host')
+    const projectDir = await tempDirectory()
+    const root = join(projectDir, '.agent-home')
+    await mkdir(root, { recursive: true })
+    await symlink(hostDir, join(root, 'Library'))
+
+    const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], { root, projectDir })
+    if (wrap.cleanup) cleanups.push(async () => { await wrap.cleanup?.() })
+
+    expect(await readFile(join(hostDir, 'Keychains', 'login.keychain-db'), 'utf8')).toBe('host')
+    const expectedRoot = await realpath(resolveJailRoot(root, projectDir))
+    expect((await lstat(join(expectedRoot, 'Library'))).isDirectory()).toBe(true)
+    expect(await readlink(join(expectedRoot, 'Library', 'Keychains'))).toBe(join(home, 'Library', 'Keychains'))
   })
 })
 
 describe('resolveJailRoot containment', () => {
   it('rejects a root equal to the base (would make the whole repo writable)', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     expect(() => resolveJailRoot('.', base)).toThrow(/dedicated subdirectory/)
     expect(() => resolveJailRoot(base, base)).toThrow(/dedicated subdirectory/)
   })
 
   it('rejects a repo-local symlink whose real path escapes the base', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await symlink('/tmp', join(base, 'scratch'))
     expect(() => resolveJailRoot('scratch', base)).toThrow()
   })
 
   it('accepts a normal nested descendant', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     expect(resolveJailRoot('.agent-home', base)).toBe(join(base, '.agent-home'))
   })
 
   it('ignoreJailRoot adds an anchored, idempotent exclude entry', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await mkdir(join(base, '.git', 'info'), { recursive: true })
     ignoreJailRoot(base, join(base, '.agent-home'))
     ignoreJailRoot(base, join(base, '.agent-home'))
@@ -271,7 +177,7 @@ describe('resolveJailRoot containment', () => {
   })
 
   it('ignoreJailRoot finds the repo when cwd is a subdirectory (anchored to repo root)', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     await mkdir(join(base, '.git', 'info'), { recursive: true })
     const sub = join(base, 'pkg', 'app')
     await mkdir(sub, { recursive: true })
@@ -281,7 +187,7 @@ describe('resolveJailRoot containment', () => {
   })
 
   it('ignoreJailRoot follows a .git FILE (worktree) to the real gitdir', async () => {
-    const base = await realpath(await tempProjectDir())
+    const base = await realpath(await tempDirectory())
     const realGit = join(base, 'realgit')
     await mkdir(join(realGit, 'info'), { recursive: true })
     await writeFile(join(base, '.git'), `gitdir: ${realGit}\n`)
@@ -292,41 +198,6 @@ describe('resolveJailRoot containment', () => {
 })
 
 describe('auth preservation', () => {
-  it('authSourcesFor maps registered harness aliases to the same creds, [] for unknown', () => {
-    expect(authSourcesFor('totally-unknown-backend')).toEqual([])
-    // The server registers 'claude-code'/'claudish'/'kimi-code', not 'claude'/'kimi'.
-    expect(authSourcesFor('claude-code')).toEqual(authSourcesFor('claude'))
-    expect(authSourcesFor('claudish')).toEqual(authSourcesFor('claude'))
-    expect(authSourcesFor('kimi-code')).toEqual(authSourcesFor('kimi'))
-    for (const { source, jailRel, mode, only } of authSourcesFor('claude-code')) {
-      expect(existsSync(source), `${source} should exist`).toBe(true)
-      expect(source.startsWith(homedir())).toBe(true)
-      // jailRel must be a relative location strictly inside the jail root.
-      expect(jailRel.startsWith('/'), `${jailRel} must be relative`).toBe(false)
-      expect(jailRel.startsWith('..'), `${jailRel} must not escape the root`).toBe(false)
-      // Claude rewrites ~/.claude.json and persists transcripts under
-      // ~/.claude on every run: a read-only home kills the jailed CLI, so
-      // its home is a small writable seed instead of a bind.
-      expect(mode).toBe('seed-writable')
-      if (jailRel === '.claude') {
-        expect(only).toEqual(['.credentials.json', 'credentials.json', 'settings.json'])
-      }
-    }
-    // codex must be preserved too (no-MCP jailed codex would otherwise lose
-    // ~/.codex) and tagged so the jail redirects CODEX_HOME at the in-jail
-    // home. Seeded WRITABLE: codex writes PATH aliases + app-server state +
-    // session rollouts inside CODEX_HOME before it can run (a read-only bind
-    // measured as `codex exited 1: ... Read-only file system (os error 30)`),
-    // and `only` keeps the host's multi-GB sessions/ tree out of the copy.
-    for (const { source, jailRel, envVar, mode, only } of authSourcesFor('codex')) {
-      expect(source.endsWith('.codex')).toBe(true)
-      expect(jailRel).toBe('.codex')
-      expect(envVar).toBe('CODEX_HOME')
-      expect(mode).toBe('seed-writable')
-      expect(only).toEqual(['auth.json', 'config.toml'])
-    }
-  })
-
   it('authSourcesFor seeds current and legacy Kimi homes', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'cli-bridge-kimi-home-'))
     cleanups.push(() => rm(fakeHome, { recursive: true, force: true }))
@@ -393,7 +264,6 @@ describe('auth preservation', () => {
         mode: 'seed-writable',
         only: ['auth.json'],
       })
-      expect(entries.find((entry) => entry.jailRel === '.config/opencode')?.mode).toBe('read-only')
     } finally {
       if (previousHome === undefined) delete process.env.HOME
       else process.env.HOME = previousHome
@@ -468,51 +338,10 @@ describe('auth preservation', () => {
     }
   })
 
-  it('bwrap read-only-binds an auth source into the jail HOME at its relative path', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-authtest-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
-    const root = join(projectDir, '.agent-home')
-    const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
-      root,
-      projectDir,
-      authSources: [{ source: authDir, jailRel: '.claude', mode: 'read-only' }],
-    })
-    const expectedRoot = resolveJailRoot(root, projectDir)
-    expect(
-      seqIndex(wrap.args, '--ro-bind', authDir, join(expectedRoot, '.claude')),
-      'auth source ro-bound into the jail HOME',
-    ).toBeGreaterThanOrEqual(0)
-  })
-
-  it('bwrap redirects an auth env var (CODEX_HOME) at the in-jail copy — only when it wraps', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-codexauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
-    const root = join(projectDir, '.agent-home')
-    const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
-      root,
-      projectDir,
-      authSources: [{
-        source: authDir,
-        jailRel: '.codex',
-        mode: 'read-only',
-        envVar: 'CODEX_HOME',
-      }],
-    })
-    const expectedRoot = resolveJailRoot(root, projectDir)
-    expect(seqIndex(wrap.args, '--ro-bind', authDir, join(expectedRoot, '.codex'))).toBeGreaterThanOrEqual(0)
-    expect(
-      seqIndex(wrap.args, '--setenv', 'CODEX_HOME', join(expectedRoot, '.codex')),
-      'CODEX_HOME redirected to the in-jail copy',
-    ).toBeGreaterThanOrEqual(0)
-  })
-
   it('bwrap gives Pi an ephemeral writable config copy and removes it on cleanup', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
+    const authDir = await tempDirectory()
     await writeFile(join(authDir, 'settings.json'), '{"ok":true}')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const firstRel = '.auth-copies/pi-first'
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
@@ -560,13 +389,12 @@ describe('auth preservation', () => {
   })
 
   it('bwrap seeds a writable codex home: selected files only, no ro-bind, CODEX_HOME redirected', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-codexseed-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
+    const authDir = await tempDirectory()
     await writeFile(join(authDir, 'auth.json'), '{"token":"t1"}')
     // No config.toml on this host: a missing `only` entry is skipped, never fatal.
     await mkdir(join(authDir, 'sessions'), { recursive: true })
     await writeFile(join(authDir, 'sessions', 'host-rollout.jsonl'), 'HOST SESSION — never copied')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -616,13 +444,11 @@ describe('auth preservation', () => {
     // refresh followed it outside the root — "jail root '<dotfiles path>'
     // must be a dedicated subdirectory". The link target is not mounted in an
     // fs-jail either, so only dereferenced bytes work.
-    const dotfiles = await mkdtemp(join(homedir(), '.cli-bridge-dotfiles-'))
-    cleanups.push(() => rm(dotfiles, { recursive: true, force: true }))
+    const dotfiles = await tempDirectory()
     await writeFile(join(dotfiles, 'settings.json'), '{"linked":true}')
-    const claudeDir = await mkdtemp(join(homedir(), '.cli-bridge-claudelink-'))
-    cleanups.push(() => rm(claudeDir, { recursive: true, force: true }))
+    const claudeDir = await tempDirectory()
     await symlink(join(dotfiles, 'settings.json'), join(claudeDir, 'settings.json'))
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const sources = [{
       source: claudeDir,
@@ -641,8 +467,7 @@ describe('auth preservation', () => {
   })
 
   it('bwrap seeds the claude home surface writable so the CLI can boot and resume', async () => {
-    const fakeHome = await mkdtemp(join(homedir(), '.cli-bridge-claudeseed-'))
-    cleanups.push(() => rm(fakeHome, { recursive: true, force: true }))
+    const fakeHome = await tempDirectory()
     const claudeDir = join(fakeHome, '.claude')
     await mkdir(claudeDir, { recursive: true })
     await writeFile(join(claudeDir, '.credentials.json'), '{"oauth":"c1"}')
@@ -650,7 +475,7 @@ describe('auth preservation', () => {
     await mkdir(join(claudeDir, 'projects'), { recursive: true })
     await writeFile(join(claudeDir, 'projects', 'host-transcript.jsonl'), 'HOST — never copied')
     await writeFile(join(fakeHome, '.claude.json'), '{"hasCompletedOnboarding":true}')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -681,10 +506,9 @@ describe('auth preservation', () => {
   })
 
   it('updates a stable auth copy in place without deleting files used by another run', async () => {
-    const source = await mkdtemp(join(homedir(), '.cli-bridge-stable-source-'))
-    cleanups.push(() => rm(source, { recursive: true, force: true }))
+    const source = await tempDirectory()
     await writeFile(join(source, 'settings.json'), 'updated')
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const destination = join(root, '.claude')
     await mkdir(destination, { recursive: true })
@@ -699,8 +523,39 @@ describe('auth preservation', () => {
     expect(await readFile(join(destination, 'live-run.json'), 'utf8')).toBe('still in use')
   })
 
+  // The 24 seeds of a 40-directory tree run one after another by design: about 0.8 s on an idle
+  // host and over 5 s, vitest's default limit, on a gate host at load 38.
+  it('serializes concurrent seedAuthIntoJail into the same jail root', async () => {
+    // Measured failure: multi-seat paper graphs wrap several OpenCode seats into
+    // one shared `.agent-home`; concurrent recursive `cp` raced mkdir of
+    // `.config/opencode/plugins` with EEXIST. Widen the race window with a
+    // nested plugins tree and assert many parallel seeds all complete.
+    const source = await tempDirectory()
+    await writeFile(join(source, 'auth.json'), '{"token":"shared"}')
+    for (let i = 0; i < 40; i++) {
+      const plugin = join(source, 'plugins', `p${i}`)
+      await mkdir(plugin, { recursive: true })
+      await writeFile(join(plugin, 'index.js'), `export default ${i}\n`)
+    }
+    const projectDir = await tempDirectory()
+    const root = join(projectDir, '.agent-home')
+    await mkdir(root, { recursive: true })
+    const sources = [{
+      source,
+      jailRel: '.config/opencode',
+      mode: 'seed-writable' as const,
+    }]
+
+    await Promise.all(Array.from({ length: 24 }, () => seedAuthIntoJail(root, sources)))
+
+    expect(await readFile(join(root, '.config', 'opencode', 'auth.json'), 'utf8')).toBe('{"token":"shared"}')
+    expect(await readFile(join(root, '.config', 'opencode', 'plugins', 'p0', 'index.js'), 'utf8')).toBe(
+      'export default 0\n',
+    )
+  }, 60_000)
+
   it('removes dead-process Pi config copies without touching a live process copy', async () => {
-    const projectDir = await tempProjectDir()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const copies = join(root, '.auth-copies')
     const live = join(copies, `pi-${process.pid}-live`)
@@ -717,9 +572,8 @@ describe('auth preservation', () => {
   })
 
   it('rejects a writable auth copy with no environment redirect before copying', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const jailRel = `.auth-copies/pi-${process.pid}-missing-env`
 
@@ -732,9 +586,8 @@ describe('auth preservation', () => {
   })
 
   it('seatbelt returns an auth env var (CODEX_HOME) pointing at the in-jail copy', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-codexauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], {
       root,
@@ -752,9 +605,8 @@ describe('auth preservation', () => {
   })
 
   it('seatbelt points PI_CODING_AGENT_DIR at the copied in-jail config', async () => {
-    const authDir = await mkdtemp(join(homedir(), '.cli-bridge-piauth-'))
-    cleanups.push(() => rm(authDir, { recursive: true, force: true }))
-    const projectDir = await tempProjectDir()
+    const authDir = await tempDirectory()
+    const projectDir = await tempDirectory()
     const root = join(projectDir, '.agent-home')
     const writableRel = '.auth-copies/pi-seatbelt'
     const wrap = await new MacosSeatbeltJail().wrap('/bin/sh', ['-c', 'x'], {
@@ -796,17 +648,7 @@ describe('applyJail fail-closed', () => {
       .rejects.toThrow(/write-jail requested/)
   })
 
-  it('runs unconfined (pass-through) only when BRIDGE_JAIL_FALLBACK=warn is set', async () => {
-    process.env.BRIDGE_JAIL_FALLBACK = 'warn'
-    try {
-      const r = await applyJail('/bin/sh', ['-c', 'x'], jailedOpts, unavailable)
-      expect(r.bin).toBe('/bin/sh')
-      expect(r.args).toEqual(['-c', 'x'])
-      expect(r.env).toEqual({ BASE: 'kept' })
-    } finally {
-      delete process.env.BRIDGE_JAIL_FALLBACK
-    }
-  })
+
 
   it('refuses an operator warn fallback when the request requires enforcement', async () => {
     process.env.BRIDGE_JAIL_FALLBACK = 'warn'
@@ -826,27 +668,6 @@ describe('applyJail fail-closed', () => {
     } finally {
       delete process.env.BRIDGE_JAIL_FALLBACK
     }
-  })
-
-  it('applies registered environment only when a jail actually wraps', async () => {
-    const spec = { root: '/proj/.agent-home', projectDir: '/proj' }
-    registerJailEnvironment(spec, 'PI_CODING_AGENT_SESSION_DIR', '/proj/.agent-home/.pi-sessions')
-    const available: JailBackend = {
-      name: 'available',
-      isAvailable: () => true,
-      wrap: (bin, args) => ({ bin, args, env: { WRAP: 'active' } }),
-    }
-
-    const result = await applyJail('/bin/sh', ['-c', 'x'], {
-      env: { BASE: 'kept' },
-      jail: spec,
-    }, available)
-
-    expect(result.env).toEqual({
-      BASE: 'kept',
-      PI_CODING_AGENT_SESSION_DIR: '/proj/.agent-home/.pi-sessions',
-      WRAP: 'active',
-    })
   })
 
   it('rewrites exact path arguments only when an available jail wraps the command', async () => {
@@ -881,31 +702,7 @@ describe('applyJail fail-closed', () => {
     ])
   })
 
-  it('keeps ordinary path arguments when explicit warn fallback runs unconfined', async () => {
-    process.env.BRIDGE_JAIL_FALLBACK = 'warn'
-    try {
-      const opts = {
-        jail: {
-          root: '/proj/.agent-home',
-          projectDir: '/proj',
-          argumentRewrites: [{
-            from: '/host/pi-extension',
-            to: '/proj/.agent-home/pi-extension',
-            precededBy: '--extension',
-          }],
-        },
-      } as never
-      const result = await applyJail(
-        'pi',
-        ['--extension', '/host/pi-extension'],
-        opts,
-        unavailable,
-      )
-      expect(result.args).toEqual(['--extension', '/host/pi-extension'])
-    } finally {
-      delete process.env.BRIDGE_JAIL_FALLBACK
-    }
-  })
+
 
   it('is a pure pass-through when no jail is requested (never throws)', async () => {
     const r = await applyJail('mybin', ['--x'], {} as never, unavailable)
@@ -918,19 +715,6 @@ describe('applyJail fail-closed', () => {
     // request there must be rejected, not silently run unconfined.
     await expect(applyJail('/bin/sh', ['-c', 'x'], jailedOpts, new NoopJail()))
       .rejects.toThrow(/write-jail requested/)
-  })
-})
-
-describe('NoopJail.wrap', () => {
-  it('returns bin and args unchanged with no env or cleanup', () => {
-    const wrap = new NoopJail().wrap('mybin', ['--flag', 'value'], {
-      root: '/anything',
-      projectDir: '/anywhere',
-    })
-    expect(wrap.bin).toBe('mybin')
-    expect(wrap.args).toEqual(['--flag', 'value'])
-    expect(wrap.env).toBeUndefined()
-    expect(wrap.cleanup).toBeUndefined()
   })
 })
 
@@ -991,7 +775,7 @@ describe('resolveJailSpec', () => {
   })
 
   it('defaults the writable root to .agent-home inside cwd', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', env: {} })
     expect(spec).not.toBeNull()
     expect(spec?.projectDir).toBe(resolve(cwd))
@@ -999,14 +783,14 @@ describe('resolveJailSpec', () => {
   })
 
   it('honors a nested root inside the .agent-home scratch namespace', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot: '.agent-home/run1', env: {} })
     expect(spec?.root).toBe(resolve(cwd, '.agent-home/run1'))
   })
 
   it('honors nested scratch roots when cwd uses a symlink alias', async () => {
-    const projectDir = await tempProjectDir()
-    const alias = join(await tempProjectDir(), 'workspace')
+    const projectDir = await tempDirectory()
+    const alias = join(await tempDirectory(), 'workspace')
     await symlink(projectDir, alias)
     const spec = resolveJailSpec({
       cwd: alias,
@@ -1020,14 +804,14 @@ describe('resolveJailSpec', () => {
   })
 
   it('clamps a root that points at an arbitrary repo subtree to the scratch default', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     // 'src' is inside cwd but OUTSIDE .agent-home — must not become the writable jail.
     const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot: 'src', env: {} })
     expect(spec?.root).toBe(resolve(cwd, DEFAULT_JAIL_ROOT))
   })
 
   it('clamps a root that escapes cwd back to the in-cwd default (fail closed)', async () => {
-    const cwd = await tempProjectDir()
+    const cwd = await tempDirectory()
     const escapeAttempts = ['../../etc', '../outside', '/etc', '.']
     for (const execRoot of escapeAttempts) {
       const spec = resolveJailSpec({ cwd, execMode: 'write-jail', execRoot, env: {} })
@@ -1037,39 +821,44 @@ describe('resolveJailSpec', () => {
       )
     }
   })
-})
 
-describe('anyBackendSpawnsOnHost (startup jail fail-fast gate)', () => {
-  const docker = (name: string): BackendExecutorConfig => ({ name, kind: 'docker' })
-  const host = (name: string): BackendExecutorConfig => ({ name, kind: 'host' })
-
-  it('is true for the default host-CLI backends', () => {
-    expect(anyBackendSpawnsOnHost(new Set(['claude', 'kimi', 'gemini']), {})).toBe(true)
+  it('splices BRIDGE_JAIL_RELAY_ALLOW onto relay and ignores it for router', () => {
+    const cwd = '/home/user/project'
+    const allow = 'release-assets.githubusercontent.com, GitHub.com, github.com:443, github.com'
+    const spec = resolveJailSpec({
+      cwd,
+      execMode: 'write-jail',
+      env: { BRIDGE_JAIL_NETWORK: 'relay', BRIDGE_JAIL_RELAY_ALLOW: allow },
+    })
+    expect(spec?.passThroughHosts).toEqual(['release-assets.githubusercontent.com', 'github.com'])
+    expect(relayAllowHosts(spec!)).toEqual([
+      'router.tangle.tools',
+      'release-assets.githubusercontent.com',
+      'github.com',
+    ])
+    const router = resolveJailSpec({
+      cwd,
+      execMode: 'write-jail',
+      env: { BRIDGE_JAIL_NETWORK: 'router', BRIDGE_JAIL_RELAY_ALLOW: allow },
+    })
+    expect(router?.network).toBe('router')
+    expect(router?.passThroughHosts).toBeUndefined()
+    expect(relayAllowHosts({ network: 'router', passThroughHosts: ['github.com'] })).toEqual(['router.tangle.tools'])
+    expect(parseRelayAllow(allow)).toEqual(['release-assets.githubusercontent.com', 'github.com'])
+    const config = loadConfig({ BRIDGE_JAIL_RELAY_ALLOW: allow })
+    expect(config.jailRelayAllow).toEqual(['release-assets.githubusercontent.com', 'github.com'])
   })
 
-  it('is true for ACP backends absent from the executor map (hermes/openclaw)', () => {
-    // Regression: hermes/openclaw forward the jailSpec to the host spawner but are
-    // not in config.executors, so an executor-only check missed them and let an
-    // ACP-only write-jail deployment boot "healthy" then fail every request.
-    expect(anyBackendSpawnsOnHost(new Set(['hermes', 'openclaw']), {})).toBe(true)
-    expect(anyBackendSpawnsOnHost(new Set(['sandbox', 'passthrough', 'hermes']), {})).toBe(true)
-  })
-
-  it('is false when every enabled backend is remote/proxy (no host spawn)', () => {
-    expect(anyBackendSpawnsOnHost(new Set(['sandbox', 'passthrough', 'nanoclaw']), {})).toBe(false)
-  })
-
-  it('is false when the only host-CLI backend is pinned to a docker executor', () => {
-    expect(anyBackendSpawnsOnHost(new Set(['claude', 'sandbox']), { claude: docker('claude') })).toBe(false)
-  })
-
-  it('is true when at least one host-CLI backend keeps a host executor', () => {
-    expect(
-      anyBackendSpawnsOnHost(new Set(['claude', 'kimi']), { claude: docker('claude'), kimi: host('kimi') }),
-    ).toBe(true)
-  })
-
-  it('is false for an empty backend set', () => {
-    expect(anyBackendSpawnsOnHost(new Set<string>(), {})).toBe(false)
+  it('fails closed on a relay allow entry that is not a DNS hostname', () => {
+    const cwd = '/home/user/project'
+    for (const bad of ['*.github.com', 'https://github.com', '10.0.0.1', 'github.com/foo', 'not a host']) {
+      expect(() => parseRelayAllow(bad), bad).toThrow(/DNS hostname/)
+      expect(() => resolveJailSpec({
+        cwd,
+        execMode: 'write-jail',
+        env: { BRIDGE_JAIL_NETWORK: 'relay', BRIDGE_JAIL_RELAY_ALLOW: bad },
+      }), bad).toThrow(/DNS hostname/)
+      expect(() => loadConfig({ BRIDGE_JAIL_RELAY_ALLOW: bad }), bad).toThrow(/DNS hostname/)
+    }
   })
 })

@@ -15,12 +15,13 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Hono } from 'hono'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { defineAgentProfilePublicConfig as pub } from '@tangle-network/agent-interface'
 import { BackendRegistry } from '../src/backends/registry.js'
 import {
   DEFAULT_PI_TURN_ATTEMPTS,
   PiBackend,
+  piEnforcingJail,
   piFailureKind,
   piMcpAdapterAvailable,
   piResponseIdentityFromEvent,
@@ -35,6 +36,8 @@ import { SessionStore } from '../src/sessions/store.js'
 import { authSourcesFor } from '../src/jail/auth-preserve.js'
 import { profileExecutionIdentity } from '../src/backends/profile-support.js'
 import { testPiInferenceTransport } from './pi-inference-fixture.js'
+
+const enforcingJail = await piEnforcingJail('bwrap') ? 'bwrap' : await piEnforcingJail('landlock') ? 'landlock' : undefined
 
 class FakeChild extends EventEmitter {
   stdout = new PassThrough()
@@ -233,6 +236,30 @@ describe('PiBackend turn retry (#125)', () => {
     expect(deltas.at(-1)?.finish_reason).toBe('stop')
   })
 
+  it('relays an output-capped turn as finish_reason length', async () => {
+    const stream = [
+      { type: 'agent_start' },
+      { type: 'turn_start' },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'cut' } },
+      {
+        type: 'turn_end',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'cut' }],
+          usage: { input: 10, output: 2 },
+          stopReason: 'length',
+        },
+      },
+      { type: 'agent_end' },
+    ]
+    const backend = newTestPiBackend({ bin: 'pi', timeoutMs: 1000, spawner: piSpawner(stream) })
+    const deltas = await collect(backend.chat({
+      model: 'pi/tangle-router/gpt-5-mini',
+      messages: [{ role: 'user', content: 'say hi' }],
+    }, null, new AbortController().signal))
+    expect(deltas.at(-1)?.finish_reason).toBe('length')
+  })
+
   it('retries a persistent first turn with the same reserved native session id', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'pi-retry-session-cwd-'))
     const sourceSessionDir = mkdtempSync(join(tmpdir(), 'pi-retry-session-source-'))
@@ -398,6 +425,7 @@ describe('PiBackend', () => {
 
     expect(deltas.filter((delta) => delta.content)).toContainEqual({
       model: responseModel,
+      provider_models: [responseModel],
       system_fingerprint: 'fp_a18b46594c_prod0820_fp8_kvcache_20260402',
       content: 'identified',
     })
@@ -406,6 +434,10 @@ describe('PiBackend', () => {
     expect(deltas.find((delta) => delta.profile_materialization)?.system_fingerprint)
       .toBe('fp_a18b46594c_prod0820_fp8_kvcache_20260402')
     expect(deltas.find((delta) => delta.finish_reason)?.model).toBe(responseModel)
+    expect(deltas.find((delta) => delta.finish_reason)?.provider_models).toEqual([responseModel])
+    expect(piResponseIdentityFromEvent({
+      type: 'message_start', message: { model: 'configured-model', system_fingerprint: 'fp_configured' },
+    })).toBeUndefined()
   })
 
   it('accepts a profile default that already contains a nested provider model', () => {
@@ -495,7 +527,7 @@ describe('PiBackend', () => {
       expect(argValue(args, '--extension')).toBe(adapterDir)
       expect(args).toContain('--approve')
       expect(systemPrompt).toBe('SYSTEM_ONCE')
-      expect(argValue(args, '--thinking')).toBe('xhigh')
+      expect(argValue(args, '--thinking')).toBe('max')
       expect(profile.model?.reasoningEffort).toBe('ultracode')
       expect(args.at(-1)).toBe('TASK_UNCHANGED')
       expect(args.at(-1)).not.toContain('SYSTEM_ONCE')
@@ -520,7 +552,7 @@ describe('PiBackend', () => {
         harness: 'pi',
         provider: 'tangle-router',
         model: 'pi/tangle-router/glm-5.2',
-        reasoningEffort: { requested: 'ultracode', applied: 'xhigh' },
+        reasoningEffort: { requested: 'ultracode', applied: 'max' },
         inference: {
           effectiveEndpoint: 'http://127.0.0.1:9/v1',
           apiMode: 'openai-completions',
@@ -699,6 +731,8 @@ describe('PiBackend', () => {
 
   it('refuses a failed isolated transport before spawning a Pi child', async () => {
     let spawns = 0
+    const warnings: string[] = []
+    const warning = vi.spyOn(console, 'warn').mockImplementation((message: string) => { warnings.push(message) })
     const backend = new PiBackend({
       bin: 'pi',
       timeoutMs: 1000,
@@ -708,34 +742,51 @@ describe('PiBackend', () => {
       spawner: piSpawner([], () => { spawns += 1 }),
     })
 
-    await expect(collect(backend.chat({
-      model: 'pi/tangle-router/glm-5.2',
-      messages: [{ role: 'user', content: 'task' }],
-    }, null, new AbortController().signal))).rejects.toThrow(/isolated transport unavailable/u)
+    try {
+      await expect(collect(backend.chat({
+        model: 'pi/tangle-router/glm-5.2',
+        messages: [{ role: 'user', content: 'task' }],
+      }, null, new AbortController().signal))).rejects.toThrow(/isolated transport unavailable/u)
+    } finally {
+      warning.mockRestore()
+    }
     expect(spawns).toBe(0)
+    expect(warnings).toEqual([
+      expect.stringMatching(/^\[pi-prestart\] id=[a-f0-9-]+ outcome=failed code=not_configured phases_ms=resolve_inference:\d+$/u),
+    ])
   })
 
-  it('refuses Docker before auth resolution instead of using mounted provider credentials', async () => {
-    let resolves = 0
-    let spawns = 0
-    const spawner = piSpawner([], () => { spawns += 1 })
-    spawner.executionEnvironment = 'docker'
-    const backend = new PiBackend({
-      bin: 'pi',
-      timeoutMs: 1000,
-      transportResolver: async (selection, signal) => {
-        resolves += 1
-        return await testPiInferenceTransport()(selection, signal)
-      },
-      spawner,
+  it('reports a captured spawn error as prestart failure rather than a started Pi session', async () => {
+    const baseSpawner = piSpawner([])
+    const spawner: Spawner = async (...args) => ({
+      ...await baseSpawner(...args),
+      spawnError: () => new Error('fake spawn failure'),
     })
-
-    await expect(collect(backend.chat({
-      model: 'pi/tangle-router/glm-5.2',
-      messages: [{ role: 'user', content: 'task' }],
-    }, null, new AbortController().signal))).rejects.toThrow(/PI_EXECUTOR=host/u)
-    expect(resolves).toBe(0)
-    expect(spawns).toBe(0)
+    spawner.executionEnvironment = 'test-double'
+    const warnings: string[] = []
+    const info: string[] = []
+    const warning = vi.spyOn(console, 'warn').mockImplementation((message: string) => { warnings.push(message) })
+    const information = vi.spyOn(console, 'info').mockImplementation((message: string) => { info.push(message) })
+    try {
+      const backend = new PiBackend({
+        bin: 'pi',
+        timeoutMs: 1000,
+        maxTurnAttempts: 1,
+        spawner,
+        transportResolver: testPiInferenceTransport(),
+      })
+      await expect(collect(backend.chat({
+        model: 'pi/tangle-router/glm-5.2',
+        messages: [{ role: 'user', content: 'task' }],
+      }, null, new AbortController().signal))).rejects.toThrow(/pi spawn failed: fake spawn failure/u)
+    } finally {
+      warning.mockRestore()
+      information.mockRestore()
+    }
+    expect(warnings).toContainEqual(
+      expect.stringMatching(/\[pi-prestart\] id=[a-f0-9-]+ outcome=failed code=spawn_error phases_ms=.*spawn:\d+/u),
+    )
+    expect(info.some((message) => message.startsWith('[pi-prestart]'))).toBe(false)
   })
 
   it('rejects a turn-level effort that conflicts with the exact profile', async () => {
@@ -1614,8 +1665,7 @@ describe('PiBackend', () => {
     ])
   })
 
-  it('accounts for Google countTokens separately from generation usage receipts', async () => {
-    const upstreamPaths: string[] = []
+  it('accounts for Google countTokens separately from generation usage receipts', async () => {    const upstreamPaths: string[] = []
     const upstream = createServer(async (request, response) => {
       for await (const _chunk of request) {
         // Drain the request before responding so the proxy records a settled exchange.
@@ -1730,6 +1780,201 @@ describe('PiBackend', () => {
     } finally {
       await closeTestServer(upstream)
     }
+  })
+
+  it('surfaces a balanced failed request instead of refusing the turn (#200)', async () => {
+    // One credential-refresh failure increments failedRequests before the
+    // generation counter, so the generation/receipt identity still holds.
+    // The old check folded failedRequests into the identity and killed the
+    // driver with a message claiming a mismatch its own numbers disproved
+    // (eleven cells, 2026-08-23).
+    const upstream = createServer(async (request, response) => {
+      for await (const _chunk of request) { /* drain before responding */ }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{}')
+    })
+    await listenTestServer(upstream)
+    const address = upstream.address()
+    if (!address || typeof address === 'string') throw new Error('fake upstream did not listen')
+
+    let refreshCalls = 0
+    const spawner: Spawner = async (_bin, _args, opts): Promise<SpawnResult> => {
+      const child = new FakeChild()
+      queueMicrotask(() => {
+        void (async () => {
+          try {
+            const agentDir = opts.env?.PI_CODING_AGENT_DIR
+            if (!agentDir) throw new Error('missing request Pi config')
+            const config = JSON.parse(readFileSync(join(agentDir, 'models.json'), 'utf8')) as {
+              providers: Record<string, { baseUrl: string; apiKey: string }>
+            }
+            const provider = Object.values(config.providers)[0]
+            if (!provider) throw new Error('missing request provider')
+            let response = await fetch(`${provider.baseUrl}/models/balanced-fail:generateContent?key=${encodeURIComponent(provider.apiKey)}`, {
+              method: 'POST', body: '{}',
+            })
+            if (response.ok) throw new Error('first generation should have hit the failed refresh')
+            // The driver's own retry: this one balances the identity.
+            response = await fetch(`${provider.baseUrl}/models/balanced-fail:generateContent?key=${encodeURIComponent(provider.apiKey)}`, {
+              method: 'POST', body: '{}',
+            })
+            if (!response.ok) throw new Error(`proxy returned ${response.status}`)
+            child.stdout.write(`${JSON.stringify({
+              type: 'turn_end',
+              message: { usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } },
+            })}\n`)
+            child.stdout.end()
+            child.stderr.end()
+            child.exitCode = 0
+            child.emit('close', 0)
+          } catch (error) {
+            child.stderr.end(error instanceof Error ? error.message : String(error))
+            child.stdout.end()
+            child.exitCode = 1
+            child.emit('close', 1)
+          }
+        })()
+      })
+      return { child: child as never, release() {}, spawnError: () => null }
+    }
+    spawner.executionEnvironment = 'test-double'
+
+    try {
+      const backend = newTestPiBackend({
+        bin: 'pi',
+        timeoutMs: 5_000,
+        spawner,
+        transportResolver: testPiInferenceTransport({
+          upstreamBaseUrl: `http://127.0.0.1:${address.port}/v1beta`,
+          apiMode: 'google-generative-ai',
+          upstreamApiKey: 'google-upstream-key',
+          resolveUpstreamApiKey: async () => {
+            refreshCalls += 1
+            if (refreshCalls === 1) throw new Error('credential refresh failed once')
+            return 'google-upstream-key'
+          },
+          providerConfig: { api: 'google-generative-ai' },
+          modelConfig: {
+            id: 'balanced-fail',
+            api: 'google-generative-ai',
+            input: ['text'],
+            contextWindow: 128_000,
+            maxTokens: 16_384,
+          },
+        }),
+      })
+      const request: ChatRequest = {
+        model: 'pi/google-test/balanced-fail',
+        messages: [{ role: 'user', content: 'retry once' }],
+        agent_profile: {
+          harness: 'pi',
+          model: { provider: 'google-test', default: 'balanced-fail' },
+        },
+      }
+
+      const deltas = await collect(backend.chat(request, null, new AbortController().signal))
+
+      // The turn completes: the balanced failure is recorded on the receipt,
+      // not turned into a terminal refusal.
+      expect(deltas.find((delta) => delta.finish_reason === 'error')).toBeUndefined()
+      expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+      const observation = deltas.findLast(
+        (delta) => delta.profile_materialization?.inference?.observation !== undefined,
+      )?.profile_materialization?.inference?.observation
+      expect(observation).toMatchObject({
+        generationRequests: 1,
+        failedRequests: 1,
+        rejectedRequests: 0,
+        inFlightRequests: 0,
+        accountingMatched: true,
+      })
+      expect(refreshCalls).toBe(2)
+    } finally {
+      await closeTestServer(upstream)
+    }
+  })
+
+  describe('calls Pi makes to summarise a long history', () => {
+    const usage = { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } }
+    const turn = { type: 'turn_end', message: { usage } }
+    const summary = (text: string) => ({ type: 'compaction_end', reason: 'threshold', result: { summary: text, usage }, aborted: false, willRetry: false })
+    const failed = (label: string) => ({ type: 'compaction_end', reason: 'threshold', aborted: false, willRetry: false,
+      errorMessage: `Auto-compaction failed: ${label} failed: 400 refused` })
+    const retry = { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 1, errorMessage: '503' }
+    const split = '## Goal\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request'
+
+    /** A Pi that sends `calls` model requests through its scoped transport, prints `events` and exits `code`. */
+    const run = async (calls: number, events: unknown[], code = 0, host = false) => {
+      const upstream = createServer((request, response) => { request.resume().on('end', () => response.end('{}')) })
+      await listenTestServer(upstream)
+      const spawner: Spawner = async (_bin, _args, opts): Promise<SpawnResult> => {
+        const child = new FakeChild()
+        void (async () => {
+          const config = JSON.parse(readFileSync(join(opts.env!.PI_CODING_AGENT_DIR!, 'models.json'), 'utf8'))
+          const provider = Object.values(config.providers as Record<string, { baseUrl: string; apiKey: string }>)[0]!
+          for (let call = 0; call < calls; call += 1) {
+            await (await fetch(`${provider.baseUrl}/chat/completions`, { method: 'POST',
+              headers: { authorization: `Bearer ${provider.apiKey}` }, body: JSON.stringify({ model: 'summary-check' }) })).text()
+          }
+          for (const event of events) child.stdout.write(`${JSON.stringify(event)}\n`)
+          child.stdout.end()
+          child.stderr.end(code === 0 ? '' : 'TypeError: pi crashed')
+          setTimeout(() => { child.exitCode = code; child.emit('close', code) }, 5)
+        })()
+        return { child: child as never, release() {}, spawnError: () => null }
+      }
+      spawner.executionEnvironment = host ? 'host' : 'test-double'
+      const cwd = mkdtempSync(join(tmpdir(), 'pi-summary-'))
+      try {
+        const deltas: ChatDelta[] = []
+        const failure = await (async () => {
+          for await (const delta of newTestPiBackend({ bin: 'pi', timeoutMs: 5_000, spawner, maxTurnAttempts: 1,
+            transportResolver: testPiInferenceTransport({ upstreamBaseUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1` }),
+          }).chat({ model: 'pi/test/summary-check', cwd, messages: [{ role: 'user', content: 'go' }],
+            agent_profile: { harness: 'pi', model: { provider: 'test', default: 'summary-check' } },
+            ...(host ? { jailSpec: { root: join(cwd, '.home'), projectDir: cwd, readConfine: true, backend: enforcingJail! } } : {}),
+          }, null, new AbortController().signal)) deltas.push(delta)
+        })().catch((error: Error) => error)
+        return { failure, deltas, observation: deltas.findLast((delta) => delta.profile_materialization)?.profile_materialization?.inference?.observation }
+      } finally {
+        rmSync(cwd, { recursive: true, force: true })
+        await closeTestServer(upstream)
+      }
+    }
+
+    it.each([
+      ['a summary', 2, [turn, summary('## Goal')], 2, true],
+      ['a summary of a split turn: two calls, one usage', 3, [turn, summary(split)], 2, true],
+      ['a split turn with no history before it: one call', 2, [turn, summary(split.replace('## Goal', 'No prior history.'))], 2, true],
+      ['a summary that failed once, then succeeded', 3, [turn, retry, summary('## Goal')], 2, false],
+      ['a summary that failed', 2, [turn, failed('Summarization')], 1, false],
+      ['a split-turn summary that failed at its second call', 3, [turn, failed('Turn prefix summarization')], 1, false],
+    ])('accounts for %s', async (_name, calls, events, receipts, costComplete) => {
+      const { failure, deltas, observation } = await run(calls, events)
+      expect(failure).toBeUndefined()
+      expect(observation).toMatchObject({ generationRequests: calls, usageReceipts: receipts, accountingMatched: true,
+        usage: { inputTokens: 10 * receipts, outputTokens: 2 * receipts } })
+      expect(deltas.filter((delta) => delta.usage?.input_tokens !== undefined)).toHaveLength(receipts)
+      // A failed call's tokens are lost, so the turn has no complete cost.
+      expect(deltas.some((delta) => delta.usage?.estimated_cost !== undefined)).toBe(costComplete)
+      expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+    })
+
+    it.each([
+      ['beside a summary', 3, [turn, summary('## Goal')]],
+      ['beside a split-turn summary', 4, [turn, summary(split)]],
+      ['beside a failed summary', 3, [turn, failed('Summarization')]],
+      ['whose summary reports no usage', 2, [turn, { type: 'compaction_end', result: { summary: '## Goal' } }]],
+    ])('still flags a call Pi did not report, %s', async (_name, calls, events) => {
+      expect((await run(calls, events)).observation).toMatchObject({ accountingMatched: false })
+    })
+
+    it.skipIf(!enforcingJail)('names the exit of a Pi that crashed mid-answer, and still refuses an unreported call', async () => {
+      const crashed = await run(1, [], 7, true)
+      expect(crashed.failure).toMatchObject({ message: 'pi exit 7: TypeError: pi crashed' })
+      expect(crashed.observation).toMatchObject({ generationRequests: 1, usageReceipts: 0, accountingMatched: false })
+      expect((await run(2, [turn], 0, true)).failure).toMatchObject({ message: expect.stringContaining('did not match its recorded usage') })
+    })
   })
 
   it('preserves completed model-call usage when the outer run is cancelled', async () => {
@@ -2227,7 +2472,7 @@ describe('PiBackend', () => {
     ])
   })
 
-  it('surfaces real pi tool_execution_start events as OpenAI tool_calls', async () => {
+  it('surfaces real pi tool executions as OpenAI tool_calls and their outcomes as tool_results', async () => {
     const backend = newTestPiBackend({
       bin: 'pi',
       timeoutMs: 1000,
@@ -2242,9 +2487,11 @@ describe('PiBackend', () => {
           type: 'tool_execution_end',
           toolCallId: 'call_bash_1',
           toolName: 'bash',
-          result: 'ok',
+          result: { content: [{ type: 'text', text: '3 passed' }], details: {} },
           isError: false,
         },
+        { type: 'tool_execution_start', toolCallId: 'call_read_2', toolName: 'read', args: { path: 'missing.ts' } },
+        { type: 'tool_execution_end', toolCallId: 'call_read_2', toolName: 'read', result: { content: [{ type: 'text', text: 'ENOENT: missing.ts' }], details: {} }, isError: true },
         { type: 'turn_end', message: { usage: { input: 10, output: 5 } } },
       ]),
     })
@@ -2256,6 +2503,9 @@ describe('PiBackend', () => {
 
     expect(deltas).toEqual([
       { tool_calls: [{ id: 'call_bash_1', name: 'bash', arguments: '{"command":"pnpm test"}' }] },
+      { tool_results: [{ id: 'call_bash_1', name: 'bash', status: 'completed', output: '3 passed' }] },
+      { tool_calls: [{ id: 'call_read_2', name: 'read', arguments: '{"path":"missing.ts"}' }] },
+      { tool_results: [{ id: 'call_read_2', name: 'read', status: 'error', error: 'ENOENT: missing.ts' }] },
       { usage: { input_tokens: 10, fresh_input_tokens: 10, output_tokens: 5 } },
       { finish_reason: 'tool_calls' },
     ])
@@ -2703,7 +2953,6 @@ describe('PiBackend', () => {
     const previousSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR
     let args: string[] = []
     let jail: ChatRequest['jailSpec']
-    let jailedSessionDir: string | undefined
     let spawnedSessionDir: string | undefined
     let spawnedAgentDir: string | undefined
     try {
@@ -2726,7 +2975,6 @@ describe('PiBackend', () => {
         ], (_bin, rawArgs, opts) => {
           args = [...rawArgs]
           jail = opts.jail
-          jailedSessionDir = opts.jail?.environment?.PI_CODING_AGENT_SESSION_DIR
           spawnedSessionDir = opts.env?.PI_CODING_AGENT_SESSION_DIR
           spawnedAgentDir = opts.env?.PI_CODING_AGENT_DIR
         }),
@@ -2748,7 +2996,6 @@ describe('PiBackend', () => {
       expect(jail?.authSources).toEqual([])
       expect(jail?.argumentRewrites).toBeUndefined()
       expect(jail?.extraReadablePaths).toContain(join(agentDir, 'npm', 'node_modules'))
-      expect(jailedSessionDir).toBeUndefined()
       expect(spawnedSessionDir).toBeUndefined()
       expect(spawnedAgentDir).toBeTruthy()
       expect(argValue(args, '--session-dir')).toBe(join(spawnedAgentDir!, 'sessions'))

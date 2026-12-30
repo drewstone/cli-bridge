@@ -6,23 +6,40 @@ packages:
 # must NOT become a standing bypass of that supply-chain control. Each entry is dead weight
 # once its version is older than the minimum release age.
 minimumReleaseAgeExclude:
-  - '@tangle-network/agent-profile-materialize@0.16.0'
-  - '@tangle-network/agent-profile-materialize@0.19.2'
-  - '@tangle-network/agent-trace-contract@1.0.2'
-  - '@tangle-network/agent-interface@1.8.0 || 1.9.0'
-  - '@tangle-network/agent-interface@2.6.1'
-  - '@tangle-network/agent-eval@0.182.0'
-  - '@tangle-network/agent-runtime@0.231.1'
-  - '@tangle-network/sandbox@0.37.1'
+  # Our own scope installs as soon as it publishes: only our gated, provenance-signed
+  # release workflow publishes it. The first matching entry decides, so a per-version
+  # entry for this scope would never be read.
+  - '@tangle-network/*'
+  - '@hono/node-server@2.1.5'
+  - '@openai/codex@0.172.0'
+  - '@types/node@26.6.5'
+  - 'hono@4.13.14'
+  - 'tsx@4.23.15'
+  - 'typescript@7.0.2'
+  - 'vitest@5.0.5'
+  - 'zod@4.6.7'
 
-# Dependencies allowed to run install scripts. better-sqlite3 needs its install script to
-# obtain the native binding the session store loads; esbuild needs its platform binary.
-# pnpm 11 reads `allowBuilds`; pnpm 9/10 read `onlyBuiltDependencies`. Both are listed so a
-# fresh clone installs the same way whichever major the developer or runner has.
+# Dependencies allowed to run install scripts. esbuild (under tsx, a development dependency) needs its platform binary.
 allowBuilds:
-  better-sqlite3: true
   esbuild: true
 
-onlyBuiltDependencies:
-  - better-sqlite3
-  - esbuild
+overrides:
+  '@tangle-network/agent-interface': 5.10.56
+  zod: 4.6.7
+  # Pi 1.0.2 (tests/runtime-consumer) asks for these by range. The deployed Bridge's Pi has 1.2.0 of each. Each entry
+  # holds only under Pi: agent-runtime keeps its own versions.
+  '@earendil-works/pi-coding-agent>@earendil-works/chord': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-agent-core': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-ai': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-codemode': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-mcp': 1.2.0
+  '@earendil-works/pi-coding-agent>@earendil-works/pi-tui': 1.2.0
+  '@earendil-works/pi-agent-core@1.2.0>@earendil-works/pi-ai': 1.2.0
+  '@earendil-works/pi-ai@1.2.0>@earendil-works/pi-telemetry': 1.2.0
+
+# agent-container#29720, carried until the Bridge moves to sdk-cli-runner 0.3.164 or later: an ACP tool update's
+# content replaces the last one, and an update that only repeats "running" is dropped.
+# The opencode-http part is not in 0.3.164: the provider's own words when OpenCode records its error as JSON, from
+# agent-container's fix/opencode-provider-reason.
+patchedDependencies:
+  '@tangle-network/sdk-cli-runner@0.3.102': patches/sdk-cli-runner@0.3.102.patch

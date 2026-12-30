@@ -7,10 +7,11 @@
  * failure the reader can turn into a real HTTP status.
  */
 
-import type { ChatDelta } from '../backends/types.js'
+import type { ChatDelta, ChatRequest } from '../backends/types.js'
 import { BackendReportedFailureError, describeRunFailure, reasonForTerminalDelta } from './error-shape.js'
 import type { RunReplayLog } from './replay-log.js'
 import type { RunStatus } from './types.js'
+import { FinalOutput } from './final-output.js'
 
 export interface DeltaStreamHost {
   readonly runId: string
@@ -24,11 +25,22 @@ export interface DeltaStreamHost {
   setSetupError(error: unknown): void
   /** Mark the run unknown when replay persistence cannot commit an event. */
   markDurabilityUnknown(error: unknown): void
-  finish(status: Exclude<RunStatus, 'running'>): void
+  finish(status: Exclude<RunStatus, 'running'>): Promise<void>
 }
 
 export interface DeltaStreamOptions {
   terminalReceipt?: () => ChatDelta['profile_materialization'] | undefined
+  requireFinalOutput?: boolean
+}
+
+/** Bind the chat request's terminal evidence and JSON contract at the common stream boundary. */
+export function chatCompletionDeltaOptions(
+  request: Pick<ChatRequest, 'profile_materialization_receipt' | 'responseFormat'>,
+): DeltaStreamOptions {
+  return {
+    terminalReceipt: () => request.profile_materialization_receipt,
+    requireFinalOutput: request.responseFormat?.type === 'json_object',
+  }
 }
 
 export class DeltaRunStream {
@@ -51,16 +63,28 @@ export class DeltaRunStream {
   async pump(source: AsyncIterable<ChatDelta>, options: DeltaStreamOptions = this.options): Promise<void> {
     try {
       let outcome: 'done' | 'error' = 'done'
+      const final = new FinalOutput()
+      let terminal: Pick<ChatDelta, 'finish_reason'> | undefined
       for await (const delta of source) {
-        this.log.append(this.withTerminalReason(delta))
+        final.observe(delta)
+        const failed = delta.finish_reason === 'error' || delta.finish_reason === 'timeout'
+        if (delta.finish_reason && !failed) {
+          const { finish_reason, ...evidence } = delta
+          terminal = { finish_reason }
+          if (Object.keys(evidence).length) await this.log.append(evidence)
+        } else await this.log.append(this.withTerminalReason(delta))
         if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') {
           outcome = 'error'
         }
       }
-      this.host.finish(this.host.signal.aborted ? 'cancelled' : outcome)
+      if (outcome === 'done' && !this.host.signal.aborted) {
+        const output = final.result(options.requireFinalOutput === true)
+        if (terminal || output) await this.log.append({ ...terminal, ...output })
+      }
+      await this.host.finish(this.host.signal.aborted ? 'cancelled' : outcome)
     } catch (error) {
       if (this.host.signal.aborted) {
-        this.host.finish('cancelled')
+        await this.host.finish('cancelled')
       } else {
         this.host.setFailure(error)
         if (this.log.lastSeq() === 0) this.host.setSetupError(error)
@@ -70,13 +94,13 @@ export class DeltaRunStream {
         // process's stdout.
         try {
           const receipt = options.terminalReceipt?.()
-          if (receipt) this.log.append({ profile_materialization: receipt })
-          this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
-          this.host.finish('error')
+          if (receipt) await this.log.append({ profile_materialization: receipt })
+          await this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
+          await this.host.finish('error')
         } catch (persistenceError) {
           this.host.setFailure(persistenceError)
           this.host.markDurabilityUnknown(persistenceError)
-          this.host.finish('unknown')
+          await this.host.finish('unknown')
         }
         console.error(`[cli-bridge] run ${this.host.runId} failed:`, error)
       }
@@ -84,11 +108,16 @@ export class DeltaRunStream {
   }
 
   /** Commit a claimed run whose admission/backend setup failed before `pump()`. */
-  failSetup(error: unknown): void {
+  async failSetup(error: unknown): Promise<void> {
     this.host.setSetupError(error)
     this.host.setFailure(error)
-    this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
-    this.host.finish(this.host.signal.aborted ? 'cancelled' : 'error')
+    try {
+      await this.log.append({ finish_reason: 'error', error: describeRunFailure(error) })
+      await this.host.finish(this.host.signal.aborted ? 'cancelled' : 'error')
+    } catch (persistenceError) {
+      this.host.markDurabilityUnknown(persistenceError)
+      await this.host.finish('unknown')
+    }
   }
 
   /**
@@ -113,7 +142,9 @@ export class DeltaRunStream {
       }
     }
     const reason = reasonForTerminalDelta(finishReason, delta.error, 'the backend')
-    this.host.recordFailure(new BackendReportedFailureError(reason.message, reason.type))
+    this.host.recordFailure(new BackendReportedFailureError(reason.message, reason.type, {
+      nativeProvider: reason.resetAt === undefined ? undefined : { resetAt: reason.resetAt },
+    }))
     return { ...delta, error: reason }
   }
 }

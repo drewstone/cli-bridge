@@ -11,7 +11,7 @@
 import type { NativeSession } from '../../backends/types.js'
 import type { Run, RunRegistry } from '../../runs/registry.js'
 import type { RunSnapshot } from '../../runs/registry.js'
-import type { RetainedSessionRecord, RetainedSessionStatus, SessionStore } from '../store.js'
+import type { RetainedRunAdmission, RetainedSessionRecord, RetainedSessionStatus, SessionStore } from '../store.js'
 import { recordValue } from './json-values.js'
 import {
   type DurableRetainedRunSnapshot,
@@ -29,7 +29,18 @@ export class RetainedSessionState {
   constructor(
     private readonly store: SessionStore,
     private readonly runs: RunRegistry,
+    /** Whether this backend's runner continues a session by id in a new process. */
+    private readonly resumesById: (backend: string) => boolean = () => false,
   ) {}
+
+  /**
+   * The session's runner process is gone, and the next turn starts a new one that continues the runner's own
+   * session by id. True only when the last run recorded where it left the session.
+   */
+  reopens(record: RetainedSessionRecord): boolean {
+    return record.status === 'idle' && record.turns > 0 && !!record.internalId && record.runId !== null
+      && record.contextBoundary?.runId === record.runId && this.resumesById(record.backend)
+  }
 
   require(id: string): RetainedSessionRecord {
     let record = this.store.getRetained(id)
@@ -50,7 +61,8 @@ export class RetainedSessionState {
     if (
       !this.admissions.has(id) &&
       (record.status === 'running' || (record.status === 'idle' && record.turns > 0)) &&
-      !this.runs.nativeSession(id)
+      !this.runs.nativeSession(id) &&
+      !this.reopens(record)
     ) {
       this.store.updateRetained(id, { status: 'unknown' })
       record = this.store.getRetained(id)!
@@ -72,11 +84,13 @@ export class RetainedSessionState {
             : runStatus === 'unknown'
               ? 'unknown'
               : runStatus === 'cancelled'
-                ? 'cancelled'
+                // Idle once the cancelled runner is gone and the session can be reopened where it stopped.
+                ? record.status === 'idle' ? 'idle' : 'cancelled'
                 : runStatus === 'done'
                   ? 'idle'
                   : runStatus === 'error'
-                    ? 'unknown'
+                    // Idle once the failed turn's own boundary is recorded; until then nothing proves the session.
+                    ? record.status === 'idle' ? 'idle' : 'unknown'
                     : record.status
     return {
       id: record.id,
@@ -91,8 +105,11 @@ export class RetainedSessionState {
       created_at: new Date(record.createdAt).toISOString(),
       updated_at: new Date(record.lastUsedAt).toISOString(),
       capabilities: record.capabilities,
+      host_configuration: record.metadata.host_configuration === 'user' ? 'user' : 'isolated',
       profile_materialization_receipt: record.profileMaterializationReceipt,
       context_boundary: record.contextBoundary,
+      ...(recordedRunnerControls(record.metadata).length > 0
+        ? { controls: Object.fromEntries(recordedRunnerControls(record.metadata)) } : {}),
       ...(run ? { run } : {}),
     }
   }
@@ -101,24 +118,7 @@ export class RetainedSessionState {
     const live = this.runs.get(runId)
     if (live) return live.snapshot()
     const admission = this.store.getRetainedRun(runId)
-    if (!admission) return null
-    const persisted = retainedRunSnapshot(
-      admission.snapshot,
-      admission.runId,
-      admission.executionId,
-      admission.requestDigest,
-      admission.sessionId,
-      { provider: admission.provider, environmentId: admission.environmentId },
-    )
-    return persisted.terminal
-      ? persisted
-      : unknownRunSnapshot(
-          admission.runId,
-          admission.executionId,
-          admission.requestDigest,
-          admission.sessionId,
-          { provider: admission.provider, environmentId: admission.environmentId },
-        )
+    return admission ? durableRunSnapshot(admission) : null
   }
 
   /**
@@ -162,6 +162,11 @@ export class RetainedSessionState {
   }
 
   recordUnexpectedNativeClose(sessionId: string, runId: string, requestDigest: string, reason: Error): void {
+    const idle = this.store.getRetained(sessionId)
+    if (idle?.runId === runId && this.reopens(idle)) {
+      console.error(`[cli-bridge] the idle runner of retained session ${JSON.stringify(sessionId)} exited; its next turn reopens it:`, reason)
+      return
+    }
     const run = this.runs.get(runId)
     if (run) this.markUnknown(sessionId, runId, requestDigest, run)
     else {
@@ -194,14 +199,24 @@ export class RetainedSessionState {
   }
 }
 
+/** A persisted run's snapshot; a non-terminal one is unknown until its owner reconciles it. */
+export function durableRunSnapshot(admission: RetainedRunAdmission): DurableRetainedRunSnapshot {
+  const coordinates = { provider: admission.provider, environmentId: admission.environmentId }
+  const persisted = retainedRunSnapshot(admission.snapshot, admission.runId, admission.executionId, admission.requestDigest, admission.sessionId, coordinates)
+  return persisted.terminal ? persisted
+    : unknownRunSnapshot(admission.runId, admission.executionId, admission.requestDigest, admission.sessionId, coordinates, persisted.model)
+}
+
 export function unknownRunSnapshot(
   runId: string,
   executionId: string,
   requestDigest: string,
   sessionId: string,
   coordinates: RetainedRunCoordinates,
+  model?: unknown,
 ): DurableRetainedRunSnapshot {
   return {
+    ...(typeof model === 'string' && model ? { model } : {}),
     id: runId,
     executionId,
     requestDigest,
@@ -241,11 +256,26 @@ export function retainedRunSnapshot(
     )
   }
   if (value.status === 'unknown') {
-    return unknownRunSnapshot(runId, executionId, requestDigest, sessionId, coordinates)
+    return unknownRunSnapshot(runId, executionId, requestDigest, sessionId, coordinates, value.model)
   }
   return {
     ...structuredClone(value),
     provider: coordinates.provider,
     environmentId: coordinates.environmentId,
   } as unknown as RunSnapshot
+}
+
+/** The metadata key that holds a session's mid-session control changes. */
+export const RUNNER_CONTROLS_KEY = 'runner_controls'
+
+/** A session's recorded control changes, in the order a runner applies them: model, effort, then mode. */
+export function recordedRunnerControls(metadata: Record<string, unknown>): Array<['model' | 'effort' | 'mode', string]> {
+  const recorded = metadata[RUNNER_CONTROLS_KEY]
+  if (!recorded || typeof recorded !== 'object' || Array.isArray(recorded)) return []
+  return (['model', 'effort', 'mode'] as const).flatMap((control) => {
+    const value = (recorded as Record<string, unknown>)[control]
+    // A mode outside the allowlist is never re-applied, whatever wrote it.
+    if (control === 'mode' && value !== 'default' && value !== 'plan') return []
+    return typeof value === 'string' && value.length > 0 ? [[control, value] as ['model' | 'effort' | 'mode', string]] : []
+  })
 }

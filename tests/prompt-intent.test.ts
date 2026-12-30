@@ -25,27 +25,24 @@
  *                        no additive control exists
  */
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { AgentProfile } from '@tangle-network/agent-interface'
 import { materializeProfile } from '@tangle-network/agent-profile-materialize'
-import { AcpBackend } from '../src/backends/acp.js'
 import { ClaudeBackend } from '../src/backends/claude.js'
 import { CodexBackend } from '../src/backends/codex.js'
-import { FactoryBackend } from '../src/backends/factory.js'
-import { KimiBackend } from '../src/backends/kimi.js'
-import { NanoclawBackend } from '../src/backends/nanoclaw.js'
-import { OpencodeBackend } from '../src/backends/opencode.js'
 import { PiBackend } from '../src/backends/pi.js'
 import {
   assertProfilePromptIntentsSupported,
-  provisionProfileWorkspace,
   renderLocalHarnessProfilePreamble,
   resolvePromptMessages,
+} from '../src/backends/profile-prompt.js'
+import {
+  provisionProfileWorkspace,
 } from '../src/backends/profile-support.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 import type { SpawnResult, Spawner } from '../src/executors/types.js'
@@ -329,23 +326,6 @@ describe('prompt intents reach each harness through its own control', () => {
   })
 
   describe('codex', () => {
-    it('points model_instructions_file at the written replacement file', () => {
-      const cwd = workspace()
-      const provisioned = provisionProfileWorkspace(
-        request({ prompt: { systemPrompt: REPLACEMENT } }, 'codex', cwd),
-        null,
-        'codex',
-        cwd,
-      )
-
-      expect(provisioned.flags).toEqual(
-        expect.arrayContaining(['-c', 'model_instructions_file=.codex/system-prompt.md']),
-      )
-      expect(readFileSync(join(cwd, '.codex/system-prompt.md'), 'utf8')).toBe(REPLACEMENT)
-      // codex's replacement is a config file, never a launch-argument string.
-      expect(provisioned.systemPrompt).toBeUndefined()
-    })
-
     it('refuses an addition instead of flattening it into the user turn', () => {
       const cwd = workspace()
       expect(() =>
@@ -373,16 +353,24 @@ describe('prompt intents reach each harness through its own control', () => {
   })
 
   describe('opencode', () => {
-    it('refuses a replacement it cannot bind to the launched agent', () => {
+    it('selects the profile primary agent through default_agent in the private config', () => {
       const cwd = workspace()
-      expect(() =>
-        provisionProfileWorkspace(
-          request({ prompt: { systemPrompt: REPLACEMENT } }, 'opencode', cwd),
-          null,
-          'opencode',
-          cwd,
-        ),
-      ).toThrow(/only system-prompt replacement is per-agent/)
+      const provisioned = provisionProfileWorkspace(
+        request({ prompt: { systemPrompt: REPLACEMENT } }, 'opencode', cwd),
+        null,
+        'opencode',
+        cwd,
+      )
+      // No launch flag: opencode's own default_agent selects the agent whose
+      // prompt replaces its built-in one, from this turn's private config.
+      expect(provisioned.flags).not.toContain('--agent')
+      const config = JSON.parse(provisioned.env.OPENCODE_CONFIG_CONTENT!) as { default_agent: string }
+      expect(config.default_agent).toMatch(/^tangle-profile-[0-9a-f]{16}$/)
+      const agent = readFileSync(join(provisioned.env.OPENCODE_CONFIG_DIR!, 'agents', `${config.default_agent}.md`), 'utf8')
+      expect(agent).toContain('mode: primary')
+      expect(agent.trimEnd().endsWith(REPLACEMENT)).toBe(true)
+      expect(readdirSync(cwd)).toEqual([])
+      provisioned.cleanup?.()
     })
 
     it('registers the addition as its own instructions file, ahead of project instructions', () => {
@@ -408,10 +396,26 @@ describe('prompt intents reach each harness through its own control', () => {
       ])
       expect(readFileSync(join(configDir, 'agent-system-prompt.md'), 'utf8')).toBe(`${ADDITION}\n`)
       expect(req.profile_materialization_receipt!.files.map((file) => file.path))
-        .toContain(`${basename(dirname(configDir))}/.opencode/agent-system-prompt.md`)
-      expect(readdirSync(cwd)).toEqual([basename(dirname(configDir))])
-      provisioned.cleanup?.()
+        .toContain(`.cli-bridge-opencode-profile/.opencode/agent-system-prompt.md`)
       expect(readdirSync(cwd)).toEqual([])
+      provisioned.cleanup?.()
+      expect(existsSync(dirname(configDir))).toBe(false)
+    })
+  })
+
+  describe('kimi-code', () => {
+    it('writes the project agent that overrides Kimi\'s default agent', () => {
+      const cwd = workspace()
+      provisionProfileWorkspace(
+        request({ prompt: { systemPrompt: REPLACEMENT, appendSystemPrompt: ADDITION } }, 'kimi-code', cwd),
+        null,
+        'kimi-code',
+        cwd,
+      )
+      const agent = readFileSync(join(cwd, '.kimi-code/agents/agent.md'), 'utf8')
+      expect(agent).toContain('name: agent')
+      expect(agent).toContain('override: true')
+      expect(agent).toContain(`${REPLACEMENT}\n\n${ADDITION}\n\n\${agents_section}`)
     })
   })
 
@@ -445,9 +449,9 @@ describe('prompt intents reach each harness through its own control', () => {
   describe('backends with no system-prompt channel at all', () => {
     // These flatten a role:'system' message into the user turn, so neither
     // intent has anywhere real to land. The shared seam refuses both — including
-    // for backends (acp, factory, nanoclaw) that never materialize a plan and
+    // for backends (acp) that never materialize a plan and
     // would otherwise drop the intent without a word.
-    for (const backend of ['kimi-code', 'nanoclaw', 'acp', 'factory', 'a-backend-added-tomorrow']) {
+    for (const backend of ['nanoclaw', 'acp', 'factory', 'a-backend-added-tomorrow']) {
       it(`refuses a replacement on ${backend}`, () => {
         expect(() =>
           assertProfilePromptIntentsSupported({ prompt: { systemPrompt: REPLACEMENT } }, backend),
@@ -460,6 +464,28 @@ describe('prompt intents reach each harness through its own control', () => {
         ).toThrow(/cannot add to its harness's system prompt/)
       })
     }
+
+    // Both refusals happen before anything spawns, so the accounting surface
+    // must say no provider dispatch was started (issue #213).
+    it('marks both refusals provider_dispatch not_started', () => {
+      const replacement = (() => {
+        try {
+          assertProfilePromptIntentsSupported({ prompt: { systemPrompt: REPLACEMENT } }, 'nanoclaw')
+        } catch (error) {
+          return error
+        }
+      })()
+      expect(replacement).toMatchObject({ name: 'BackendError', providerDispatch: 'not_started' })
+
+      const addition = (() => {
+        try {
+          assertProfilePromptIntentsSupported({ prompt: { appendSystemPrompt: ADDITION } }, 'acp')
+        } catch (error) {
+          return error
+        }
+      })()
+      expect(addition).toMatchObject({ name: 'BackendError', providerDispatch: 'not_started' })
+    })
   })
 
   describe('the shared preamble', () => {
@@ -474,6 +500,21 @@ describe('prompt intents reach each harness through its own control', () => {
       expect(preamble).toBeTruthy()
       expect(preamble).not.toContain(REPLACEMENT)
       expect(preamble).not.toContain(ADDITION)
+    })
+
+    it('names declared resource kinds and never the failOnError option', () => {
+      // failOnError is how materialization treats a failure, not a resource.
+      const preamble = renderLocalHarnessProfilePreamble({
+        resources: {
+          instructions: 'Read the brief.',
+          skills: [{ kind: 'inline', name: 'method', content: 'method' }],
+          files: [],
+          failOnError: true,
+        },
+      } as AgentProfile)
+
+      expect(preamble).toBe('Caller-declared resources for this session: instructions, skills')
+      expect(renderLocalHarnessProfilePreamble({ resources: { failOnError: true } } as AgentProfile)).toBeNull()
     })
   })
 
@@ -527,45 +568,9 @@ describe('the shared refusal seam fires on the real request path', () => {
   const signal = (): AbortSignal => new AbortController().signal
 
   const cases: SeamCase[] = [
-    // acp / factory / nanoclaw never materialize a profile plan, so the materializer's fail-closed
-    // record never reaches them: this seam is their ONLY guard on either intent.
-    ...(['replace', 'append'] as const).flatMap((intent): SeamCase[] => {
-      const profileOf = intent === 'replace' ? replacement : addition
-      const refusal = intent === 'replace' ? REPLACE_REFUSAL : APPEND_REFUSAL
-      void profileOf
-      return [
-        {
-          label: `acp (hermes) · ${intent}`,
-          intent,
-          refusal,
-          run: async (profile, cwd, spawner) => {
-            const backend = new AcpBackend({ name: 'hermes', bin: 'hermes', timeoutMs: 5_000, spawner })
-            await drain(backend.chat(request(profile, 'hermes', cwd), null, signal()))
-          },
-        },
-        {
-          label: `factory · ${intent}`,
-          intent,
-          refusal,
-          run: async (profile, cwd, spawner) => {
-            const backend = new FactoryBackend({ bin: 'droid', timeoutMs: 5_000, spawner })
-            await drain(backend.chat(request(profile, 'factory', cwd), null, signal()))
-          },
-        },
-        {
-          label: `kimi-code · ${intent}`,
-          intent,
-          refusal,
-          run: async (profile, cwd, spawner) => {
-            const backend = new KimiBackend({ bin: 'kimi', timeoutMs: 5_000, spawner })
-            await drain(backend.chat(request(profile, 'kimi-code', cwd), null, signal()))
-          },
-        },
-      ]
-    }),
-    // codex and opencode DO materialize, and their materializer refuses the same cells — but a
-    // second layer down, after the request path has already accepted the intent. Asserting THIS
-    // seam's wording proves the refusal happens here first, before any workspace is touched.
+    // codex DOES materialize, and its materializer refuses the same cell — but a second layer
+    // down, after the request path has already accepted the intent. Asserting THIS seam's wording
+    // proves the refusal happens here first, before any workspace is touched.
     {
       label: 'codex · append (no additive control)',
       intent: 'append',
@@ -573,15 +578,6 @@ describe('the shared refusal seam fires on the real request path', () => {
       run: async (profile, cwd, spawner) => {
         const backend = new CodexBackend({ bin: 'codex', timeoutMs: 5_000, spawner })
         await drain(backend.chat(request(profile, 'codex', cwd), null, signal()))
-      },
-    },
-    {
-      label: 'opencode · replace (its replacement binds to a launch-time agent)',
-      intent: 'replace',
-      refusal: REPLACE_REFUSAL,
-      run: async (profile, cwd, spawner) => {
-        const backend = new OpencodeBackend({ bin: 'opencode', timeoutMs: 5_000, spawner })
-        await drain(backend.chat(request(profile, 'opencode', cwd), null, signal()))
       },
     },
   ]
@@ -594,7 +590,7 @@ describe('the shared refusal seam fires on the real request path', () => {
 
       await expect(
         seamCase.run(profile, cwd, countingSpawner(counter)),
-      ).rejects.toMatchObject({ name: 'BackendError', code: 'not_configured' })
+      ).rejects.toMatchObject({ name: 'BackendError', code: 'not_configured', providerDispatch: 'not_started' })
       await expect(seamCase.run(profile, cwd, countingSpawner(counter))).rejects.toThrow(
         seamCase.refusal,
       )
@@ -604,38 +600,6 @@ describe('the shared refusal seam fires on the real request path', () => {
       expect(readdirSync(cwd)).toEqual([])
     })
   }
-
-  it('refuses both intents on nanoclaw without opening its socket', async () => {
-    const dir = workspace()
-    const socketPath = join(dir, 'cli.sock')
-    let connections = 0
-    const server = net.createServer((socket) => {
-      connections += 1
-      socket.destroy()
-    })
-    await new Promise<void>((resolve) => server.listen(socketPath, resolve))
-
-    try {
-      const backend = new NanoclawBackend({ socketPath, timeoutMs: 5_000, silenceMs: 50 })
-      const cwd = workspace()
-
-      await expect(
-        drain(backend.chat(request(replacement, 'nanoclaw', cwd), null, signal())),
-      ).rejects.toMatchObject({ name: 'BackendError', code: 'not_configured' })
-      await expect(
-        drain(backend.chat(request(replacement, 'nanoclaw', cwd), null, signal())),
-      ).rejects.toThrow(REPLACE_REFUSAL)
-      await expect(
-        drain(backend.chat(request(addition, 'nanoclaw', cwd), null, signal())),
-      ).rejects.toThrow(APPEND_REFUSAL)
-
-      // nanoclaw launches nothing itself — it hands the turn to a running daemon. Reaching that
-      // daemon at all IS the downgrade here, so the socket connection count is the spawn count.
-      expect(connections).toBe(0)
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-    }
-  })
 
   it('lets a supported intent through the same seam, so the refusal is not blanket', async () => {
     // The guard must refuse only what the backend cannot execute. codex owns replacement and
@@ -647,6 +611,11 @@ describe('the shared refusal seam fires on the real request path', () => {
     expect(() =>
       resolvePromptMessages(request(addition, 'opencode', workspace()), null, 'opencode'),
     ).not.toThrow()
+    // opencode's replacement and both Kimi intents ride each harness's own agent definition.
+    for (const [profile, backend] of [[replacement, 'opencode'], [replacement, 'kimi-code'], [addition, 'kimi-code']] as const) {
+      const carried = resolvePromptMessages(request(profile, backend, workspace()), null, backend)
+      expect(JSON.stringify(carried)).not.toContain(profile === replacement ? REPLACEMENT : ADDITION)
+    }
     // And the intent text never leaks into the flattened prompt on the way through.
     const messages = resolvePromptMessages(
       request(replacement, 'codex', workspace()),

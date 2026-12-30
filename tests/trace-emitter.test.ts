@@ -13,9 +13,7 @@ import {
   type ContractSpan,
 } from '@tangle-network/agent-trace-contract'
 import {
-  EXPECTED_MAX_SPANS_READ,
   traceContractBuildId,
-  verifyInstalledTraceContract,
 } from '../src/trace/contract-build.js'
 import { AdmissionGate } from '../src/admission.js'
 import { holdSlot } from './admission-hold.js'
@@ -71,8 +69,18 @@ class ToolUsingBackend extends TestBackend {
     this.calls += 1
     yield { internal_session_id: 'harness-session-9' }
     yield { content: 'looking at the repo' }
-    yield { tool_calls: [{ id: 'call_1', name: 'Read', arguments: '{"path":"/etc/hosts"}' }] }
-    yield { tool_calls: [{ id: 'call_2', name: 'Bash', arguments: '{"cmd":"ls"}' }] }
+    yield { tool_calls: [{ id: 'call_1', name: 'Read', arguments: '{"path":"/etc/hosts","content":"FILE-BYTES"}' }] }
+    yield {
+      tool_calls: [{
+        id: 'call_2',
+        name: 'Bash',
+        arguments: JSON.stringify({
+          command: 'curl -H "Authorization: Bearer live-bearer-value" https://x.test && git push https://me:ghs_tokenvalue1@github.com/a/b && /usr/bin/gh auth login --with-token flag-token-value',
+          description: 'PROSE',
+        }),
+      }],
+    }
+    yield { tool_results: [{ id: 'call_2', name: 'Bash', status: 'error', error: 'ls: /private-dir: Permission denied' }] }
     yield {
       finish_reason: 'tool_calls',
       usage: {
@@ -323,23 +331,30 @@ describe('span shape conformance', () => {
     expect(Date.parse(llm.end_time)).toBeGreaterThanOrEqual(Date.parse(llm.start_time))
 
     const tools = spans.filter((span) => span.kind === 'TOOL')
-    expect(tools.map((span) => span.name)).toEqual(['Read', 'Bash'])
+    // Bash reported its outcome, so its span ends there and is written then; Read
+    // never did, so it is written at the turn's end as an instant claiming nothing.
+    expect(tools.map((span) => span.name)).toEqual(['Bash', 'Read'])
     for (const tool of tools) {
       expect(tool.trace_id).toBe(llm.trace_id)
       expect(tool.parent_span_id).toBe(llm.span_id)
-      // The bridge sees the DECISION to call a tool and never the call finishing,
-      // so the span is an instant and claims no outcome.
-      expect(tool.end_time).toBe(tool.start_time)
-      expect(tool.status).toEqual({ code: 'STATUS_CODE_UNSET' })
     }
-    expect(tools[0]?.attributes).toMatchObject({
+    const [bash, read] = tools
+    expect(bash?.status).toEqual({ code: 'STATUS_CODE_ERROR' })
+    expect(Date.parse(bash!.end_time)).toBeGreaterThanOrEqual(Date.parse(bash!.start_time))
+    expect(read?.end_time).toBe(read?.start_time)
+    expect(read?.status).toEqual({ code: 'STATUS_CODE_UNSET' })
+    expect(read?.attributes).toMatchObject({
       [ATTR.toolName]: 'Read',
       [BRIDGE_ATTR.toolCallId]: 'call_1',
     })
 
-    // Tool ARGUMENTS carry prompts, paths and file contents; they must not land
-    // in a trace file that outlives the request.
-    expect(readFileSync(ctx.file, 'utf8')).not.toContain('/etc/hosts')
+    // A trace says what ran and where, so `traces` can read it. Credentials, file
+    // contents, prose and tool output must not land in a file that outlives the request.
+    expect(read?.attributes['input.value']).toBe('{"path":"/etc/hosts"}')
+    expect(JSON.parse(String(bash?.attributes['input.value']))).toEqual({
+      command: 'curl -H "Authorization: Bearer <redacted> https://x.test && git push https://<redacted>@github.com/a/b && /usr/bin/gh auth login --with-token <redacted>',
+    })
+    expect(readFileSync(ctx.file, 'utf8')).not.toMatch(/FILE-BYTES|PROSE|live-bearer-value|ghs_tokenvalue1|flag-token-value|\/private-dir/)
 
     const validation = validateTraceSpans(spans)
     expect(validation.findings).toEqual([])
@@ -936,64 +951,8 @@ describe('trace configuration', () => {
   })
 })
 
-/**
- * WHICH BUILD of the contract this suite ran against.
- *
- * Two builds of `@tangle-network/agent-trace-contract` declare version `1.0.2`
- * and behave differently, so every assertion in this file is worth exactly as
- * much as the build it ran on and a version comparison establishes nothing.
- * These cases pin the build three ways: the symbol `MAX_SPANS_READ` and the
- * bound it names, the `truncated-input` finding an oversized export must raise,
- * and byte-for-byte identity with the one build the repo's own pnpm-lock.yaml
- * pins — an allowlist derived from the lockfile, so ANY other tree fails, not
- * just one remembered bad one.
- */
-describe('the installed contract build is the one with the bounded read', () => {
-  // Read off the namespace, not as a named import: a named import of a symbol a
-  // build lacks fails at link time and takes the whole FILE down before any
-  // assertion runs, which reports as "cannot load" instead of "wrong build".
-  const declaredBound: unknown = traceContract.MAX_SPANS_READ
-
-  it('exports MAX_SPANS_READ, and it is the expected bound', () => {
-    expect(
-      typeof declaredBound,
-      'the installed build does not export MAX_SPANS_READ, so it reads an export in full however large its length claims to be',
-    ).toBe('number')
-    expect(declaredBound).toBe(EXPECTED_MAX_SPANS_READ)
-  })
-
-  it('reports truncated-input when an export declares more entries than are read', () => {
-    // Falls back to the pinned bound rather than deriving the probe size from
-    // the module under test: a build with no bound would otherwise choose the
-    // probe that lets it pass.
-    const probeLength =
-      (typeof declaredBound === 'number' && Number.isSafeInteger(declaredBound)
-        ? declaredBound
-        : EXPECTED_MAX_SPANS_READ) + 1
-    // Sparse on purpose — `length` is a number a producer wrote, and the bound
-    // exists so that number cannot decide how long this call runs.
-    const oversized = new Array(probeLength)
-    oversized[0] = { span_id: 'a'.repeat(16), name: 'probe' }
-    const codes = validateTraceSpans(oversized as unknown as ContractSpan[]).findings.map(
-      (entry) => entry.code,
-    )
-    expect(
-      codes,
-      `an export declaring ${probeLength} entries produced no truncated-input finding, so this build reads the whole declared length`,
-    ).toContain('truncated-input')
-  })
-
-  it('is byte-identical to the build the lockfile pins', { timeout: 30_000 }, async () => {
-    const provenance = await verifyInstalledTraceContract()
-    expect(provenance.integrity).toMatch(/^sha512-/)
-    expect(
-      { missing: provenance.missing, extra: provenance.extra, mismatched: provenance.mismatched },
-      `the installed tree at ${provenance.packageDir} is not the ${provenance.version} build pinned by pnpm-lock.yaml (${provenance.integrity})`,
-    ).toEqual({ missing: [], extra: [], mismatched: [] })
-    // The tree digest is what the emitter stamps; it must exist for the locked build.
-    expect(traceContractBuildId()).toMatch(/^[0-9a-f]{64}$/)
-  })
-
+/** Spans identify the installed trace-contract bytes. */
+describe('trace contract build identity', () => {
   it('stamps that digest on the request span, so a trace records its own producer', () => {
     const written: ContractSpan[] = []
     const rec = new TraceEmitter({

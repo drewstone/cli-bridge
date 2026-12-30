@@ -7,40 +7,142 @@
  * keys is the failure mode we refuse to allow.
  */
 
-import { JAIL_RO_PATHS_ENV, JAIL_RW_PATHS_ENV, jailFloor, parseJailPathList } from './jail/resolve-spec.js'
+import { JAIL_RO_PATHS_ENV, JAIL_RW_PATHS_ENV, jailFloor, parseJailNetwork, parseJailPathList, parseRelayAllow } from './jail/resolve-spec.js'
+import { defaultChangeLedgerDir } from './change-ledger/recorder.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import type { NativeLaunch } from './backends/live-session-native.js'
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
-import { assertDockerNetworkName } from './executors/docker-network.js'
-import { formatAllowEntry, parseAllowList } from './jail/net-allowlist.js'
 
 const maxExecutionTimeoutMs = 2_147_483_647
+export const maxCodexSubscriptionTurnMs = 4 * 60 * 60 * 1000
 
-export interface Config {
+/** Native harness identities only; model selection and seat syntax belong to agent-interface. */
+export const localHarnesses = [
+  ['claude', 'claude-code', 'claude auth login', ['auth', 'status', '--json'], 'anthropic'],
+  ['codex', 'codex', 'codex login', ['login', 'status'], 'openai'],
+  ['opencode', 'opencode', 'opencode auth login', ['auth', 'list', '--pure'], null],
+  ['kimi', 'kimi-code', 'kimi login', ['--version'], 'moonshot'],
+  ['gemini', 'gemini', 'gemini', ['--version'], 'google'],
+  ['pi', 'pi', 'pi', ['auth', 'check', '--provider', 'openai-codex', '--json', '--no-refresh'], null],
+] as const
+
+/**
+ * A wire agent's routing entry: the Bridge's key for it, its harness id, its registry row's binary, and the
+ * kind of its row's session wire the Bridge drives.
+ */
+function wireHarness<const Name extends string, const Harness extends keyof typeof HARNESS_ROWS, const Wire extends WireKind>(
+  name: Name, harness: Harness, wire: Wire,
+) {
+  return [name, harness, HARNESS_ROWS[harness].names.binary, wire] as const
+}
+/** A session wire the Bridge opens through the shared clients (backends/live-session-native.ts). */
+type WireKind = NativeLaunch['kind']
+
+/**
+ * Agents each run as one WireBackend from their registry row's session wire: backend name (the model id and
+ * the `<NAME>_BIN` variable), harness id, default binary (the registry row's), and the wire kind. A harness
+ * whose row names a session wire the shared clients speak becomes a backend by one entry here
+ * (`wireAgentLaunch` in backends/wire-backend.ts builds its launch).
+ */
+export const wireHarnesses = [
+  wireHarness('hermes', 'hermes', 'acp'),
+  wireHarness('copilot', 'github-copilot', 'acp'),
+  wireHarness('qwen', 'qwen-code', 'acp'),
+  wireHarness('grok', 'grok', 'acp'),
+  wireHarness('dsh', 'deepseek-harness', 'acp'),
+  wireHarness('goose', 'goose', 'acp'),
+  wireHarness('droid', 'factory-droids', 'droid-jsonrpc'),
+  wireHarness('amp', 'amp', 'claude-stream'),
+] as const
+export type WireHarnessName = typeof wireHarnesses[number][0]
+
+/**
+ * Backend names a caller may still select that another backend now serves: Cursor's CLI runs Grok's
+ * agent-host, so `cursor` (BRIDGE_BACKENDS and the `cursor/<model>` route) reaches the grok backend.
+ */
+export const backendAliases: Readonly<Record<string, WireHarnessName>> = { cursor: 'grok' }
+
+/**
+ * Agents run one process per turn (OneShotBackend): backend key (the `<KEY>_BIN` variable), harness id,
+ * default binary. How each one starts and is read is in backends/one-shot-agents.ts.
+ *
+ * nanocode's binary is `nanocode`, its registry row's name and the only name agent-container installs. Its
+ * documented `nc` alias is not used: on a host without nanocode, `nc` is netcat, which the Bridge would
+ * report as an installed nanocode terminal and then start.
+ */
+export const oneShotHarnesses = [
+  ['nanocode', 'nanocode', 'nanocode'],
+] as const
+export type OneShotHarnessName = typeof oneShotHarnesses[number][0]
+
+/**
+ * Local drivers registered by the server. This is routing metadata, not proof
+ * of installation, authentication, model availability or profile capabilities.
+ * Consumers must still use the selected driver's admission contract.
+ */
+export const localBackends = [
+  ...localHarnesses.map(([name, harness]) => ({ name, harness, kind: 'native' as const })),
+  ...wireHarnesses.map(([name, harness]) => ({ name, harness, kind: 'wire' as const })),
+  ...oneShotHarnesses.map(([name, harness]) => ({ name, harness, kind: 'one-shot' as const })),
+  { name: 'exo', harness: 'exo', kind: 'exo' },
+  { name: 'openclaw', harness: 'openclaw', kind: 'openclaw' },
+  { name: 'prime', harness: 'prime', kind: 'prime' },
+] as const
+
+type NativeHarnessConfig = {
+  [Key in typeof localHarnesses[number][0] as `${Key}Bin`]: string
+} & { [Key in typeof localHarnesses[number][0] as `${Key}TimeoutMs`]: number }
+type WireHarnessConfig = { [Key in WireHarnessName | OneShotHarnessName as `${Key}Bin`]: string }
+
+/** Operator assertion only; never accepted from a request or exposed as a capability key. */
+export const JAIL_HOST_EGRESS_ENV = 'BRIDGE_JAIL_HOST_EGRESS_ENFORCED'
+export const JAIL_OUTER_PROXY_ENV = 'BRIDGE_JAIL_OUTER_PROXY_ENFORCED'
+export function hostEnforcesJailEgress(env: NodeJS.ProcessEnv): boolean {
+  return env[JAIL_HOST_EGRESS_ENV] === '1'
+}
+export function outerProxyEnforcesJailEgress(env: NodeJS.ProcessEnv): boolean {
+  return env[JAIL_OUTER_PROXY_ENV] === '1'
+}
+
+/** Linux backend selection is operator-owned; bubblewrap remains the default. */
+export const JAIL_BACKEND_ENV = 'BRIDGE_JAIL_BACKEND'
+export type LinuxJailBackend = 'bwrap' | 'landlock'
+/** Public operator network policy; execution code re-exports this single definition. */
+export type JailNetwork = 'none' | 'router' | 'relay'
+export function configuredJailBackend(env: NodeJS.ProcessEnv = process.env): LinuxJailBackend {
+  const value = env[JAIL_BACKEND_ENV]
+  if (value === undefined || value === '' || value === 'bwrap') return 'bwrap'
+  if (value === 'landlock') return value
+  throw new Error(`invalid ${JAIL_BACKEND_ENV}: expected bwrap|landlock`)
+}
+
+export interface Config extends NativeHarnessConfig, WireHarnessConfig {
   host: string
   port: number
   bearer: string | null
   dataDir: string
+  /** Trusted server-owned capture root; null disables native/process capture. */
+  rawCaptureDir?: string | null
+  /** Opt-in worker isolation for durable streamed writes; FULL WAL semantics stay unchanged. */
+  asyncDurableWrites: boolean
   backends: Set<string>
-  claudeBin: string
-  claudeTimeoutMs: number
-  codexBin: string
-  codexTimeoutMs: number
-  opencodeBin: string
-  opencodeTimeoutMs: number
-  kimiBin: string
-  kimiTimeoutMs: number
-  geminiBin: string
-  geminiTimeoutMs: number
-  factoryBin: string
-  ampBin: string
-  forgeBin: string
-  /** ACP-protocol agents driven via `<bin> acp` (AcpBackend). */
-  hermesBin: string
+  /**
+   * `BRIDGE_HOST_CONFIGURATION`. Absent or `isolated`, a retained session loads nothing of the host user's own
+   * runner setup. `user` is the single-user Bridge: see {@link HostConfiguration}. Loopback binds only.
+   */
+  hostConfiguration?: HostConfiguration
+  /**
+   * `BRIDGE_INTERACTION_POLICY`. Set, the Bridge answers every retained session's prompts itself, whatever a session
+   * or turn asked: see {@link OperatorInteractionPolicy}. Absent, each caller chooses.
+   */
+  interactionPolicy?: OperatorInteractionPolicy
+  /** Dedicated subscription consumers refuse API and unverified native routes. */
+  subscriptionsOnly: boolean
+  /** Exo, driven on its HTTP service (ExoBackend). */
+  exoBin: string
+  /** openclaw, driven via `openclaw agent --local` (OpenclawBackend). */
   openclawBin: string
-  /** NanoClaw daemon CLI-channel Unix socket (NanoclawBackend connects as a client). */
-  nanoclawSocket: string
-  piBin: string
-  piTimeoutMs: number
   primeBin: string
   primeTimeoutMs: number
   /** Operator models.json materialized into every isolated prime agent dir. Null = none configured. */
@@ -65,14 +167,16 @@ export interface Config {
    */
   admissionReservedClients: string[]
   /**
+   * Executor slot limits; see {@link ExecutorLimits}. `startServer` applies them to
+   * this process's executors, which are process-wide because they protect one box.
+   * Absent, the process environment sets them.
+   */
+  executors?: ExecutorLimits
+  /**
    * When set, the `claudish` harness is registered and Claude Code is
    * spawned with ANTHROPIC_BASE_URL=<this> for `claudish/*` model ids.
    */
   claudishUrl: string | null
-  openaiApiKey: string | null
-  anthropicApiKey: string | null
-  moonshotApiKey: string | null
-  zaiApiKey: string | null
   /** Tangle sandbox-api base URL (e.g. https://sandbox.tangle.tools). When set + key present, the `sandbox` backend registers. */
   sandboxApiUrl: string | null
   /** Bearer for sandbox-api. Required for the sandbox backend. */
@@ -81,41 +185,26 @@ export interface Config {
   sandboxProfilesDir: string
   /** Operator timeout fallback sent to sandbox-api when the caller omits one. Zero means none. */
   sandboxTimeoutMs: number
-  /**
-   * Per-backend executor configuration. Every subprocess backend
-   * (claude, kimi, codex, opencode, gemini, …) reads its own slot from this
-   * map at startup. `host` (default) spawns the CLI on the host;
-   * `docker` provisions a pool of pre-warmed containers and dispatches
-   * each chat() via `docker exec`.
-   *
-   * Env keys per backend `<NAME>` (uppercased, e.g. CLAUDE, KIMI):
-   *   `<NAME>_EXECUTOR=host|docker`
-   *   `<NAME>_DOCKER_IMAGE=<image-tag>`
-   *   `<NAME>_DOCKER_POOL_SIZE=<n>`
-   *   `<NAME>_DOCKER_OAUTH_MOUNT=share|per-slot`
-   *   `<NAME>_DOCKER_NAME_PREFIX=<prefix>`
-   *   `<NAME>_DOCKER_HOST_CONFIG_DIR=<host path>`  (share mode only)
-   *   `<NAME>_DOCKER_CONTAINER_CONFIG_DIR=<container path>`  (mount target)
-   *   `<NAME>_DOCKER_WORKSPACE_ROOT=<absolute host path>`  (read-write, same container path)
-   *   `<NAME>_DOCKER_NETWORK=<existing Docker network name>`
-   *   `<NAME>_DOCKER_USER=<positive uid>:<positive gid>`  (non-root container identity)
-   *   `<NAME>_DOCKER_HOME=<absolute container path>`  (required with Docker user)
-   *
-   * `BRIDGE_DEFAULT_EXECUTOR` sets the fallback for backends that don't
-   * override individually. Default: host.
-   */
-  executors: Record<string, BackendExecutorConfig>
-  /**
-   * Default jail mode for host-executed CLIs, from `BRIDGE_JAIL_MODE`
-   * (off|write-jail|fs-jail, default off; `WORKER_FS_JAIL=1` is a shorthand
-   * for fs-jail). A per-request `execution.jail.mode` may raise (never lower)
-   * this floor. In `write-jail` the host filesystem is read-only and the CLI's
-   * writes are confined to the jail root; `fs-jail` additionally confines
-   * READS to a minimal system+toolchain allowlist so the CLI cannot read the
-   * host repo or sibling run scratch dirs (bwrap Linux only; write-jail on
-   * macOS via sandbox-exec; no-op elsewhere).
-   */
+  /** `BRIDGE_JAIL_MODE`. A request may raise this floor, never lower it. */
   jailMode: 'off' | 'write-jail' | 'fs-jail'
+  /** Explicit policy when the configured OS jail is unavailable. */
+  jailFallback: 'deny' | 'warn'
+  /** Trusted assertion that host policy supplies the Landlock transport’s missing egress isolation. */
+  jailHostEgressEnforced?: boolean
+  /** Trusted assertion that the host `HTTPS_PROXY` refuses private destinations for Landlock relays. */
+  jailOuterProxyEnforced?: boolean
+  /** Captured operator Linux backend; never accepted from request JSON. */
+  jailBackend?: LinuxJailBackend
+  /** `BRIDGE_JAIL_NETWORK`: default and ceiling for a spawn's egress (none < router < relay). Unset: default none, ceiling router. */
+  jailNetwork?: JailNetwork
+  /** Offline workers use cached packages. Interrupted OpenCode shells in x64 Linux namespaces drain their own descendants. */
+  jailOfflineTools?: boolean
+  /** `BRIDGE_IRON_PROXY_BIN`: agent-container's pinned iron-proxy, for `relay` spawns with proxySecrets. */
+  ironProxyBin?: string
+  /** `BRIDGE_PROXY_SECRET_COMMAND`: mints and revokes a proxySecrets credential per spawn (see jail/egress.ts). */
+  proxySecretCommand?: string
+  /** Hostnames from `BRIDGE_JAIL_RELAY_ALLOW`, spliced on relay only. Empty omits the field. */
+  jailRelayAllow?: string[]
   /**
    * Default writable jail root from `BRIDGE_JAIL_ROOT`. Relative paths
    * resolve under the request cwd; absolute paths must stay inside it.
@@ -127,29 +216,15 @@ export interface Config {
   jailReadablePaths: string[]
   /** Operator extra writable binds for jailed workers (`BRIDGE_JAIL_RW_PATHS`), validated at boot. */
   jailWritablePaths: string[]
-  /**
-   * Default net-jail mode, from `BRIDGE_NET_JAIL_MODE` (off|net-jail, default
-   * off; `WORKER_NET_JAIL=1` is a shorthand for net-jail). Sibling of
-   * {@link Config.jailMode}: fs-jail confines what a worker can READ, net-jail
-   * confines where it can CONNECT. In `net-jail` every worker container runs on
-   * an internal Docker network with no route off it, and reaches only an
-   * allowlist that always contains its own model endpoint.
-   *
-   * Docker-only, by construction. A CLI spawned on the host shares the host's
-   * network namespace and there is no unprivileged way to give it a partial
-   * egress policy, so this setting REFUSES to load alongside a host-executed
-   * backend rather than reporting a policy it cannot apply.
-   */
-  netJailMode: 'off' | 'net-jail'
-  /**
-   * Extra `host` or `host:port` tokens added to every net-jail allowlist, from
-   * `BRIDGE_NET_JAIL_ALLOW`. The model endpoint is derived automatically and
-   * does not belong here; this is for the rest (a package registry, an internal
-   * service) that a specific workload legitimately needs.
-   */
-  netJailAllow: string[]
+  /** Restrict extra writable binds to admitted profiles carrying this host-selected tag. */
+  jailWritableProfileTag?: string
   /** OTLP span emission for chat requests. See {@link TraceConfig}. */
   trace: TraceConfig
+  /**
+   * The change ledger Bridge writes for each turn (`src/change-ledger/recorder.ts`): the directory holding
+   * `changes.jsonl`. `BRIDGE_CHANGE_LEDGER=off` omits it; `CHANGE_LEDGER_DIR` names the directory, as it does for the hooks.
+   */
+  changeLedger?: { dir: string }
 }
 
 /**
@@ -173,76 +248,95 @@ export interface TraceConfig {
   maxToolSpans: number
 }
 
-export interface BackendExecutorConfig {
-  /** Backend name, lowercase: 'claude', 'kimi', 'codex', 'opencode', … */
-  name: string
-  kind: 'host' | 'docker'
-  /** Docker-only fields. Empty/undefined when kind === 'host'. */
-  image?: string
-  poolSize?: number
-  oauthMode?: 'share' | 'per-slot'
-  namePrefix?: string
-  /** Host path that gets bind-mounted (share mode). */
-  hostConfigDir?: string
-  /** Mount target inside the container, e.g. /root/.claude or /root/.config/opencode. */
-  containerConfigDir?: string
-  /** Optional numeric non-root identity used by the pool container and every docker exec. */
-  containerUser?: string
-  /** Writable HOME exposed to the configured container identity. */
-  containerHome?: string
-  /**
-   * Additional credential/state directories this CLI reads, mounted at the same
-   * HOME-relative path. opencode is the measured case: config lives in
-   * ~/.config/opencode but auth.json lives in ~/.local/share/opencode, so
-   * mounting only the config dir gives the container a pool with NO credentials
-   * in it — the CLI starts, authenticates against nothing, and the caller reads
-   * the empty completion as a model problem.
-   */
-  extraMounts?: Array<{ host: string; container: string }>
-  /**
-   * Path, relative to the container HOME, of the file whose presence proves the
-   * CLI can authenticate. Checked by the startup preflight against the mount it
-   * belongs to.
-   */
-  credentialFile?: string
-  /**
-   * Canonical host directory exposed read-write to Docker workers at the
-   * identical absolute path. Requests with a cwd outside this root fail.
-   * Always set for a docker executor: without a mounted directory a request
-   * that names no cwd has nowhere to run, and the bridge used to answer it by
-   * refusing the request for the bridge's OWN working directory.
-   */
-  workspaceRoot?: string
-  /** Existing Docker network joined by every pool container. */
-  network?: string
-}
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost'])
 
-/** Backends that never spawn a CLI on the host (remote HTTP, local proxy, or a
- * socket to an already-running daemon), so the host write-jail never applies. */
-const NON_HOST_SPAWN_BACKENDS = new Set(['sandbox', 'passthrough', 'nanoclaw'])
+/** Shared listener safety for environment and embedded callers; only embedding permits port 0. */
+export function assertListenerConfig(
+  { host, port, bearer }: Pick<Config, 'host' | 'port' | 'bearer'>,
+  ephemeral = false,
+): void {
+  if (!Number.isSafeInteger(port) || port < (ephemeral ? 0 : 1) || port > 65535) {
+    throw new Error(`invalid BRIDGE_PORT: ${port}`)
+  }
+  if (!LOOPBACK.has(host) && !bearer?.trim()) {
+    throw new Error(
+      `BRIDGE_HOST is ${host} (not loopback) but BRIDGE_BEARER is not set. ` +
+        'Refusing to start — an open proxy to your subscription keys is the ' +
+        'one thing this tool must not accidentally do. Generate a bearer with ' +
+        '`openssl rand -hex 32`, set BRIDGE_BEARER, and retry.',
+    )
+  }
+}
 
 /**
- * Whether any ENABLED backend will spawn a CLI on the host (and therefore be
- * subject to the write-jail). True unless every enabled backend is remote/proxy
- * or pinned to a docker executor. Errs toward true: an unrecognized backend is
- * assumed to host-spawn, so the startup jail check fails closed rather than
- * booting "healthy" and failing every request at runtime. Covers backends that
- * are NOT in `executors` (e.g. ACP hermes/openclaw, factory, amp, forge), which
- * default to host spawn.
+ * Whose runner setup a retained session loads.
+ *
+ * - `isolated` (the default): the caller provides every context source. The host user's settings, skills,
+ *   subagents, hooks, MCP servers and memory files never reach the runner, so a shared or remote Bridge runs
+ *   a profile the same way on every host.
+ * - `user`: the runner starts as it does in the user's own terminal, with their settings, skills, subagents,
+ *   hooks, MCP servers, global memory file and auto-memory. It exists for one person's local Bridge, so it is
+ *   refused on any bind that is not loopback: a remote caller would otherwise run with this user's hooks, MCP
+ *   credentials and memory.
  */
-export function anyBackendSpawnsOnHost(
-  backends: Iterable<string>,
-  executors: Record<string, BackendExecutorConfig>,
-): boolean {
-  for (const name of backends) {
-    if (NON_HOST_SPAWN_BACKENDS.has(name)) continue
-    if (executors[name]?.kind === 'docker') continue
-    return true
+export type HostConfiguration = 'isolated' | 'user'
+
+/** `user` hands a session the host user's own runner setup, so only a loopback listener may offer it. */
+export function assertHostConfiguration(
+  { host, hostConfiguration, jailMode }: Pick<Config, 'host' | 'hostConfiguration'> & Partial<Pick<Config, 'jailMode'>>,
+): void {
+  if (hostConfiguration !== 'user') return
+  if (!LOOPBACK.has(host)) {
+    throw new Error(
+      `BRIDGE_HOST_CONFIGURATION=user needs a loopback BRIDGE_HOST, and BRIDGE_HOST is ${host}. ` +
+        'This mode runs every retained session with the host user\'s own settings, hooks, MCP servers and memory; ' +
+        'a Bridge other machines can reach keeps the isolated default.',
+    )
   }
-  return false
+  if (jailMode !== undefined && jailMode !== 'off') {
+    throw new Error(
+      `BRIDGE_HOST_CONFIGURATION=user cannot run under BRIDGE_JAIL_MODE=${jailMode}: ` +
+        'a jailed runner gets a jail home, which hides the user\'s own settings, hooks and memory.',
+    )
+  }
 }
 
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost'])
+function parseHostConfiguration(value: string | undefined): HostConfiguration {
+  const mode = value?.trim().toLowerCase() || 'isolated'
+  if (mode !== 'isolated' && mode !== 'user') {
+    throw new Error(`invalid BRIDGE_HOST_CONFIGURATION: ${JSON.stringify(value)} (expected isolated or user)`)
+  }
+  return mode
+}
+
+/**
+ * Who answers a retained session's prompts when the operator decides it for the whole Bridge.
+ *
+ * A caller names `interaction_policy` per session and per turn, and a caller that names none gets `interactive`:
+ * each prompt waits for someone to answer it. A Bridge nobody watches (a fleet lane's, a batch host's) has no
+ * such person, and its callers change with every client release. The operator's policy is the server's own
+ * decision, as `BRIDGE_HOST_CONFIGURATION` is: it overrides the session's and the turn's, and it is not part of a
+ * session's create digest, which covers what the caller sent.
+ *
+ * - `unattended-allow`: a permission and a plan are granted; a question is declined.
+ * - `unattended-deny`: every prompt is declined.
+ */
+export type OperatorInteractionPolicy = 'unattended-allow' | 'unattended-deny'
+
+function parseInteractionPolicy(value: string | undefined): OperatorInteractionPolicy | undefined {
+  const policy = value?.trim().toLowerCase() || 'interactive'
+  if (policy === 'interactive') return undefined
+  if (policy !== 'unattended-allow' && policy !== 'unattended-deny') {
+    throw new Error(
+      `invalid BRIDGE_INTERACTION_POLICY: ${JSON.stringify(value)} (expected interactive, unattended-allow or unattended-deny)`,
+    )
+  }
+  return policy
+}
+
+export function anyBackendSpawnsOnHost(backends: Iterable<string>): boolean {
+  return [...backends].some((name) => name !== 'sandbox')
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const host = env.BRIDGE_HOST ?? '127.0.0.1'
@@ -253,82 +347,218 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const bearer = env.BRIDGE_BEARER?.trim() || null
   const dataDir = resolve(env.BRIDGE_DATA_DIR ?? './data')
   const backends = new Set(
-    (env.BRIDGE_BACKENDS ?? 'claude,kimi,gemini,sandbox,passthrough')
+    // Unset: `sandbox` joins only with its API settings, so the default cannot fail on a backend nobody configured.
+    (env.BRIDGE_BACKENDS ?? `claude,kimi,gemini${env.SANDBOX_API_URL?.trim() && env.SANDBOX_API_KEY?.trim() ? ',sandbox' : ''}`)
       .split(',')
       .map(s => s.trim())
-      .filter(Boolean),
+      .filter(Boolean)
+      .map(name => backendAliases[name] ?? localBackends.find(backend => backend.harness === name)?.name ?? name),
   )
 
-  if (Number.isNaN(port) || port < 1 || port > 65535) {
-    throw new Error(`invalid BRIDGE_PORT: ${env.BRIDGE_PORT}`)
-  }
-
-  if (!LOOPBACK.has(host) && !bearer) {
-    throw new Error(
-      `BRIDGE_HOST is ${host} (not loopback) but BRIDGE_BEARER is not set. ` +
-        `Refusing to start — an open proxy to your subscription keys is the ` +
-        `one thing this tool must not accidentally do. Generate a bearer with ` +
-        `\`openssl rand -hex 32\`, set BRIDGE_BEARER, and retry.`,
-    )
-  }
-
+  assertListenerConfig({ host, port, bearer })
+  const hostConfiguration = parseHostConfiguration(env.BRIDGE_HOST_CONFIGURATION)
+  assertHostConfiguration({ host, hostConfiguration })
+  const interactionPolicy = parseInteractionPolicy(env.BRIDGE_INTERACTION_POLICY)
   // A caller may own the process deadline through `execution.timeoutMs`.
-  // Operator values are fallbacks only when the request omits that field; no
-  // implicit wall-clock deadline is safer than silently killing valid long work.
+  // Codex defaults to its bounded native subscription policy; explicit operator/request values win.
   const defaultTimeout = parseExecutionTimeoutMs('CLI_TIMEOUT_MS', env.CLI_TIMEOUT_MS, 0)
-  const executors = parseAllExecutors(env, dataDir)
-  const netJailMode = parseNetJailMode(env)
-  if (netJailMode !== 'off') assertNetJailEnforceable(backends, executors)
+  for (const [key, value] of Object.entries(env)) {
+    if ((key === 'BRIDGE_DEFAULT_EXECUTOR' || /^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|GROK|PI)_EXECUTOR$/.test(key)) && value && value !== 'host') {
+      throw new Error(`${key}: only host execution is supported`)
+    }
+    if (/^(CLAUDE|CODEX|KIMI|OPENCODE|GEMINI|GROK|PI)_DOCKER_/.test(key) && value) throw new Error(`${key}: Docker execution is no longer supported`)
+  }
+  if ((env.BRIDGE_NET_JAIL_MODE && env.BRIDGE_NET_JAIL_MODE !== 'off')
+    || ['1', 'true', 'yes', 'on'].includes((env.WORKER_NET_JAIL ?? '').trim().toLowerCase())
+    || env.BRIDGE_NET_JAIL_ALLOW?.trim()) throw new Error('net-jail is no longer supported')
 
   return {
     host,
     port,
     bearer,
     dataDir,
+    rawCaptureDir: env.BRIDGE_RAW_CAPTURE_DIR?.trim() || null,
+    asyncDurableWrites: parseOnOff('BRIDGE_ASYNC_DURABLE_WRITES', env.BRIDGE_ASYNC_DURABLE_WRITES, false),
     backends,
-    claudeBin: env.CLAUDE_BIN ?? 'claude',
-    claudeTimeoutMs: parseExecutionTimeoutMs('CLAUDE_TIMEOUT_MS', env.CLAUDE_TIMEOUT_MS, defaultTimeout),
-    codexBin: env.CODEX_BIN ?? 'codex',
-    codexTimeoutMs: parseExecutionTimeoutMs('CODEX_TIMEOUT_MS', env.CODEX_TIMEOUT_MS, defaultTimeout),
-    opencodeBin: env.OPENCODE_BIN ?? 'opencode',
-    opencodeTimeoutMs: parseExecutionTimeoutMs('OPENCODE_TIMEOUT_MS', env.OPENCODE_TIMEOUT_MS, defaultTimeout),
-    kimiBin: env.KIMI_BIN ?? 'kimi',
-    kimiTimeoutMs: parseExecutionTimeoutMs('KIMI_TIMEOUT_MS', env.KIMI_TIMEOUT_MS, defaultTimeout),
-    geminiBin: env.GEMINI_BIN ?? 'gemini',
-    geminiTimeoutMs: parseExecutionTimeoutMs('GEMINI_TIMEOUT_MS', env.GEMINI_TIMEOUT_MS, defaultTimeout),
-    factoryBin: env.FACTORY_BIN ?? env.DROID_BIN ?? 'droid',
-    ampBin: env.AMP_BIN ?? 'amp',
-    forgeBin: env.FORGE_BIN ?? 'forge',
-    hermesBin: env.HERMES_BIN ?? 'hermes',
+    hostConfiguration,
+    ...(interactionPolicy ? { interactionPolicy } : {}),
+    subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
+    ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
+      [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? name],
+      [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],
+    ])) as NativeHarnessConfig,
+    ...Object.fromEntries([...wireHarnesses, ...oneShotHarnesses].map(([name, , bin]) => [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? bin])) as WireHarnessConfig,
+    exoBin: env.EXO_BIN ?? 'exo',
     openclawBin: env.OPENCLAW_BIN ?? 'openclaw',
-    nanoclawSocket: env.NANOCLAW_SOCKET ?? '',
-    piBin: env.PI_BIN ?? 'pi',
-    piTimeoutMs: parseExecutionTimeoutMs('PI_TIMEOUT_MS', env.PI_TIMEOUT_MS, defaultTimeout),
     primeBin: env.PRIME_BIN ?? 'prime-agent',
     primeTimeoutMs: parseExecutionTimeoutMs('PRIME_TIMEOUT_MS', env.PRIME_TIMEOUT_MS, defaultTimeout),
     ...parsePrimeStateConfig(env, backends),
     cliTimeoutMsDefault: defaultTimeout,
     admission: admissionConfig(env),
     admissionReservedClients: parseClientList(env.BRIDGE_HOST_CHAT_RESERVED_CLIENTS, ['pr-reviewer']),
+    executors: executorLimitsFromEnv(env),
     claudishUrl: env.CLAUDISH_URL?.trim() || null,
-    openaiApiKey: env.OPENAI_API_KEY?.trim() || null,
-    anthropicApiKey: env.ANTHROPIC_API_KEY?.trim() || null,
-    moonshotApiKey: env.MOONSHOT_API_KEY?.trim() || null,
-    zaiApiKey: env.ZAI_API_KEY?.trim() || null,
     sandboxApiUrl: env.SANDBOX_API_URL?.trim() || null,
     sandboxApiKey: env.SANDBOX_API_KEY?.trim() || null,
     sandboxProfilesDir: resolve(env.SANDBOX_PROFILES_DIR ?? './profiles'),
     sandboxTimeoutMs: parseExecutionTimeoutMs('SANDBOX_TIMEOUT_MS', env.SANDBOX_TIMEOUT_MS, defaultTimeout),
-    executors,
-    jailMode: parseJailMode(env.BRIDGE_JAIL_MODE),
+    jailMode: jailFloor({ ...env, BRIDGE_JAIL_MODE: parseJailMode(env.BRIDGE_JAIL_MODE) }),
+    jailHostEgressEnforced: hostEnforcesJailEgress(env),
+    jailOuterProxyEnforced: outerProxyEnforcesJailEgress(env),
+    jailBackend: configuredJailBackend(env),
+    jailFallback: env.BRIDGE_JAIL_FALLBACK === 'warn' ? 'warn' : 'deny',
+    ...optional('jailNetwork', parseJailNetwork(env.BRIDGE_JAIL_NETWORK, 'BRIDGE_JAIL_NETWORK')),
+    ...optional('jailOfflineTools', parseOnOff('BRIDGE_JAIL_OFFLINE_TOOLS', env.BRIDGE_JAIL_OFFLINE_TOOLS, false) || undefined),
+    ...optional('ironProxyBin', env.BRIDGE_IRON_PROXY_BIN?.trim() || undefined),
+    ...optional('proxySecretCommand', env.BRIDGE_PROXY_SECRET_COMMAND?.trim() || undefined),
+    ...optional('jailRelayAllow', (() => {
+      const hosts = parseRelayAllow(env.BRIDGE_JAIL_RELAY_ALLOW)
+      return hosts.length ? hosts : undefined
+    })()),
     jailRoot: env.BRIDGE_JAIL_ROOT?.trim() || null,
+    ...optional('jailWritableProfileTag', env.BRIDGE_JAIL_RW_PROFILE_TAG?.trim() || undefined),
     ...resolveJailPathLists(env),
-    netJailMode,
-    // Parsed (not merely split) so an unusable token is rejected at startup
-    // rather than at provisioning time, when it would read as a Docker failure.
-    netJailAllow: parseAllowList(env.BRIDGE_NET_JAIL_ALLOW, 'BRIDGE_NET_JAIL_ALLOW').map(formatAllowEntry),
     trace: parseTraceConfig(env, dataDir),
+    ...(parseOnOff('BRIDGE_CHANGE_LEDGER', env.BRIDGE_CHANGE_LEDGER, true) ? { changeLedger: { dir: resolve(defaultChangeLedgerDir(env)) } } : {}),
   }
+}
+
+/**
+ * Executor slot limits: how many host spawns run at once, and how long a
+ * request waits for a slot before the bridge answers `executor_saturated`.
+ *
+ * `loadConfig` reads them into `Config.executors`, and `startServer` applies
+ * them to the process-wide executor semaphores, so an embedding launcher sets
+ * them through the config it already passes. A spawn before any server
+ * started (seat and model discovery) reads them from the environment.
+ */
+export interface HostExecutorLimits {
+  /** `BRIDGE_HOST_MAX_CONCURRENCY`, default 4: concurrent host spawns; 0 removes the bound. */
+  maxConcurrency: number
+  /** `BRIDGE_HOST_ACQUIRE_DEADLINE_MS`, default 60 s: the wait a request with no `execution.acquireTimeoutMs` gets. */
+  acquireDeadlineMs: number
+  /** `BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS`, default 15 min: the ceiling on a request's `execution.acquireTimeoutMs`. */
+  maxAcquireDeadlineMs: number
+}
+
+export interface ScopedExecutorLimits {
+  /** `CLI_BRIDGE_SCOPE_MAX_CONCURRENCY`, default 4: concurrent systemd-scoped spawns. */
+  maxConcurrency: number
+  /**
+   * `CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY`, default min(2, max - 1): slots inside
+   * `maxConcurrency` that only reserved-lane callers (`Config.admissionReservedClients`)
+   * may occupy. A bridge with no reserved caller gives bulk work every slot with 0.
+   */
+  reservedConcurrency: number
+  /** `CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS`, default 60 s. */
+  acquireDeadlineMs: number
+  /** `CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS`, default 15 min. */
+  maxAcquireDeadlineMs: number
+}
+
+export interface ExecutorLimits {
+  /** The host executor, which also serves every spawn when no systemd user manager is reachable. */
+  host: HostExecutorLimits
+  /** The systemd-scoped executor on Linux. */
+  scope: ScopedExecutorLimits
+}
+
+/**
+ * The longest wait a slot timer can hold. Node fires a longer `setTimeout`
+ * after 1 ms, so a larger deadline would refuse at once instead of waiting.
+ */
+export const MAX_ACQUIRE_DEADLINE_MS = 2_147_483_647
+
+const DEFAULT_MAX_CONCURRENCY = 4
+const DEFAULT_ACQUIRE_DEADLINE_MS = 60_000
+/**
+ * 15 minutes is the settle grace a supervisor already grants a worker child, and
+ * a caller willing to spend it waiting for a slot loses nothing by waiting: the
+ * slot frees or the caller learns the box is full, and neither costs a model call.
+ */
+const DEFAULT_MAX_ACQUIRE_DEADLINE_MS = 900_000
+
+/**
+ * Read every limit from the environment. A malformed or out-of-range value falls
+ * back to its default, as each executor has always done, so a typo can never
+ * remove a bound. A malformed reserved count refuses instead: guessing a lane
+ * size would silently hand reviewer slots to bulk work or take them away.
+ */
+export function executorLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ExecutorLimits {
+  return { host: hostLimitsFromEnv(env), scope: scopeLimitsFromEnv(env) }
+}
+
+/** The host executor's limits alone, so a host-only spawn never reads, or refuses on, a scope setting. */
+export function hostLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): HostExecutorLimits {
+  const host: HostExecutorLimits = {
+    maxConcurrency: hostInt(env, 'BRIDGE_HOST_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, 0, Number.MAX_SAFE_INTEGER),
+    acquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: hostInt(env, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, 1, MAX_ACQUIRE_DEADLINE_MS),
+  }
+  assertHostLimits(host)
+  return host
+}
+
+/** The scoped executor's limits alone. */
+export function scopeLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): ScopedExecutorLimits {
+  const maxConcurrency = scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY, Number.MAX_SAFE_INTEGER)
+  const scope: ScopedExecutorLimits = {
+    maxConcurrency,
+    reservedConcurrency: reservedInt(env, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY', Math.min(2, maxConcurrency - 1)),
+    acquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS', DEFAULT_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+    maxAcquireDeadlineMs: scopeInt(env, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS', DEFAULT_MAX_ACQUIRE_DEADLINE_MS, MAX_ACQUIRE_DEADLINE_MS),
+  }
+  assertScopedLimits(scope)
+  return scope
+}
+
+/** Refuse limits an executor cannot honour, naming the setting. Embedders may build limits by hand. */
+export function assertExecutorLimits(limits: ExecutorLimits): void {
+  assertHostLimits(limits.host)
+  assertScopedLimits(limits.scope)
+}
+
+export function assertHostLimits(host: HostExecutorLimits): void {
+  integerIn(host.maxConcurrency, 0, Number.MAX_SAFE_INTEGER, 'BRIDGE_HOST_MAX_CONCURRENCY')
+  integerIn(host.acquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'BRIDGE_HOST_ACQUIRE_DEADLINE_MS')
+  integerIn(host.maxAcquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'BRIDGE_HOST_MAX_ACQUIRE_DEADLINE_MS')
+}
+
+export function assertScopedLimits(scope: ScopedExecutorLimits): void {
+  integerIn(scope.maxConcurrency, 1, Number.MAX_SAFE_INTEGER, 'CLI_BRIDGE_SCOPE_MAX_CONCURRENCY')
+  integerIn(scope.reservedConcurrency, 0, scope.maxConcurrency - 1, 'CLI_BRIDGE_SCOPE_RESERVED_CONCURRENCY')
+  integerIn(scope.acquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'CLI_BRIDGE_SCOPE_ACQUIRE_DEADLINE_MS')
+  integerIn(scope.maxAcquireDeadlineMs, 1, MAX_ACQUIRE_DEADLINE_MS, 'CLI_BRIDGE_SCOPE_MAX_ACQUIRE_DEADLINE_MS')
+}
+
+function integerIn(value: number, minimum: number, maximum: number, setting: string): void {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`invalid ${setting}: ${value} — expected an integer in [${minimum}, ${maximum}]`)
+  }
+}
+
+/** The host executor's parse: a canonical decimal integer in range, else the default. */
+function hostInt(env: NodeJS.ProcessEnv, name: string, fallback: number, minimum: 0 | 1, maximum: number): number {
+  const raw = env[name]
+  if (!raw) return fallback
+  const n = /^(0|[1-9][0-9]*)$/u.test(raw) ? Number(raw) : NaN
+  return Number.isSafeInteger(n) && n >= minimum && n <= maximum ? n : fallback
+}
+
+/** The scoped executor's parse: any positive integer `Number` reads, in range, else the default. */
+function scopeInt(env: NodeJS.ProcessEnv, name: string, fallback: number, maximum: number): number {
+  const value = Number(env[name])
+  return Number.isSafeInteger(value) && value > 0 && value <= maximum ? value : fallback
+}
+
+function reservedInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`invalid ${name}: ${raw} — expected a non-negative integer`)
+  }
+  return value
 }
 
 /**
@@ -425,75 +655,14 @@ function parsePrimeStateConfig(
   }
 }
 
+function optional<K extends string, V>(key: K, value: V | undefined): { [P in K]?: V } {
+  return (value === undefined ? {} : { [key]: value }) as { [P in K]?: V }
+}
+
 function parseJailMode(value: string | undefined): 'off' | 'write-jail' | 'fs-jail' {
   if (value === undefined || value === '') return 'off'
   if (value === 'off' || value === 'write-jail' || value === 'fs-jail') return value
   throw new Error(`invalid BRIDGE_JAIL_MODE: ${value} — expected off|write-jail|fs-jail`)
-}
-
-function parseNetJailMode(env: NodeJS.ProcessEnv): 'off' | 'net-jail' {
-  const value = env.BRIDGE_NET_JAIL_MODE
-  if (value !== undefined && value !== '' && value !== 'off' && value !== 'net-jail') {
-    throw new Error(`invalid BRIDGE_NET_JAIL_MODE: ${value} — expected off|net-jail`)
-  }
-  const shorthand = ['1', 'true', 'yes', 'on'].includes((env.WORKER_NET_JAIL ?? '').trim().toLowerCase())
-  return value === 'net-jail' || shorthand ? 'net-jail' : 'off'
-}
-
-/**
- * Refuse to load a net-jail the bridge cannot enforce.
- *
- * Two contradictions, both fatal rather than warned:
- *
- *   - A backend that spawns its CLI on the host. That process shares the host's
- *     network namespace; there is no unprivileged mechanism that gives it an
- *     egress allowlist, and a proxy variable it can `unset` is not one. Booting
- *     with the setting accepted would report a network policy to every caller
- *     while enforcing nothing — the failure this feature exists to remove.
- *   - A backend pinned to an operator's own `<NAME>_DOCKER_NETWORK`. A worker
- *     joins exactly one network at creation, and joining a routable one is
- *     indistinguishable from having no jail at all.
- */
-function assertNetJailEnforceable(
-  backends: Set<string>,
-  executors: Record<string, BackendExecutorConfig>,
-): void {
-  const hostSpawned = [...backends].filter(
-    (name) => !NON_HOST_SPAWN_BACKENDS.has(name) && executors[name]?.kind !== 'docker',
-  )
-  if (hostSpawned.length > 0) {
-    // <NAME>_EXECUTOR=docker is only a real remedy for backends with a docker execution
-    // mode; suggesting it for the rest sends the operator in a loop on the same refusal.
-    const dockerCapable = hostSpawned.filter((n) => SUPPORTED_EXECUTOR_BACKENDS.includes(n))
-    const hostOnly = hostSpawned.filter((n) => !SUPPORTED_EXECUTOR_BACKENDS.includes(n))
-    const remedies = [
-      ...(dockerCapable.length > 0
-        ? ['set ' + dockerCapable.map((n) => `${n.toUpperCase()}_EXECUTOR=docker`).join(' / ')]
-        : []),
-      ...(hostOnly.length > 0
-        ? [
-            `${hostOnly.join(', ')} ${hostOnly.length === 1 ? 'has' : 'have'} no docker execution mode — ` +
-              'drop it from BRIDGE_BACKENDS',
-          ]
-        : []),
-    ]
-    throw new Error(
-      `net-jail is enabled (BRIDGE_NET_JAIL_MODE / WORKER_NET_JAIL) but ${hostSpawned.join(', ')} ` +
-        `${hostSpawned.length === 1 ? 'runs' : 'run'} on the host execution mode, which cannot enforce it: a ` +
-        'host-spawned CLI shares this machine\'s network namespace and any proxy variable it is given can be ' +
-        `unset. ${remedies.join('; or ')}, or unset the net-jail. Refusing to start with a network ` +
-        'policy that would not be applied.',
-    )
-  }
-  for (const cfg of Object.values(executors)) {
-    if (cfg.kind === 'docker' && cfg.network && backends.has(cfg.name)) {
-      throw new Error(
-        `net-jail is enabled but ${cfg.name.toUpperCase()}_DOCKER_NETWORK=${cfg.network} pins its workers to a ` +
-          'routable network. A container joins one network at creation, so the two settings cannot both hold. ' +
-          `Unset ${cfg.name.toUpperCase()}_DOCKER_NETWORK, or unset the net-jail.`,
-      )
-    }
-  }
 }
 
 /**
@@ -509,14 +678,14 @@ function assertNetJailEnforceable(
  * use — past that, a rejection stops being a typed 503 and becomes a hang.
  */
 function admissionConfig(env: NodeJS.ProcessEnv): Config['admission'] {
-  const maxActive = parsePositiveInt(env.BRIDGE_HOST_CHAT_MAX_ACTIVE, 8)
+  const maxActive = parseNonNegativeInt(env.BRIDGE_HOST_CHAT_MAX_ACTIVE, 8)
   return {
     maxActive,
     maxQueue: parseNonNegativeInt(env.BRIDGE_HOST_CHAT_MAX_QUEUE, 16),
     queueTimeoutMs: parseNonNegativeInt(env.BRIDGE_HOST_CHAT_QUEUE_TIMEOUT_MS, 30_000),
     reservedActive: parseNonNegativeInt(
       env.BRIDGE_HOST_CHAT_RESERVED_ACTIVE,
-      Math.min(2, maxActive - 1),
+      maxActive === 0 ? 0 : Math.min(2, maxActive - 1),
     ),
     bulkQueueTimeoutMs: parseNonNegativeInt(env.BRIDGE_HOST_CHAT_BULK_QUEUE_TIMEOUT_MS, 240_000),
   }
@@ -527,20 +696,14 @@ function parseClientList(value: string | undefined, fallback: string[]): string[
   return value.split(',').map((entry) => entry.trim().toLowerCase()).filter((entry) => entry !== '')
 }
 
-function parsePositiveInt(value: string | undefined, fallback: number): number {
-  if (value === undefined || value === '') return fallback
-  const parsed = Number.parseInt(value, 10)
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error(`invalid positive integer: ${value}`)
-  }
-  return parsed
-}
+const parsePositiveInt = (value: string | undefined, fallback: number): number => parseInteger(value, fallback, 1)
+const parseNonNegativeInt = (value: string | undefined, fallback: number): number => parseInteger(value, fallback, 0)
 
-function parseNonNegativeInt(value: string | undefined, fallback: number): number {
+function parseInteger(value: string | undefined, fallback: number, minimum: 0 | 1): number {
   if (value === undefined || value === '') return fallback
-  const parsed = Number.parseInt(value, 10)
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new Error(`invalid non-negative integer: ${value}`)
+  const parsed = /^(0|[1-9][0-9]*)$/u.test(value) ? Number(value) : NaN
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new Error(`invalid ${minimum ? 'positive' : 'non-negative'} integer: ${value}`)
   }
   return parsed
 }
@@ -551,319 +714,11 @@ function parseExecutionTimeoutMs(
   fallback: number,
 ): number {
   if (value === undefined || value === '') return fallback
-  if (!/^\d+$/.test(value)) {
-    throw new Error(`invalid ${key}: expected an integer from 0 to ${maxExecutionTimeoutMs}`)
-  }
-  const parsed = Number(value)
+  const parsed = /^\d+$/.test(value) ? Number(value) : NaN
   if (!Number.isSafeInteger(parsed) || parsed > maxExecutionTimeoutMs) {
     throw new Error(`invalid ${key}: expected an integer from 0 to ${maxExecutionTimeoutMs}`)
   }
   return parsed
-}
-
-/**
- * Per-backend executor defaults. All subprocess backends share the
- * same default runtime image (`cli-bridge-cli-runtime`) — that image
- * has every CLI installed. Per-backend `<NAME>_DOCKER_IMAGE` env
- * overrides if you want a leaner per-backend image. The OAuth/config
- * mount target differs per backend because each CLI stores auth state
- * in a different path.
- */
-const SHARED_RUNTIME_IMAGE = 'cli-bridge-cli-runtime:latest'
-
-/** HOME the container runs with when no non-root identity is configured. */
-const DEFAULT_CONTAINER_HOME = '/root'
-
-/**
- * Per-backend defaults. `configRel` is HOME-relative and serves BOTH sides:
- * the host default (`$HOME/.config/opencode`) and the container mount target
- * (`<container HOME>/.config/opencode`).
- *
- * It is deliberately relative. A hardcoded absolute `/root/.config/opencode`
- * kept pointing at root's home after the operator asked for a uid-1000
- * container with HOME=/home/node, so the credential volumes landed somewhere
- * the CLI never reads and the CLI failed with EACCES on an unrelated path.
- * Resolving the same relative path against the CONFIGURED home makes that
- * mismatch impossible to express instead of something to detect later.
- */
-interface BackendExecutorDefaults {
-  image: string
-  /** Primary config dir, HOME-relative. The one <NAME>_DOCKER_*_CONFIG_DIR overrides. */
-  configRel: string
-  /**
-   * Further HOME-relative directories the CLI needs mounted. Measured on this
-   * host: `opencode auth login` writes ~/.local/share/opencode/auth.json, and
-   * ~/.config/opencode holds no credentials at all — so a pool that mounts only
-   * the config dir has nothing to authenticate with.
-   */
-  extraRels?: string[]
-  /**
-   * HOME-relative path of the file that proves authentication, measured on this
-   * host rather than assumed:
-   *   ~/.local/share/opencode/auth.json   (opencode)
-   *   ~/.claude/.credentials.json         (claude)
-   *   ~/.codex/auth.json                  (codex)
-   *   ~/.kimi/credentials                 (kimi, a directory)
-   *   ~/.pi/agent/auth.json               (pi)
-   * gemini is omitted: it authenticates by API key or a browser flow whose
-   * artifact is not a stable file on this host, so claiming one would invent a
-   * check. An omitted entry falls back to "the mount is empty".
-   */
-  credentialFile?: string
-}
-
-const BACKEND_EXECUTOR_DEFAULTS: Record<string, BackendExecutorDefaults> = {
-  claude: { image: SHARED_RUNTIME_IMAGE, configRel: '.claude', credentialFile: '.claude/.credentials.json' },
-  kimi: { image: SHARED_RUNTIME_IMAGE, configRel: '.kimi', credentialFile: '.kimi/credentials' },
-  gemini: { image: SHARED_RUNTIME_IMAGE, configRel: '.gemini' },
-  codex: { image: SHARED_RUNTIME_IMAGE, configRel: '.codex', credentialFile: '.codex/auth.json' },
-  opencode: {
-    image: SHARED_RUNTIME_IMAGE,
-    configRel: '.config/opencode',
-    extraRels: ['.local/share/opencode'],
-    credentialFile: '.local/share/opencode/auth.json',
-  },
-  pi: { image: SHARED_RUNTIME_IMAGE, configRel: '.pi/agent', credentialFile: '.pi/agent/auth.json' },
-}
-
-const SUPPORTED_EXECUTOR_BACKENDS = Object.keys(BACKEND_EXECUTOR_DEFAULTS)
-
-/**
- * Every `<NAME>_DOCKER_*` setting the parser understands. Anything else with
- * that shape is REJECTED rather than ignored: `OPENCODE_DOCKER_WORKSPACE_ROOT`
- * was set on a build that did not yet read it, so the bridge accepted the
- * setting, mounted nothing, exec'd into a path that did not exist, and reported
- * exit 127 — "command not found". A setting the bridge silently drops is
- * indistinguishable to the operator from one it honours.
- */
-const KNOWN_DOCKER_SUFFIXES = [
-  'IMAGE',
-  'POOL_SIZE',
-  'OAUTH_MOUNT',
-  'NAME_PREFIX',
-  'HOST_HOME',
-  'HOST_CONFIG_DIR',
-  'CONTAINER_CONFIG_DIR',
-  'WORKSPACE_ROOT',
-  'NETWORK',
-  'USER',
-  'HOME',
-] as const
-
-function parseAllExecutors(env: NodeJS.ProcessEnv, dataDir: string): Record<string, BackendExecutorConfig> {
-  const defaultKind = parseExecutor('BRIDGE_DEFAULT_EXECUTOR', env.BRIDGE_DEFAULT_EXECUTOR, 'host')
-  const out: Record<string, BackendExecutorConfig> = {}
-  for (const name of SUPPORTED_EXECUTOR_BACKENDS) {
-    const defaults = BACKEND_EXECUTOR_DEFAULTS[name]
-    if (!defaults) continue
-    const upper = name.toUpperCase()
-    const kind = parseExecutor(`${upper}_EXECUTOR`, env[`${upper}_EXECUTOR`], defaultKind)
-    assertNoUnknownDockerKeys(env, upper)
-    const workspaceRootKey = `${upper}_DOCKER_WORKSPACE_ROOT`
-    const rawWorkspaceRoot = env[workspaceRootKey]?.trim()
-    const networkKey = `${upper}_DOCKER_NETWORK`
-    const rawNetwork = env[networkKey]
-    const containerUserKey = `${upper}_DOCKER_USER`
-    const containerHomeKey = `${upper}_DOCKER_HOME`
-    const rawContainerUser = env[containerUserKey]?.trim()
-    const rawContainerHome = env[containerHomeKey]?.trim()
-    // Every docker-only key, not just the four that used to be checked: a
-    // `<NAME>_DOCKER_IMAGE` alongside `<NAME>_EXECUTOR=host` was accepted and
-    // dropped, which is the same "accepted but not honoured" failure.
-    const configuredDockerOnlyKey = KNOWN_DOCKER_SUFFIXES
-      .map((suffix) => `${upper}_DOCKER_${suffix}`)
-      .find((key) => (env[key]?.trim() ?? '') !== '')
-    if (configuredDockerOnlyKey && kind !== 'docker') {
-      throw new Error(
-        `${configuredDockerOnlyKey} is set but ${upper}_EXECUTOR is ${kind} — the setting would be ignored. ` +
-          `Set ${upper}_EXECUTOR=docker, or remove ${configuredDockerOnlyKey}.`,
-      )
-    }
-    const cfg: BackendExecutorConfig = { name, kind }
-    if (kind === 'docker') {
-      cfg.image = env[`${upper}_DOCKER_IMAGE`] ?? defaults.image
-      cfg.poolSize = parsePositiveInt(env[`${upper}_DOCKER_POOL_SIZE`], 4)
-      cfg.oauthMode = parseOauthMode(`${upper}_DOCKER_OAUTH_MOUNT`, env[`${upper}_DOCKER_OAUTH_MOUNT`], 'share')
-      cfg.namePrefix = env[`${upper}_DOCKER_NAME_PREFIX`] ?? `cli-bridge-${name}-pool`
-      // The host directory treated as this CLI's home for credential purposes.
-      // One knob for the whole mount set, because the set only makes sense
-      // together: it is one CLI's home seen from the host and from the container.
-      // Needed because the credential/state directory is also where the CLI keeps
-      // its database — measured, ~/.local/share/opencode/opencode.db is 36 GB on
-      // this host — so an operator has to be able to point the pool at a prepared
-      // directory instead of the personal one.
-      const hostHomeKey = `${upper}_DOCKER_HOST_HOME`
-      const rawHostHome = env[hostHomeKey]?.trim()
-      if (rawHostHome !== undefined && rawHostHome !== '' && !isAbsolute(rawHostHome)) {
-        throw new Error(
-          `${hostHomeKey}=${rawHostHome} must be an absolute host path: it is bind-mounted into every pool ` +
-            `container, and a relative path would resolve against whatever directory the bridge was started in.`,
-        )
-      }
-      const hostBase = rawHostHome || env.HOME || DEFAULT_CONTAINER_HOME
-      cfg.hostConfigDir = resolve(env[`${upper}_DOCKER_HOST_CONFIG_DIR`] ?? `${hostBase}/${defaults.configRel}`)
-      if (rawNetwork !== undefined && rawNetwork !== '') {
-        cfg.network = assertDockerNetworkName(rawNetwork, networkKey)
-      }
-      if (Boolean(rawContainerUser) !== Boolean(rawContainerHome)) {
-        throw new Error(`${containerUserKey} and ${containerHomeKey} must be configured together`)
-      }
-      if (rawContainerUser && rawContainerHome) {
-        cfg.containerUser = parseDockerUser(containerUserKey, rawContainerUser)
-        cfg.containerHome = parseDockerHome(containerHomeKey, rawContainerHome)
-      }
-      // Resolve the mount target against the home the CLI will actually have,
-      // so the default cannot point at another user's home.
-      const containerHome = cfg.containerHome ?? DEFAULT_CONTAINER_HOME
-      cfg.containerConfigDir = env[`${upper}_DOCKER_CONTAINER_CONFIG_DIR`] ?? `${containerHome}/${defaults.configRel}`
-      if (cfg.containerUser) {
-        const configRelativeToHome = relative(containerHome, resolve(cfg.containerConfigDir))
-        if (configRelativeToHome === ''
-          || configRelativeToHome === '..'
-          || configRelativeToHome.startsWith(`..${sep}`)
-          || isAbsolute(configRelativeToHome)) {
-          throw new Error(
-            `${upper}_DOCKER_CONTAINER_CONFIG_DIR=${cfg.containerConfigDir} is outside ` +
-              `${containerHomeKey}=${containerHome}, so a CLI running as ${cfg.containerUser} would never read it. ` +
-              `Use a path under ${containerHome}, or unset ${containerUserKey}/${containerHomeKey} to run as the ` +
-              `image's root identity.`,
-          )
-        }
-      }
-      // Every further credential directory the CLI reads, at the same
-      // HOME-relative path on both sides so `<cli> auth login` inside a
-      // container writes where the host mount can see it.
-      const extraMounts = (defaults.extraRels ?? []).map((rel) => ({
-        host: resolve(`${hostBase}/${rel}`),
-        container: `${containerHome}/${rel}`,
-      }))
-      if (extraMounts.length > 0) cfg.extraMounts = extraMounts
-      if (defaults.credentialFile) cfg.credentialFile = defaults.credentialFile
-      // A docker executor ALWAYS has a workspace. Without one, a request that
-      // names no cwd has no container-visible directory to run in, and the
-      // bridge answered it by refusing the caller's request for the bridge's
-      // own working directory — a remedy the HTTP API cannot express.
-      cfg.workspaceRoot = rawWorkspaceRoot
-        ? parseDockerWorkspaceRoot(workspaceRootKey, rawWorkspaceRoot)
-        : join(dataDir, 'workspace', name)
-      assertDockerMountsDoNotOverlap(
-        workspaceRootKey,
-        cfg.workspaceRoot,
-        cfg.hostConfigDir,
-        cfg.containerConfigDir,
-      )
-    }
-    out[name] = cfg
-  }
-  return out
-}
-
-/**
- * Reject a `<NAME>_DOCKER_*` variable the parser does not read. A typo or a
- * variable from a newer/older build is otherwise indistinguishable from a
- * setting that took effect, which is how a configured workspace root ended up
- * never mounted while the bridge reported healthy.
- */
-function assertNoUnknownDockerKeys(env: NodeJS.ProcessEnv, upper: string): void {
-  const prefix = `${upper}_DOCKER_`
-  const known = new Set<string>(KNOWN_DOCKER_SUFFIXES)
-  for (const key of Object.keys(env)) {
-    if (!key.startsWith(prefix)) continue
-    const suffix = key.slice(prefix.length)
-    if (known.has(suffix)) continue
-    throw new Error(
-      `unknown setting ${key} — cli-bridge does not read it, so it would have no effect. ` +
-        `Supported ${prefix}* settings: ${KNOWN_DOCKER_SUFFIXES.join(', ')}.`,
-    )
-  }
-}
-
-function parseDockerUser(key: string, value: string): string {
-  const match = /^([1-9][0-9]*):([1-9][0-9]*)$/u.exec(value)
-  const uid = Number(match?.[1])
-  const gid = Number(match?.[2])
-  if (!match || !Number.isSafeInteger(uid) || !Number.isSafeInteger(gid) || uid > 2_147_483_647 || gid > 2_147_483_647) {
-    throw new Error(`invalid ${key}: expected positive numeric uid:gid`)
-  }
-  return `${uid}:${gid}`
-}
-
-function parseDockerHome(key: string, value: string): string {
-  if (!isAbsolute(value) || value === '/' || value.includes(',')) {
-    throw new Error(`invalid ${key}: expected an absolute non-root path without commas`)
-  }
-  return resolve(value)
-}
-
-function canonicalOrResolvedPath(value: string): string {
-  try {
-    return realpathSync(value)
-  } catch {
-    return resolve(value)
-  }
-}
-
-function pathsOverlap(left: string, right: string): boolean {
-  const rel = relative(left, right)
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
-}
-
-function assertDockerMountsDoNotOverlap(
-  workspaceKey: string,
-  workspaceRoot: string,
-  hostConfigDir: string,
-  containerConfigDir: string,
-): void {
-  const canonicalHostConfig = canonicalOrResolvedPath(hostConfigDir)
-  if (pathsOverlap(workspaceRoot, canonicalHostConfig) || pathsOverlap(canonicalHostConfig, workspaceRoot)) {
-    throw new Error(
-      `invalid ${workspaceKey}: workspace and host OAuth/config directories must not overlap`,
-    )
-  }
-  if (!isAbsolute(containerConfigDir)) {
-    throw new Error(`invalid ${workspaceKey}: Docker config mount target must be absolute`)
-  }
-  const canonicalContainerConfig = resolve(containerConfigDir)
-  if (pathsOverlap(workspaceRoot, canonicalContainerConfig) || pathsOverlap(canonicalContainerConfig, workspaceRoot)) {
-    throw new Error(
-      `invalid ${workspaceKey}: workspace and container OAuth/config directories must not overlap`,
-    )
-  }
-}
-
-function parseDockerWorkspaceRoot(key: string, value: string): string {
-  if (!isAbsolute(value)) {
-    throw new Error(`invalid ${key}: expected an absolute path, got ${value}`)
-  }
-  if (value.includes(',')) {
-    throw new Error(`invalid ${key}: commas are not supported in Docker bind paths`)
-  }
-
-  let canonical: string
-  try {
-    canonical = realpathSync(value)
-  } catch {
-    throw new Error(`invalid ${key}: path does not exist: ${value}`)
-  }
-  if (!statSync(canonical).isDirectory()) {
-    throw new Error(`invalid ${key}: path is not a directory: ${value}`)
-  }
-  if (canonical === parse(canonical).root) {
-    throw new Error(`invalid ${key}: refusing to expose filesystem root ${canonical}`)
-  }
-  return canonical
-}
-
-function parseExecutor(key: string, value: string | undefined, fallback: 'host' | 'docker'): 'host' | 'docker' {
-  if (value === 'host' || value === 'docker') return value
-  if (value === undefined || value === '') return fallback
-  throw new Error(`invalid ${key}: ${value} — expected host|docker`)
-}
-
-function parseOauthMode(key: string, value: string | undefined, fallback: 'share' | 'per-slot'): 'share' | 'per-slot' {
-  if (value === 'share' || value === 'per-slot') return value
-  if (value === undefined || value === '') return fallback
-  throw new Error(`invalid ${key}: ${value} — expected share|per-slot`)
 }
 
 /**

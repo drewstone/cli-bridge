@@ -1,6 +1,9 @@
+import { configuredJailBackend } from '../config.js'
 import { writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import {
   type AgentEnvironmentCapabilities,
   nativeReasoningControl,
@@ -11,24 +14,31 @@ import { BackendError } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import {
   assertPiOutputTokenRequest,
-  buildCanonicalMcpServers,
-  materializeMcpServersForPi,
   profileExecutionIdentity,
   provisionPiProfile,
   resolveAgentProfile,
-  resolveMcpServers,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
 import {
+  buildCanonicalMcpServers,
+  materializeMcpServersForPi,
+  resolveMcpServers,
+} from './profile-mcp.js'
+import {
+  PI_JAIL_REQUIREMENT,
   parsePiModelId,
   piDirectToolSelection,
+  piEnforcingJail,
   piExtensionArgs,
   piMcpAdapterAvailable,
   piToolProcessEnvironment,
   resolvePiMcpAdapterInstallPath,
 } from './pi.js'
 import { piInteractionExtension } from './pi-interaction.js'
-import { PiNativeSession } from './pi-native-session.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
+import { openNativeSession } from './live-session-native.js'
+import { rowLaunch } from './wire-backend.js'
 import {
   ensurePiSessionFile,
   provisionPiInferenceTransport,
@@ -37,13 +47,17 @@ import {
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { createPrivateTemporaryRoot, type PrivateTemporaryRoot } from '../runtime/private-temporary.js'
-import { registerJailReadable, selectJailBackend } from '../jail/index.js'
+import { registerJailReadable, registerJailWritable } from '../jail/index.js'
 import { resolveJailSpec } from '../jail/resolve-spec.js'
 import { traceContextToChildEnv } from '../trace/ids.js'
 
 const PI_RPC_REQUEST_TIMEOUT_CAP_MS = 30_000
+const PI_ROW = HARNESS_ROWS.pi
+const PI_LAUNCH = rowLaunch(PI_ROW, 'pi-rpc')
+const PI_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[PI_ROW.events.usage] ?? null
 
 export interface PiNativeStartOptions {
+  jailEnv?: NodeJS.ProcessEnv
   bin: string
   timeoutMs: number
   spawner: Spawner
@@ -63,16 +77,9 @@ export async function startPiNativeSession(
     ['byob'],
     'pi has native tools (read/bash/edit/write); hosted-safe requires a verified --no-tools enforcement path',
   )
-  if (req.interaction_policy === 'unattended-allow') {
-    throw new BackendError(
-      'native Pi sessions require interaction_policy=interactive; use one-shot for explicit unattended policy',
-      'capability_denied',
-    )
-  }
-
   if (options.spawner.executionEnvironment === undefined) {
     throw new BackendError(
-      'backend pi requires an executor that declares host or docker isolation; '
+      'backend pi requires an executor that declares host isolation; '
       + 'an undeclared executor cannot prove that Pi tools are separated from host credentials',
       'not_configured',
     )
@@ -83,26 +90,22 @@ export async function startPiNativeSession(
       'not_configured',
     )
   }
-  if (options.spawner.executionEnvironment === 'docker') {
-    throw new BackendError(
-      'backend pi retained inference uses a bridge-owned loopback transport that is not reachable from the '
-      + 'Docker network namespace; set PI_EXECUTOR=host rather than falling back to mounted provider credentials',
-      'not_configured',
-    )
-  }
 
   const runCwd = resolveSpawnerCwd(options.spawner, req.cwd ?? session?.cwd ?? undefined)
+  const profile = resolveAgentProfile(req, session)
   if (options.spawner.executionEnvironment === 'host') {
     if (!req.jailSpec) {
-      req.jailSpec = resolveJailSpec({ cwd: runCwd ?? process.cwd(), env: process.env })
+      req.jailSpec = resolveJailSpec({
+        execMode: req.execution?.kind === 'host' ? req.execution.jail?.mode : undefined,
+        execRoot: req.execution?.kind === 'host' ? req.execution.jail?.root : undefined,
+        execNetwork: req.execution?.kind === 'host' ? req.execution.jail?.network : undefined,
+        cwd: runCwd ?? process.cwd(),
+        profileTags: profile?.tags,
+        env: options.jailEnv ?? process.env,
+      })
     }
-    const jailBackend = selectJailBackend()
-    if (!req.jailSpec?.readConfine || jailBackend.name !== 'bwrap' || !(await jailBackend.isAvailable())) {
-      throw new BackendError(
-        'backend pi requires an enforced Linux fs-jail so Bash and descendants cannot read host credentials '
-        + 'or sibling sessions; set BRIDGE_JAIL_MODE=fs-jail and enable bubblewrap',
-        'not_configured',
-      )
+    if (!req.jailSpec?.readConfine || !(await piEnforcingJail(req.jailSpec.backend ?? configuredJailBackend(options.jailEnv)))) {
+      throw new BackendError(PI_JAIL_REQUIREMENT, 'not_configured')
     }
     req.jailSpec.requireEnforcement = true
     req.jailSpec.authSources = []
@@ -116,12 +119,11 @@ export async function startPiNativeSession(
     )
   }
 
-  const profile = resolveAgentProfile(req, session)
   assertPiOutputTokenRequest(req, profile)
   const requestedReasoningEffort = resolveRequestedReasoningEffort(req, session)
   const thinking = nativeReasoningControl('pi', requestedReasoningEffort)
   const executionIdentity = profileExecutionIdentity(req, session, 'pi', thinking)
-  const mcpSpecs = resolveMcpServers(req, session)
+  const mcpSpecs = resolveMcpServers(req, session, { backend: 'pi', privateMcpConfig: false })
   const requestedMcpNames = mcpSpecs ? Object.keys(buildCanonicalMcpServers(mcpSpecs)) : []
   const mcpAdapterPath = requestedMcpNames.length > 0 ? resolvePiMcpAdapterInstallPath() : null
   if (requestedMcpNames.length > 0 && (!piMcpAdapterAvailable() || !mcpAdapterPath)) {
@@ -145,8 +147,20 @@ export async function startPiNativeSession(
   let provisioned: ReturnType<typeof provisionPiProfile> = null
   let inference: Awaited<ReturnType<typeof provisionPiInferenceTransport>> | null = null
   let spawned: Awaited<ReturnType<Spawner>> | null = null
+  let admittedInvocation: Parameters<NonNullable<ChatRequest['subscriptionAdmission']>['check']>[0] | undefined
+  const prestartId = randomUUID()
+  const phaseDurations: string[] = []
+  let phase = 'interaction_root'
+  let phaseStarted = performance.now()
+  const advancePhase = (next: string): void => {
+    phaseDurations.push(`${phase}:${Math.max(0, Math.round(performance.now() - phaseStarted))}`)
+    phase = next
+    phaseStarted = performance.now()
+  }
 
-  const cleanupOwnedFiles = async (): Promise<void> => {
+  // Once: a failed open has the adapter run it, and the failure path below runs it again.
+  let cleaned: Promise<void> | undefined
+  const cleanupOwnedFiles = (): Promise<void> => cleaned ??= (async () => {
     const failures: unknown[] = []
     try { mcpMounted?.cleanup() } catch (error) { failures.push(error) }
     try { provisioned?.cleanup() } catch (error) { failures.push(error) }
@@ -154,12 +168,12 @@ export async function startPiNativeSession(
     try { interactionRoot?.cleanup() } catch (error) { failures.push(error) }
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'pi native session file cleanup failed')
-  }
+  })()
 
   try {
-    interactionRoot = createPrivateTemporaryRoot(runCwd ?? process.cwd(), '.cli-bridge-pi-rpc-')
+    interactionRoot = createPrivateTemporaryRoot(tmpdir(), '.cli-bridge-pi-rpc-')
     const interactionExtension = join(interactionRoot.path, 'interaction-gate.mjs')
-    writeFileSync(interactionExtension, piInteractionExtension(randomUUID().replaceAll('-', '')), {
+    writeFileSync(interactionExtension, piInteractionExtension(), {
       encoding: 'utf8',
       mode: 0o600,
       flag: 'wx',
@@ -167,25 +181,26 @@ export async function startPiNativeSession(
     registerJailReadable(req.jailSpec, interactionExtension)
     args.push('--extension', interactionExtension)
 
+    advancePhase('resolve_inference')
     const resolvedInference = await options.transportResolver({
       provider: spec.provider,
       model: spec.model,
-    }, signal ?? new AbortController().signal, req.protectedModelCredential)
+    }, signal ?? new AbortController().signal, req.protectedModelCredential, prestartId, req.subscriptionAdmission ? async (invocation) => {
+      await req.subscriptionAdmission!.check(invocation)
+      admittedInvocation = invocation
+    } : undefined)
+    req.subscriptionAdmission?.require()
+    if (req.subscriptionAdmission) Object.freeze(resolvedInference)
+    advancePhase('provision_transport')
     inference = await provisionPiInferenceTransport(resolvedInference, {
       sessionId: req.session_id,
       ...(runCwd ? { projectDir: runCwd } : {}),
       ...(profile?.model === undefined ? {} : { modelHints: profile.model }),
     })
-    if (req.jailSpec) {
-      req.jailSpec.extraWritablePaths = [
-        ...new Set([
-          ...(req.jailSpec.extraWritablePaths ?? []),
-          inference.agentDir,
-          inference.sessionDir,
-        ]),
-      ]
-      registerJailReadable(req.jailSpec, inference.agentDir, inference.sessionDir)
-    }
+    advancePhase('reserve_session')
+    registerJailWritable(req.jailSpec, inference.agentDir, inference.sessionDir)
+    // The jail's 127.0.0.1 is not the proxy's: forward that one port in, as the one-shot path does (pi.ts).
+    if (req.jailSpec) req.jailSpec.hostLoopbackPorts = [Number(new URL(inference.localBaseUrl).port)]
     args.push('--session-dir', inference.sessionDir)
     ensurePiSessionFile(
       inference.sessionDir,
@@ -194,15 +209,15 @@ export async function startPiNativeSession(
       { createIfMissing: !session?.internalId },
     )
 
+    advancePhase('mcp')
     mcpMounted = requestedMcpNames.length > 0 ? materializeMcpServersForPi(mcpSpecs, runCwd) : null
-    if (mcpMounted) {
-      args.push('--mcp-config', mcpMounted.configPath)
-      registerJailReadable(req.jailSpec, mcpMounted.configPath, dirname(mcpMounted.configPath))
-    }
+    // The config sits in the writable workspace, readable as the one-shot path reads it; a read-only grant
+    // over it would nest inside that writable grant, which Landlock cannot express.
+    if (mcpMounted) args.push('--mcp-config', mcpMounted.configPath)
+    advancePhase('profile')
     provisioned = provisionPiProfile(
       req,
       session,
-      runCwd,
       executionIdentity,
       {
         effectiveEndpoint: inference.requestScopedEndpoint
@@ -217,6 +232,7 @@ export async function startPiNativeSession(
     )
     if (provisioned) args.push(...provisioned.flags)
 
+    advancePhase('spawn')
     spawned = await options.spawner(options.bin, args, {
       signal,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -235,18 +251,40 @@ export async function startPiNativeSession(
       ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
       ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
     })
+    const earlySpawnError = spawned.spawnError?.()
+    if (earlySpawnError) throw new BackendError('pi RPC subprocess failed to start', 'upstream', earlySpawnError)
     if (!spawned.child.stdin || !spawned.child.stdout) {
       throw new BackendError('pi RPC subprocess has no stdin/stdout pipes', 'upstream')
     }
-    return new PiNativeSession(spawned, {
+    advancePhase('construct_session')
+    // The session runs on the shared pi-rpc client; the Bridge's launch above (its args, jail, inference
+    // transport and profile) is the caller's part. A failed open stops the process and runs the cleanup.
+    const opened = spawned
+    spawned = null
+    const native = await openNativeSession(PI_LAUNCH, opened, {
+      name: 'pi',
       capabilities: piNativeCapabilities(),
-      requestTimeoutMs: options.timeoutMs > 0
-        ? Math.min(options.timeoutMs, PI_RPC_REQUEST_TIMEOUT_CAP_MS)
-        : 0,
-      providerSessionId,
+      cwd: runCwd ?? process.cwd(),
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      ...(PI_USAGE ? { usageRow: PI_USAGE } : {}),
+      requestTimeoutMs: options.timeoutMs > 0 ? Math.min(options.timeoutMs, PI_RPC_REQUEST_TIMEOUT_CAP_MS) : PI_RPC_REQUEST_TIMEOUT_CAP_MS,
       cleanup: cleanupOwnedFiles,
+    }, signal)
+    advancePhase('started')
+    console.info(`[pi-native-prestart] id=${prestartId} outcome=ok code=none phases_ms=${phaseDurations.join(',')}`)
+    return Object.assign(native, {
+      async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
+        if (admittedInvocation) await admission.check(admittedInvocation)
+        admission.require()
+      },
     })
   } catch (error) {
+    advancePhase('failed')
+    console.warn(
+      `[pi-native-prestart] id=${prestartId} outcome=failed code=${error instanceof BackendError ? error.code : 'other'} `
+      + `phases_ms=${phaseDurations.join(',')}`,
+    )
     const cleanupFailures: unknown[] = []
     try {
       if (spawned) await terminateSpawned(spawned)

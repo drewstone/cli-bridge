@@ -1,7 +1,6 @@
 /**
- * SSE writer contract: ChatDelta.keepalive must surface as an SSE
- * comment (RFC: lines starting with `:` are dropped by every conforming
- * client) and MUST NOT appear in the OpenAI-visible delta stream.
+ * SSE writer contract: ChatDelta.keepalive MUST NOT appear in the
+ * OpenAI-visible delta stream as content or a tool call.
  *
  * This guards against a regression class we hit in production: backends
  * synthesizing fake `tool_calls` to signal subprocess liveness, which
@@ -13,22 +12,8 @@ import type { ChatDelta } from '../src/backends/types.js'
 import {
   collectNonStreaming,
   deltaToOpenAIChunk,
-  deltaToSseComment,
   makeChunkMeta,
 } from '../src/streaming/sse.js'
-
-describe('deltaToSseComment', () => {
-  it('renders keepalive deltas as SSE comments with source + elapsedMs', () => {
-    const out = deltaToSseComment({ keepalive: { source: 'kimi', elapsedMs: 30000 } })
-    expect(out).toBe(': keepalive source=kimi elapsed=30000\n\n')
-  })
-
-  it('returns null for non-keepalive deltas', () => {
-    expect(deltaToSseComment({ content: 'hello' })).toBeNull()
-    expect(deltaToSseComment({ tool_calls: [{ id: 'a', name: 'b', arguments: '{}' }] })).toBeNull()
-    expect(deltaToSseComment({ finish_reason: 'stop' })).toBeNull()
-  })
-})
 
 describe('deltaToOpenAIChunk', () => {
   const meta = makeChunkMeta('test-model')
@@ -111,6 +96,22 @@ describe('deltaToOpenAIChunk', () => {
 })
 
 describe('collectNonStreaming', () => {
+  it('preserves measured reasoning as an output subset and keeps incomplete reasoning totals unknown', async () => {
+    const receipt: ChatDelta = { usage: { input_tokens: 4, output_tokens: 3, reasoning_output_tokens: 2 } }
+    const wire = JSON.parse(deltaToOpenAIChunk(receipt, makeChunkMeta('test'))!.slice('data: '.length))
+    expect(wire.usage).toMatchObject({ prompt_tokens: 4, completion_tokens: 3, reasoning_tokens: 2, total_tokens: 7 })
+    const complete = await collectNonStreaming((async function* () { yield receipt; yield receipt })(), 'test') as {
+      usage: Record<string, number>
+    }
+    expect(complete.usage).toMatchObject({ prompt_tokens: 8, completion_tokens: 6, reasoning_tokens: 4, total_tokens: 14 })
+    const partial = await collectNonStreaming((async function* () {
+      yield receipt
+      yield { usage: { input_tokens: 1, output_tokens: 1 } }
+    })(), 'test') as { usage: Record<string, number> }
+    expect(partial.usage).toMatchObject({ prompt_tokens: 5, completion_tokens: 4 })
+    expect(partial.usage.reasoning_tokens).toBeUndefined()
+  })
+
   it('strips keepalive deltas from the non-streaming response body', async () => {
     async function* deltas(): AsyncIterable<ChatDelta> {
       yield { keepalive: { source: 'kimi', elapsedMs: 30000 } }

@@ -1,27 +1,7 @@
-/**
- * Executor — the abstraction over "how do we spawn a CLI subprocess for
- * a chat() call?".
- *
- * Backends use a `Spawner` rather than calling node's `spawn` directly.
- * That lets us swap in a Docker-backed spawner without each backend
- * caring whether the CLI lives on the host or inside an isolated
- * container.
- *
- *   Spawner = (bin, args, opts) → ChildLike + release()
- *
- * Why async + a `release()` callback?
- *   - Docker variants ACQUIRE a pool slot before spawning. Acquisition
- *     can block waiting for a free slot; that's intrinsically async.
- *   - When the chat() call finishes, the slot must be returned to the
- *     pool. The backend doesn't know about pools, so it just calls
- *     `release()` in its `finally` block.
- *
- * Host (non-pooled) spawners are still trivially async — they wrap
- * node's sync spawn and return a no-op release.
- */
+/** Process spawning, lifetime, and host admission contracts shared by native backends. */
 
 import type { ChildProcess } from 'node:child_process'
-import type { JailSpec } from '../jail/index.js'
+import type { EffectiveNativeStore, JailSpec } from '../jail/types.js'
 
 /** What the spawner produces. Compatible with node's ChildProcess. */
 export type SpawnedChild = ChildProcess
@@ -84,6 +64,8 @@ export interface ExecutorSaturationSnapshot {
 }
 
 export interface SpawnOpts {
+  /** Ask the real host spawner to retain this harness's effective native-home binding. */
+  nativeStore?: EffectiveNativeStore['harness']
   /** Abort startup when the owning durable run is cancelled before spawn completes. */
   signal?: AbortSignal
   /** Working directory inside the executor's filesystem. */
@@ -105,7 +87,7 @@ export interface SpawnOpts {
   sessionId?: string
   /**
    * Resolved write-jail spec for this spawn. When set, the host and
-   * scoped-host spawners wrap `(bin, args)` via `wrapInJail` before
+   * scoped-host spawners wrap `(bin, args)` via `applyJail` before
    * spawning and run the wrap's cleanup in `release()`. Absent/null = no
    * jail; the spawn is byte-identical to the unjailed path. Resolved by
    * the chat route (see `resolveJailSpec`); ignored by the Docker spawner,
@@ -133,10 +115,35 @@ export interface SpawnOpts {
    * executor never has to trust a request value.
    */
   acquireDeadlineMs?: number
+  /**
+   * A bounded health probe (`<bin> --version`), not a workload. The host and
+   * scoped-host executors spawn it without a capacity slot, and the host
+   * executor reports it as `probes_in_flight`: a
+   * slot it held made `/health` count the bridge's own probes as load, and a
+   * spawn preflight refused a box with no workload at all.
+   */
+  probe?: true
+}
+
+/**
+ * A spawn's place in its executor's concurrency bound, for a process that outlives its work: a retained runner
+ * between turns. The spawn holds the place when it returns.
+ */
+export interface ExecutorSlot {
+  /** Give the place back while the process stays alive and idle. Does nothing when it is not held. */
+  park(): void
+  /**
+   * Take a place again before the process works. Resolves true when the place had been given back and false
+   * when it was still held. Waits and is refused like a spawn: `ExecutorSaturatedError` after the deadline.
+   */
+  resume(acquireDeadlineMs?: number, signal?: AbortSignal): Promise<boolean>
 }
 
 export interface SpawnResult {
   child: SpawnedChild
+  /** Present on the host and scoped-host executors for a workload spawn; absent for a probe and on executors that pool. */
+  readonly slot?: ExecutorSlot
+  readonly effectiveNativeStore?: EffectiveNativeStore
   /**
    * Terminate the executor-owned workload and wait until it cannot keep
    * running. Host executors kill the child process group; Docker executors
@@ -147,6 +154,11 @@ export interface SpawnResult {
    * before returning a terminal response.
    */
   terminate?(): Promise<void>
+  /**
+   * After `terminate`: whether something the command started may still run where no later call can find it.
+   * Absent where `terminate` itself settles that, however often it is called.
+   */
+  leftBehind?(): boolean
   /**
    * Release the executor's resources (e.g. pool slot). MUST be called
    * exactly once when the backend's chat() call completes — success,
@@ -164,39 +176,24 @@ export interface SpawnResult {
    * error here to surface it as a BackendError.
    */
   spawnError?(): Error | null
-  /**
-   * Explain a non-zero exit that the EXECUTOR caused rather than the CLI.
-   *
-   * The Docker executor runs the CLI through `docker exec`, which returns 127
-   * both for "the workdir does not exist inside the container" and for "the
-   * binary is not on PATH", and 126 both for "not executable" and "permission
-   * denied". Reporting that status as a CLI exit ("opencode exited 127") states
-   * a CLI failure for a CLI that never started, and points every reader at the
-   * wrong half of the system.
-   *
-   * Implementations probe the container and return a one-line cause + remedy,
-   * or null when the status genuinely came from the CLI — callers then keep
-   * their own wording. Host executors do not implement this; `describeCliExit`
-   * handles its absence.
-   */
+  /** Optional executor-specific diagnosis of a failed launch. */
   diagnoseExit?(exitCode: number | null, stderr: string): Promise<string | null>
+  /**
+   * The systemd scope unit that holds the whole process tree, when the executor made one.
+   * Process groups do not bound a harness: Claude Code starts each Bash tool with setsid.
+   */
+  readonly scope?: string
+  /** The child is a PID-namespace jail that reports the command's fatal signal N as exit 128+N. */
+  readonly exitStatusCarriesSignal?: boolean
 }
 
-/**
- * Build the message for a non-zero CLI exit, giving the executor a chance to
- * replace an ambiguous status with a named cause first.
- *
- * Every subprocess backend ends with the same shape — `<cli> exited <code>:
- * <stderr>` — and that shape is exactly what turns an executor-level failure
- * into a CLI-level accusation. Routing all of them through one helper means a
- * new executor's diagnosis reaches every backend at once, and the fallback is
- * byte-identical to what each backend printed before.
- */
+/** Describe a failed native child, preserving signal and diagnostic information. */
 export async function describeCliExit(
   spawned: Pick<SpawnResult, 'diagnoseExit'>,
   label: string,
   exitCode: number | null,
   stderr: string,
+  signal?: NodeJS.Signals | null,
 ): Promise<string> {
   let diagnosis: string | null = null
   try {
@@ -206,7 +203,8 @@ export async function describeCliExit(
     // own; fall through to the raw exit message.
   }
   if (diagnosis) return `${label} could not run: ${diagnosis}`
-  return `${label} exited ${exitCode}: ${stderr.slice(0, 300)}`
+  const status = exitCode === null ? `was killed by ${signal ?? 'a signal'}` : `exited ${exitCode}`
+  return `${label} ${status}: ${stderr.slice(0, 300)}`
 }
 
 /**
@@ -240,46 +238,15 @@ export interface ExecutorReadiness {
 
 export interface Spawner {
   (bin: string, args: string[], opts: SpawnOpts): Promise<SpawnResult>
-  /**
-   * Resolve and validate a requested cwd before any backend writes profile or
-   * MCP files into it. Docker spawners use this to enforce their bind root.
-   *
-   * `undefined` in means the CALLER named no directory, and the answer is this
-   * executor's own default — not the bridge's working directory. That
-   * distinction is the whole point: a backend that pre-filled `process.cwd()`
-   * made a request with no cwd indistinguishable from one asking for the
-   * bridge's own directory, and the docker executor then refused the request
-   * for a path the caller never sent, offering a remedy ("send it without a
-   * cwd") the caller had already followed.
-   */
+  /** Resolve a requested working directory before materializing workspace files. */
   resolveCwd?(cwd: string | undefined): string | undefined
-  /**
-   * Prove this executor can serve a REQUEST, by taking the request path.
-   *
-   * The defect this exists to close: readiness used to be a LIST of checks, and
-   * what was on the list was one slot, one mount kind, one caller shape. Three
-   * items were off it, and the list could not be completed by adding a fourth,
-   * because the probe took a path no request could take — `<bin> --version`
-   * with no cwd, so the executor's own `resolveCwd` was never called, the
-   * workspace assertion every request crosses was skipped, and a
-   * credential-independent command answered `ready` for a pool holding no
-   * credentials.
-   *
-   * An implementation must therefore use the SAME cwd policy, the SAME
-   * assertions and a REAL slot from the same pool a request would get. Anything
-   * a request would hit, this hits first — which is what makes new request-path
-   * checks reach /health without anyone remembering to add them.
-   *
-   * Absent (the host executor) means the executor has no configuration a
-   * request can trip over beyond spawning the binary, which `versionHealth`
-   * already covers.
-   */
+  /** Optional executor readiness probe. */
   probeRequestPath?(signal?: AbortSignal): Promise<ExecutorReadiness>
   /**
    * Isolation boundary the spawned CLI inhabits. Pi refuses an undeclared
    * executor because credential safety cannot depend on guessing its behavior.
    */
-  executionEnvironment?: 'host' | 'docker' | 'test-double'
+  executionEnvironment?: 'host' | 'test-double'
 }
 
 /**

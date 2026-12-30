@@ -1,20 +1,14 @@
-/**
- * Jail module types — the abstraction over "wrap a CLI invocation in an
- * OS sandbox that confines writes to a known scratch root".
- *
- *   JailBackend.wrap(bin, args, spec) → JailWrap{ bin, args, env?, cleanup? }
- *
- * A backend never spawns anything. It rewrites the argv so the SAME
- * spawn machinery the bridge already uses launches the CLI inside a
- * write-jail instead. The host filesystem is readable; writes are
- * confined to `spec.root` (and any `extraWritablePaths`). On Linux this
- * is bubblewrap (bwrap); on macOS it is sandbox-exec (SBPL). Everywhere
- * else the NoopJail passes argv through unchanged.
- */
+/** Jail backends rewrite argv. They do not spawn. Linux is bwrap; macOS is sandbox-exec. */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import type { ProxySecretBinding } from '@tangle-network/agent-interface'
+import type { JailNetwork } from './egress.js'
+import type { LinuxJailBackend } from '../config.js'
+import type { TrustedHostServiceRegistration } from './egress-relay.js'
+
+export const OFFLINE_SHELL = '/run/cli-bridge/bash'
 
 export interface JailSpec {
   /** Writable scratch root; becomes HOME inside the jail. Must resolve
@@ -27,33 +21,46 @@ export interface JailSpec {
   extraWritablePaths?: string[]
   /** Extra absolute paths to expose read-only beyond the host default. */
   extraReadablePaths?: string[]
-  /**
-   * Confine READS as well as writes (an "fs-jail"). When true, the Linux
-   * (bwrap) backend does NOT mount the whole host root read-only; it binds
-   * only a minimal allowlist of system + language-toolchain paths, a FRESH
-   * empty tmpfs at `/tmp`, and the workspace (`projectDir`) read-WRITE. A
-   * jailed CLI then cannot read the host repo (benchmark task definitions /
-   * grader answer keys) or sibling run scratch trees under `/tmp` — only the
-   * paths its runtimes legitimately need. Linux-only: the macOS seatbelt and
-   * noop backends confine writes only and ignore this flag.
-   */
+  /** fs-jail: allowlisted reads, fresh /tmp, workspace read-write. */
   readConfine?: boolean
+  /** Egress (see egress.ts). Omitted means `none`. */
+  network?: JailNetwork
+  /** Worker-only package and shell policy. The operator owns this independently of model access. */
+  offlineTools?: { isolateShell: boolean }
+  /** Trusted admission only, never decoded from request JSON. Each claim is adopted by one spawn. */
+  trustedHostServices?: readonly TrustedHostServiceRegistration[]
+  /** Trusted admission only: host loopback ports this spawn reaches at the same address in its netns. */
+  hostLoopbackPorts?: readonly number[]
+  /** `relay` only: AgentProfile.proxySecrets, minted and revoked per spawn (see egress.ts). */
+  proxySecrets?: ProxySecretBinding[]
+  /** `BRIDGE_PROXY_SECRET_COMMAND`, required when `proxySecrets` is non-empty. */
+  proxySecretCommand?: string
+  /** `relay` only: the harness's vendor hosts (see egress.ts). Populated per backend. */
+  vendorHosts?: string[]
+  /**
+   * `relay` only: extra SNI pass-through hosts from `BRIDGE_JAIL_RELAY_ALLOW`.
+   * cli-bridge does not read a graph file. The owner of the delivery list is
+   * factory `graphs/delivery.graph.yaml`'s egress anchor (factory de5cc83a),
+   * which includes release-assets.githubusercontent.com. The operator passes
+   * that list; it is not copied here.
+   */
+  passThroughHosts?: string[]
+  /** `BRIDGE_IRON_PROXY_BIN`, required when `proxySecrets` is non-empty. */
+  ironProxyBin?: string
   /** Refuse the operator's unconfined warn fallback for this request. */
   requireEnforcement?: boolean
-  /** Host auth/config sources made available inside the jail so a confined run
-   * still authenticates as the operator. Each source explicitly declares
-   * whether Linux may read-only bind it or must make an ephemeral writable
-   * copy for a CLI that locks its own settings. Populated per backend by
-   * {@link authSourcesFor}. */
+  /** Trusted operator assertion: external host policy enforces egress for a port-only jail. */
+  hostEgressEnforced?: boolean
+  /** Trusted operator assertion: the host `HTTPS_PROXY` refuses private destinations. */
+  outerProxyEnforced?: boolean
+  /** Operator backend captured with this spec; request JSON cannot choose it. */
+  backend?: LinuxJailBackend
+  /** Captured operator fallback; absent means refuse unconfined execution. */
+  fallback?: 'deny' | 'warn'
+  /** Host auth paths exposed inside the jail. Populated per backend. */
   authSources?: JailAuthSource[]
-  /** Exact argv values that differ only while the OS jail is active.
-   * Backends declare both values; the executor applies the rewrite after it
-   * has proved a jail backend is available. Fallback and Docker paths retain
-   * the original argument. */
+  /** Argv values swapped only after a jail backend is actually available. */
   argumentRewrites?: JailArgumentRewrite[]
-  /** Child environment overrides that apply only when confinement is active.
-   * The explicit warn fallback must retain the ordinary host environment. */
-  environment?: Record<string, string>
 }
 
 /** One exact command argument and the value visible inside an active jail. */
@@ -68,35 +75,28 @@ export interface JailArgumentRewrite {
 export interface JailAuthSource {
   /** Absolute host path holding the backend CLI's auth/config. */
   source: string
-  /** Path relative to the jail root (== jail HOME) where `source` must appear.
-   * Read-only sources normally retain their logical HOME location; writable
-   * copies use a unique request path and redirect the CLI through `envVar`.
-   * Always inside the root, even when `source` lives outside operator HOME. */
+  /** Path under the jail root. Writable copies stay inside that root. */
   jailRel: string
-  /** `read-only` preserves the host path through a Linux bind mount.
-   * `copy-writable` copies it inside the writable jail HOME and removes that
-   * copy when the process exits.
-   * `seed-writable` copies it to a STABLE path inside the writable jail HOME,
-   * refreshed on every run and deliberately NOT removed when the process
-   * exits: the CLI keeps its own session state (codex rollouts, claude
-   * project transcripts) next to the seed, and a later turn of the same
-   * bridge session must find that state or `resume` breaks. Use `only` to
-   * keep the seed small — a full home tree (host codex sessions run to
-   * hundreds of GB) must never be copied. The jail root is operator scratch
-   * (git-ignored by prepareJailHome), so the seed cannot be committed.
-   * macOS must copy every mode because sandbox-exec cannot bind mount. */
+  /** `seed-writable` is kept after exit so a later turn can resume. Copy `only`, never a full home. macOS copies every mode. */
   mode: 'read-only' | 'copy-writable' | 'seed-writable'
-  /** For `seed-writable`: the source-relative entries to copy. An entry
-   * missing on the host is skipped, never fatal. Absent means the whole
-   * source tree — only safe for a synthesized directory that is known small
-   * (e.g. codex's MCP-passthrough CODEX_HOME). */
+  /** Entries to copy for `seed-writable`. Absent means the whole small source tree. */
   only?: readonly string[]
-  /** Optional env var the jail must point at this source's IN-JAIL location
-   * (`<root>/<jailRel>`). Set ONLY by the jail backend when it actually wraps,
-   * so e.g. codex's `CODEX_HOME` is redirected into the jail for confined runs
-   * but left untouched on docker / fallback-passthrough paths that ignore the
-   * jail. */
+  /** Env var pointed at the in-jail path, set only when a jail actually wraps. */
   envVar?: string
+}
+
+/** Host-visible native state observed where the executor applies the real launch mapping. */
+interface EffectiveHomeNativeStore {
+  readonly harness: 'codex' | 'claude-code'
+  readonly root: string
+  readonly basis: 'host-jail' | 'host-environment'
+}
+
+export type EffectiveNativeStore = EffectiveHomeNativeStore | {
+  readonly harness: 'opencode'
+  readonly root: string
+  readonly basis: 'host-jail'
+  readonly database: string
 }
 
 export interface JailWrap {
@@ -106,34 +106,34 @@ export interface JailWrap {
   args: string[]
   /** Env overrides to merge onto the child's environment. */
   env?: Record<string, string>
+  effectiveNativeStore?: EffectiveNativeStore
+  /** Actual HOME installed by the enforced jail, independent of inherited host env. */
+  effectiveHome?: string
   /** Tear down any backend-owned temp state (e.g. an SBPL profile file). */
   cleanup?: () => Promise<void> | void
+  /**
+   * The wrapper is the command's PID-namespace parent and exits 128+N when the
+   * command dies of signal N, so the spawned process never shows the signal itself.
+   */
+  exitStatusCarriesSignal?: boolean
 }
 
 export interface JailBackend {
   readonly name: string
+  readonly networkCapability?: 'namespace' | 'tcp-port'
   /** Whether this backend can run on the current host (right OS + tools). */
   isAvailable(): boolean | Promise<boolean>
   wrap(bin: string, args: string[], spec: JailSpec): JailWrap | Promise<JailWrap>
 }
 
-/**
- * Resolve `root` against `base` and prove it cannot escape `base`.
- *
- * Pure path arithmetic — no filesystem access, so it is safe to call
- * before the directory exists. A relative `root` is resolved under
- * `base`; an absolute `root` is taken as-is. Either way the result must
- * be `base` itself or a descendant of it, else we throw. This is the
- * single chokepoint that stops a caller from pointing the writable jail
- * root at `../../etc` or any path outside the allowed base.
- */
+/** Resolve `root` under `base` and reject anything that is not a strict descendant. */
 export function resolveJailRoot(root: string, base: string): string {
   if (!root) throw new Error('jail root must be a non-empty path')
   // Canonicalize BOTH paths (resolve symlinks on the existing prefix) before
   // comparing, so a repo-local symlink (e.g. scratch -> /tmp) cannot look
   // in-base lexically while physically pointing outside it.
-  const resolvedBase = canonicalize(resolve(base))
-  const resolvedRoot = canonicalize(isAbsolute(root) ? resolve(root) : resolve(resolvedBase, root))
+  const resolvedBase = canonicalizeJailPath(resolve(base))
+  const resolvedRoot = canonicalizeJailPath(isAbsolute(root) ? resolve(root) : resolve(resolvedBase, root))
   const rel = relative(resolvedBase, resolvedRoot)
   // Must be a STRICT descendant of base: never the base itself (rel === '',
   // which would make the whole working tree writable) and never an escape.
@@ -147,7 +147,7 @@ export function resolveJailRoot(root: string, base: string): string {
 /** Resolve symlinks on the deepest EXISTING ancestor of `p`, then re-append the
  * not-yet-created tail. Lets us canonicalize a jail root that does not exist
  * yet while still catching a symlinked ancestor that points outside the base. */
-function canonicalize(p: string): string {
+export function canonicalizeJailPath(p: string): string {
   const tail: string[] = []
   let cur = p
   for (;;) {
@@ -174,6 +174,8 @@ export function jailEnv(root: string): Record<string, string> {
   return {
     HOME: root,
     TMPDIR: join(root, '.tmp'),
+    // Claude Code ignores TMPDIR and writes /tmp/claude-<uid>, which seatbelt denies (EPERM).
+    CLAUDE_CODE_TMPDIR: join(root, '.tmp'),
     XDG_CONFIG_HOME: join(root, '.config'),
     XDG_CACHE_HOME: join(root, '.cache'),
     XDG_DATA_HOME: join(root, '.local', 'share'),
@@ -211,7 +213,7 @@ export function ignoreJailRoot(projectDir: string, root: string): void {
 /** Find the git dir + repo root for `start`, walking up parents. Handles a `.git`
  * directory (normal repo) and a `.git` FILE (`gitdir: <path>` for worktrees /
  * submodules). Returns null outside any repo. */
-function findGitDir(start: string): { gitDir: string; repoRoot: string } | null {
+export function findGitDir(start: string): { gitDir: string; repoRoot: string } | null {
   let dir = start
   for (;;) {
     const dotgit = join(dir, '.git')
@@ -244,4 +246,10 @@ export async function prepareJailHome(root: string): Promise<void> {
   for (const rel of relDirs) {
     await mkdir(join(root, rel), { recursive: true })
   }
+}
+
+/** Whether a path is a directory itself or beneath it, after resolving existing aliases. */
+export function isWithin(base: string, path: string): boolean {
+  const rel = relative(canonicalizeJailPath(resolve(base)), canonicalizeJailPath(resolve(path)))
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }

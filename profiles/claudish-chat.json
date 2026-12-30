@@ -3,8 +3,8 @@
   "description": "Claude-flavored conversation routed through an alternative brain (OpenRouter, Gemini, Z.AI, etc). Text-only — no tools, no code. Use for chat completion where you want Claude's conversational shape on top of a non-Anthropic model.",
   "tags": ["chat", "text-only", "claudish", "multi-brain"],
   "model": {
-    "default": "openrouter/google/gemini-2.5-flash",
-    "small": "openrouter/google/gemini-2.5-flash-lite",
+    "default": "openrouter/google/gemini-3.8-flash",
+    "small": "openrouter/google/gemini-3.5-flash-lite",
     "provider": "openrouter"
   },
   "prompt": {

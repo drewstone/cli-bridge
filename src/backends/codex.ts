@@ -1,76 +1,144 @@
-/**
- * Codex CLI backend — spawns `codex exec --json` and translates its
- * JSONL event stream to OpenAI chat deltas.
- *
- * Model id scheme: `codex/<model>` where `<model>` is the Codex model
- * alias. Passed via `-c model="<model>"` config override. Bare `codex`
- * uses the subscription's default.
- *
- * Session resume: the external session id maps (via SessionStore) to a
- * Codex thread_id (UUID, reported on the `thread.started` event).
- * Subsequent calls invoke `codex exec resume <thread_id>` so Codex
- * loads prior context.
- *
- * Event shapes we parse (from `codex exec --json` JSONL):
- *   {"type":"thread.started","thread_id":"<uuid>"}
- *   {"type":"turn.started"}
- *   {"type":"message","content":{"text":"..."}}         — best-effort
- *   {"type":"item.completed","item":{"type":"message",…}} — best-effort
- *   {"type":"turn.completed","usage":{...}}
- *   {"type":"error","message":"..."}
- *
- * The message-content field names vary across codex versions. We
- * defensively pull `.content`, `.text`, `.message`, `.item.content`,
- * `.item.text` etc — whatever has a string. If Codex changes the shape
- * again, adjust `extractText` below rather than the whole pipeline.
- */
+/** Codex native execution and retained context import; cli-bridge owns the JSONL and app-server transports. */
 
-import { join } from 'node:path'
+import { withResolvedResources } from '../profile-resources.js'
+import { retainedNativeCapture } from '../executors/retained-native-capture.js'
+import { basename, dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { registerJailReadable } from '../jail/index.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
-import type { Backend, BackendFailureReason, ChatDelta, ChatRequest, BackendHealth } from './types.js'
+import type { BackendFailureReason, ChatDelta, ChatRequest, BackendHealth, NativeRunnerCommand, NativeSession, NativeSessionBackend,
+  NativeSubscriptionInvocation, PreparedContextTransfer, RetainedLaunchCapture } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, BRIDGE_RESERVED_FAILURE_CODES, terminalOutcome } from './types.js'
 import { assertModeSupported } from '../modes.js'
 import type { SessionRecord } from '../sessions/store.js'
 import {
-  materializeMcpServersForCodex,
+  admitNativeSubscription,
+  contextTransferRoute,
   profileExecutionIdentity,
   provisionProfileWorkspace,
   resolveAgentProfile,
-  resolveMcpServers,
-  resolvePromptMessages,
   resolveRequestedReasoningEffort,
 } from './profile-support.js'
-import { contentToText } from './content.js'
-import { scopedHostSpawner } from '../executors/scoped-host.js'
-import { describeCliExit, resolveSpawnerCwd, type Spawner } from '../executors/types.js'
-import { readProcessLines, waitForProcessClose } from './process-lines.js'
-import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
-import { terminateSpawned } from '../executors/process-tree.js'
-import { nativeReasoningControl } from '@tangle-network/agent-interface'
 import {
-  assertRouterCodexExecution,
-  assertRouterCodexVersion,
-  codexRouterArgs,
-  openRouterLaunchRecord,
-  prepareRouterLaunch,
-} from './router-launch.js'
+  codexMcpThreadConfig,
+  materializeMcpServersForCodex,
+} from './codex-mcp.js'
+import {
+  resolveMcpServers,
+} from './profile-mcp.js'
+import {
+  resolvePromptMessages,
+} from './profile-prompt.js'
+import { codexFileChanges, codexMcpArguments, codexToolOutput } from './codex-tool-result.js'
+import { flattenMessages, toolResult } from './content.js'
+import { validateUpstreamBaseUrl } from './pi-inference-transport.js'
+import { scopedHostSpawner } from '../executors/scoped-host.js'
+import { sanitizeHostEnv } from '../executors/host.js'
+import type { CodexCatalogReader, NativeModelFacts } from '../native-catalog.js'
+import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
+import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
+import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { confirmedExecReport, publicCodexStderr, publicCodexText } from './codex-diagnostics.js'
+import { terminateSpawned } from '../executors/process-tree.js'
+import { hasCodexEnvAuth, isCodexSubscriptionAuth, prepareCodexJailAuth, refreshExpiringCodexAuth } from './codex-auth.js'
+import { nativeReasoningControl, workspaceCwdPathForBase, type AgentEnvironmentCapabilities, type ContextTransferRequest } from '@tangle-network/agent-interface'
+import { CODEX_NATIVE_IMPORT_SINCE, CodexContextTransfer, validateCodexContextTransfer } from './codex-context-transfer.js'
+import { nativeImportVersion } from './native-import-version.js'
+import { CODEX_DISABLED_FEATURE_ARGS, assertWorkspacePlanSupported, materializeProfile } from '@tangle-network/agent-profile-materialize'
+import { chatContinuing, runnerDelta, type RunnerWatch } from './runner-continuation.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { resolveControls, type ResolvedControls } from '@tangle-network/cli-agent-registry/harness-contracts/controls'
+import { USAGE_ROWS, type UsageRow } from '@tangle-network/harness-sessions'
+import { acpNativeCapabilities, openNativeSession, type ServerRequest } from './live-session-native.js'
+import { rowLaunch } from './wire-backend.js'
+import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
+import { hostRequestJail } from '../jail/host-request.js'
 
 export interface CodexBackendOptions {
   bin: string
   timeoutMs: number
   /** Bridge-owned native state; session execution leases serialize access. */
   stateDir?: string
-  /** Subprocess spawner. Defaults to host spawn; pass a docker-pooled spawner for parallel-safe execution. */
+  /** Subprocess spawner; defaults to the host executor. */
   spawner?: Spawner
+  /** The Bridge's jail settings; a retained session resolves its jail from them, as the chat route does for a one-shot. */
+  jailEnv?: NodeJS.ProcessEnv
 }
 
-export class CodexBackend implements Backend {
+/** Bound on each app-server request of a retained session. */
+const NATIVE_REQUEST_TIMEOUT_CAP_MS = 30_000
+/** A command list answers a menu: it waits this long for a runner slot, and gives up after this long in all. */
+const COMMANDS_SLOT_WAIT_MS = 5_000
+const COMMANDS_TIMEOUT_MS = 15_000
+
+/**
+ * The JSON Schema Codex `exec --output-schema` should constrain, taken from
+ * the analyst profile's `response_format`. The OpenAI envelope stays off the
+ * file: Codex wants the schema of the final response itself.
+ */
+export function codexExecOutputSchema(req: ChatRequest): Record<string, unknown> | undefined {
+  const metadata = req.agent_profile?.model?.metadata
+  if (metadata === undefined || typeof metadata !== 'object') return undefined
+  const extraBody = (metadata as { extraBody?: unknown }).extraBody
+  if (extraBody === undefined || typeof extraBody !== 'object') return undefined
+  const format = (extraBody as { response_format?: unknown }).response_format
+  if (format === undefined || typeof format !== 'object') return undefined
+  const typed = format as { type?: unknown; json_schema?: unknown }
+  if (typed.type !== 'json_schema' || typed.json_schema === undefined || typeof typed.json_schema !== 'object') {
+    return undefined
+  }
+  const schema = (typed.json_schema as { schema?: unknown }).schema
+  if (schema === undefined || typeof schema !== 'object' || Array.isArray(schema)) return undefined
+  return schema as Record<string, unknown>
+}
+
+const CODEX_ROW = HARNESS_ROWS.codex
+const CODEX_LAUNCH = rowLaunch(CODEX_ROW, 'codex-app-server')
+const CODEX_USAGE: UsageRow | null = (USAGE_ROWS as Readonly<Record<string, UsageRow>>)[CODEX_ROW.events.usage] ?? null
+
+/**
+ * A thread's launch settings (`thread/start`, `thread/resume`): approval policy `untrusted`, so every approval Codex
+ * asks for reaches the Bridge, which answers it by the turn's interaction policy; the profile's sandbox, kept
+ * inside the Bridge jail; and, on the user's own Codex home, the request's MCP servers as config overrides.
+ */
+/**
+ * Codex asks approval for an MCP tool call as an `mcpServer/elicitation/request` whose `_meta` names the kind
+ * `mcp_tool_call`; the shared driver does not raise it, so the Bridge does, as a permission. An MCP server's own
+ * form is declined.
+ */
+const CODEX_MCP_TOOL_APPROVAL: ServerRequest = {
+  method: 'mcpServer/elicitation/request',
+  when: (params) => (params._meta as Record<string, unknown> | undefined)?.codex_approval_kind === 'mcp_tool_call',
+  payload: (params) => {
+    const meta = (params._meta ?? {}) as Record<string, unknown>
+    const tool = [params.serverName, meta.tool_name].filter((part) => typeof part === 'string' && part).join('.')
+    return { toolName: tool || 'MCP tool', input: meta.tool_params ?? (typeof params.message === 'string' ? { message: params.message } : {}) }
+  },
+  answer: (allowed) => allowed ? { action: 'accept', content: {}, _meta: null } : { action: 'decline', content: null, _meta: null },
+}
+
+function codexThread(readOnly: boolean, config?: Record<string, unknown>): Record<string, unknown> {
+  return { approvalPolicy: 'untrusted', sandbox: readOnly ? 'read-only' : 'danger-full-access', ...(config ? { config } : {}) }
+}
+
+export class CodexBackend implements NativeSessionBackend {
+  readonly userHostConfiguration = true
+  /** An isolated session's CODEX_HOME, with its thread store, is stateDir/sha256(session id) (`nativeHome`). */
+  readonly nativeStatePerSession = 'isolated'
+  readonly nativeResume = true
+  readonly nativePlanMode = true
+  readonly nativeImageInput = true
   readonly name = 'codex'
+  readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
+  // Both Codex transports surface model changes. A retained server can also confirm a match.
+  readonly modelReroutes = true
   private readonly spawner: Spawner
+  private authPreparationTail: Promise<void> = Promise.resolve()
+  private nativeImportProtocolQualified = false
   constructor(private readonly opts: CodexBackendOptions) {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.spawner = opts.spawner ?? scopedHostSpawner
@@ -82,219 +150,240 @@ export class CodexBackend implements Backend {
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
-    return versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
+    const health = await versionHealth(this.name, this.opts.bin, this.spawner, undefined, signal)
+    this.nativeImportProtocolQualified = health.state === 'ready'
+      && nativeImportVersion(health.version, CODEX_NATIVE_IMPORT_SINCE) !== undefined
+    return health
   }
 
-  async *chat(
+  /** The existing app-server transport reads the exact native route; it never creates a thread or turn. */
+  readonly readCatalog: CodexCatalogReader = async ({ model, cwd, env, flags, signal }): Promise<NativeModelFacts> => {
+    if (this.spawner.executionEnvironment !== 'host') return { provider: null, status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' }
+    signal?.throwIfAborted()
+    const args = ['app-server', '--listen', 'stdio://']
+    const selection = splitCodexModel(this.extractModel(model))
+    if (selection.provider && selection.provider !== this.name) args.push('-c', `model_provider=${JSON.stringify(selection.provider)}`)
+    if (selection.model) args.push('-c', `model=${JSON.stringify(selection.model)}`)
+    args.push(...codexConfigFlags(flags))
+    const effectiveEnv = sanitizeHostEnv(env, cwd)!
+    // Pin the same native home as execution; a PATH wrapper must not allocate another account for a probe.
+    effectiveEnv.CODEX_HOME ??= effectiveEnv.HOME ? join(effectiveEnv.HOME, '.codex') : undefined
+    const timeoutMs = 10_000
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout
+    let native: CodexContextTransfer | undefined
+    try {
+      native = new CodexContextTransfer(await this.spawner(this.opts.bin, args, { signal: bounded, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: effectiveEnv }), undefined, bounded, () => {})
+      await native.initialize()
+      const facts = await native.readNativeFacts(cwd)
+      if (effectiveEnv.CODEX_API_KEY?.trim()) Object.assign(facts, { status: 'configured', authMode: 'api_key', fix: process.env.CODEX_API_KEY === effectiveEnv.CODEX_API_KEY ? 'unset CODEX_API_KEY' : 'codex login status' })
+      if (effectiveEnv.OPENAI_BASE_URL || effectiveEnv.CODEX_ACCESS_TOKEN) Object.assign(facts, { status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' })
+      return facts
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!timeout.aborted) throw error
+      throw new BackendError(`Codex subscription probe timed out after ${timeoutMs / 1000} s at ${native?.lastMethod ?? 'spawn'}`,
+        'timeout', error, { providerDispatch: 'not_started' })
+    } finally { await native?.close() }
+  }
+
+  contextTransferAvailable(): boolean {
+    return Boolean(this.opts.stateDir) && this.nativeImportProtocolQualified
+  }
+
+  validateContextTransfer(request: ContextTransferRequest): void {
+    if (!this.opts.stateDir) {
+      throw new BackendError('Codex native context import requires the retained host executor state directory', 'capability_denied')
+    }
+    const profile = validateCodexContextTransfer(request)
+    const req = codexTransferChatRequest(request)
+    const effort = nativeReasoningControl('codex', resolveRequestedReasoningEffort(req, null))
+    profileExecutionIdentity(req, null, 'codex', effort)
+    assertWorkspacePlanSupported(materializeProfile(withResolvedResources(profile), 'codex', { skip: ['mcp'], binds: ['codex.developer-instructions'] }))
+  }
+
+  async prepareContextTransfer(
+    request: ContextTransferRequest,
+    _environmentId: string,
+    signal: AbortSignal,
+  ): Promise<PreparedContextTransfer> {
+    this.validateContextTransfer(request)
+    if (!this.contextTransferAvailable()) throw new BackendError(`installed Codex cannot take imported history (needs ${CODEX_NATIVE_IMPORT_SINCE} or a later release of that major version)`, 'capability_denied')
+    const stateDir = this.opts.stateDir
+    if (!stateDir) throw new BackendError('Codex native context import requires the retained host executor state directory', 'capability_denied')
+    const req = codexTransferChatRequest(request)
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd)
+    const effort = nativeReasoningControl('codex', resolveRequestedReasoningEffort(req, null))
+    const provisioned = provisionProfileWorkspace(req, null, 'codex', cwd, profileExecutionIdentity(req, null, 'codex', effort))
+    let codexHome: ReturnType<typeof materializeMcpServersForCodex>
+    const release = (): void => { try { codexHome?.cleanup() } finally { provisioned.cleanup?.() } }
+    let prepared: CodexContextTransfer | undefined
+    try {
+      // The same per-session home the first `codex exec resume` turn uses.
+      const sessionId = request.plan.destination.sessionId
+      const nativeHome = ensurePrivateDataDirectory(join(stateDir, createHash('sha256').update(sessionId).digest('hex')))
+      const releasePreparation = await this.acquireAuthPreparation(signal)
+      try {
+        codexHome = materializeMcpServersForCodex(resolveMcpServers(req, null, { backend: this.name, privateMcpConfig: true }), resolveCodexAuthPath(), nativeHome)
+      } finally {
+        releasePreparation()
+      }
+      const args = ['app-server', '--listen', 'stdio://', ...provisioned.flags, ...CODEX_DISABLED_FEATURE_ARGS]
+      const { provider, model: modelArg } = splitCodexModel(this.extractModel(req.model))
+      if (provider && provider !== this.name) args.push('-c', `model_provider=${JSON.stringify(provider)}`)
+      if (modelArg) args.push('-c', `model=${JSON.stringify(modelArg)}`)
+      if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`)
+      signal.throwIfAborted()
+      const spawned = await this.spawner(this.opts.bin, args, {
+        signal, stdio: ['pipe', 'pipe', 'pipe'], cwd,
+        env: { ...process.env, ...provisioned.env, CODEX_HOME: nativeHome }, sessionId,
+      })
+      prepared = new CodexContextTransfer(spawned, request, signal, release, provisioned.receipt)
+      await prepared.initialize()
+      return prepared
+    } catch (error) {
+      if (prepared) await prepared.close()
+      else release()
+      throw error
+    }
+  }
+
+  nativeCapabilities(): AgentEnvironmentCapabilities {
+    // The session's wire and interactions from the row; Codex lowers an agent profile itself (provisionProfileWorkspace).
+    // Codex asks a question only in plan mode, and its plan turn ends in a plan the session asks the caller to decide.
+    return { ...acpNativeCapabilities(this.name, {}, CODEX_ROW, ['permission', 'question', 'plan']), profile: genericCliBridgeCapabilities(this.name).profile }
+  }
+
+  /**
+   * A retained thread on `codex app-server` (the shared codex-app-server wire client), which takes input mid-turn. It starts as a
+   * one-shot turn does: the same jail, profile workspace, per-session CODEX_HOME with the turn's MCP servers, Router
+   * route and subscription admission.
+   */
+  async startNativeSession(req: ChatRequest, session: SessionRecord | null, signal?: AbortSignal, evidence?: RetainedLaunchCapture): Promise<NativeSession> {
+    // The chat route resolves a one-shot's jail; a retained session starts here, so it resolves its own.
+    req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
+    const { cwd, spawned, releaseState, invocation, readOnly, threadConfig, capture, turnControls, refreshAuth } = await this.launch(req, session,
+      signal ?? new AbortController().signal, { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'], evidence })
+    const cleanup = capture ? async () => { try { await capture.close() } finally { releaseState() } } : releaseState
+    if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); void cleanup() })
+      throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
+    }
+    req.subscriptionAdmission?.require()
+    const native = await openNativeSession(CODEX_LAUNCH, spawned, {
+      name: this.name,
+      capabilities: this.nativeCapabilities(),
+      cwd: cwd ?? process.cwd(),
+      mcpServers: [],
+      resumeSessionId: session?.internalId || null,
+      setup: { meta: codexThread(readOnly, threadConfig), config: [] },
+      ...(turnControls.length > 0 ? { turnControls } : {}),
+      ...(CODEX_USAGE ? { usageRow: CODEX_USAGE } : {}),
+      serverRequests: [CODEX_MCP_TOOL_APPROVAL],
+      requestTimeoutMs: this.opts.timeoutMs > 0 ? Math.min(this.opts.timeoutMs, NATIVE_REQUEST_TIMEOUT_CAP_MS) : NATIVE_REQUEST_TIMEOUT_CAP_MS,
+      cleanup,
+      // Codex's telemetry subscriber writes turn and thread spans to stderr; an error relays only what precedes them.
+      publicStderr: publicCodexStderr,
+      publicText: publicCodexText,
+    }, signal)
+    const turn = native.turn.bind(native)
+    return Object.assign(native, {
+      ...(capture && { captureTurn: capture.bind(native) }),
+      // The runner outlives its first turn, and the account may have come near its expiry since.
+      ...(refreshAuth && { async *turn(...args: Parameters<typeof turn>) { await refreshAuth(args[1]); yield* turn(...args) } }),
+      ...(spawned.slot ? { executorSlot: spawned.slot } : {}),
+      // A later turn reuses this server, so it re-presents the launch that was admitted.
+      async admitSubscription(admission: NonNullable<ChatRequest['subscriptionAdmission']>): Promise<void> {
+        await admitNativeSubscription({ ...req, subscriptionAdmission: admission }, invocation)
+        admission.require()
+      },
+    })
+  }
+
+  /**
+   * The command list of a short-lived app-server started the way a session's runner starts. It opens no thread
+   * and calls no model. A session with a live runner asks that runner instead (its session's `commands`).
+   * This one gives up after {@link COMMANDS_TIMEOUT_MS}.
+   */
+  async nativeCommands(req: ChatRequest, signal?: AbortSignal): Promise<NativeRunnerCommand[]> {
+    req.jailSpec ??= hostRequestJail(req, this.name, this.opts.jailEnv ?? process.env)
+    const stop = AbortSignal.any([AbortSignal.timeout(COMMANDS_TIMEOUT_MS), ...(signal ? [signal] : [])])
+    const { cwd, spawned, releaseState } = await this.launch({ ...req, acquireDeadlineMs: COMMANDS_SLOT_WAIT_MS }, null, stop,
+      { head: [...CODEX_LAUNCH.args, '--listen', 'stdio://'], stdio: ['pipe', 'pipe', 'pipe'] })
+    if (spawned.spawnError?.() || !spawned.child.stdin || !spawned.child.stdout) {
+      await terminateSpawned(spawned).finally(() => { spawned.release(); releaseState() })
+      throw new BackendError('codex app-server failed to start with stdin and stdout pipes', 'upstream', spawned.spawnError?.())
+    }
+    // An ephemeral, read-only thread: nothing is written to the thread store and no model is called.
+    const native = await openNativeSession(CODEX_LAUNCH, spawned, { name: this.name, capabilities: this.nativeCapabilities(),
+      cwd: cwd ?? process.cwd(), mcpServers: [], resumeSessionId: null, setup: { meta: { ...codexThread(true), ephemeral: true }, config: [] },
+      requestTimeoutMs: COMMANDS_TIMEOUT_MS, cleanup: releaseState, publicStderr: publicCodexStderr, publicText: publicCodexText }, stop)
+    try {
+      return await native.commands()
+    } finally {
+      await native.close().catch(() => {})
+    }
+  }
+
+  /** One turn; it continues once in the same native thread when its runner dies (see `chatContinuing`). */
+  chat(req: ChatRequest, session: SessionRecord | null, signal: AbortSignal): AsyncIterable<ChatDelta> {
+    return chatContinuing(this, req, session, signal)
+  }
+
+  /** One runner process; `session.internalId` resumes with `codex exec resume <id>`. */
+  async *runRunner(
     req: ChatRequest,
     session: SessionRecord | null,
     signal: AbortSignal,
+    watch: RunnerWatch,
   ): AsyncIterable<ChatDelta> {
-    const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
-    // Codex has `--sandbox` flags but we haven't verified end-to-end that
-    // every FS/shell tool is gated under read-only. Reject hosted-safe
-    // until that audit lands — never fake safety.
-    assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
-      'codex hosted-safe requires verified --sandbox read-only audit')
-
-    let router: ReturnType<typeof prepareRouterLaunch>
+    const outputSchema = codexExecOutputSchema(req)
+    const schemaDir = outputSchema === undefined ? undefined : mkdtempSync(join(tmpdir(), 'codex-output-schema-'))
+    const schemaPath = schemaDir === undefined ? undefined : join(schemaDir, 'schema.json')
+    const head = ['exec', '--json', '--skip-git-repo-check']
+    if (schemaPath !== undefined) head.push('--output-schema', schemaPath)
+    let launched: Awaited<ReturnType<CodexBackend['launch']>>
     try {
-      router = prepareRouterLaunch(req)
+      if (outputSchema !== undefined && schemaPath !== undefined) writeFileSync(schemaPath, JSON.stringify(outputSchema))
+      launched = await this.launch(req, session, signal, {
+      // `codex exec resume <id> <prompt>` if we have one, else `codex exec <prompt>`. --json emits JSONL events.
+      head,
+      ...(session?.internalId ? { resume: session.internalId } : {}),
+      tail: () => ['--', flattenMessages(resolvePromptMessages(req, session, 'codex'))],
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
     } catch (error) {
-      throw new BackendError((error as Error).message, 'not_configured')
-    }
-
-    const prompt = this.flattenPrompt(resolvePromptMessages(req, session, 'codex'))
-    // The canonical wire id is `codex/<provider>/<model>` (agent-runtime's
-    // profileBridgeWireModel). Codex config keys the two separately: the
-    // provider segment selects `model_provider` (endpoint identity, 'openai'
-    // is the builtin default) and only the remainder is the `model` id —
-    // passing the qualified form verbatim was rejected by the API as a
-    // nonexistent model, killing every profile-declared codex lead.
-    const { provider: splitProvider, model: modelArg } = splitCodexModel(this.extractModel(req.model))
-    // #161: the harness name is never a codex provider. A caller composes one harness prefix
-    // and spends a provider equal to the harness there, so a second `codex/` segment restates
-    // the harness rather than naming a `[model_providers.*]` key — passing it on made codex
-    // resolve a provider that no config.toml defines. Dropped here, where the argv is built,
-    // so the rule holds for an unprofiled request too; a profile comparison never sees one.
-    const providerArg = splitProvider === this.name ? null : splitProvider
-
-    // Build argv. `codex exec resume <id> <prompt>` if we have one,
-    // else `codex exec <prompt>`. --json emits JSONL events.
-    const args: string[] = [
-      'exec',
-      '--json',
-      '--skip-git-repo-check',
-      '--dangerously-bypass-approvals-and-sandbox',
-      // Receipt-required launches refuse any override this codex version does not
-      // recognize: an ignored provider table would spend tokens Router cannot attribute.
-      ...(router ? ['--strict-config'] : []),
-    ]
-    // In receipt mode `codexRouterArgs` is the single owner of the route, so the
-    // split wire id is not restated here: a second `model_provider` naming a table
-    // no config defines relies on undocumented last-override-wins precedence.
-    if (!router) {
-      if (providerArg) args.push('-c', `model_provider="${providerArg}"`)
-      if (modelArg) args.push('-c', `model="${modelArg}"`)
-    }
-    const reasoningEffort = nativeReasoningControl(
-      'codex',
-      resolveRequestedReasoningEffort(req, session),
-    )
-    if (reasoningEffort) args.push('-c', `model_reasoning_effort="${reasoningEffort}"`)
-
-    if (session?.internalId) {
-      args.splice(1, 0, 'resume', session.internalId)
-      // codex exec resume <id> [prompt]
-    }
-    if (!router) args.push(prompt)
-
-    // Reject unsupported profile plans before copying auth or writing MCP
-    // credentials into a synthetic CODEX_HOME.
-    const provisioned = provisionProfileWorkspace(
-      req,
-      session,
-      'codex',
-      cwd,
-      profileExecutionIdentity(req, session, 'codex', reasoningEffort),
-    )
-    args.push(...provisioned.flags)
-    let routerVersion: string | undefined
-    if (router) {
-      try {
-        assertRouterCodexExecution({
-          bin: this.opts.bin,
-          environment: this.spawner.executionEnvironment,
-          jail: req.jailSpec,
-          flags: provisioned.flags,
-          env: process.env,
-          ...(session?.externalId ? { resumedExternalId: session.externalId } : {}),
-          launch: router,
-        })
-        const health = await this.health(AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
-        if (health.state !== 'ready') throw new Error('Router receipt preflight: harness version probe failed')
-        assertRouterCodexVersion(health.version)
-        routerVersion = health.version
-        signal.throwIfAborted()
-        args.push(...codexRouterArgs(router), '--', prompt)
-      } catch (error) {
-        throw new BackendError((error as Error).message, 'not_configured')
-      }
-    }
-
-    // Session leases own this directory's read/execute/update interval.
-    // Keep native state across turns, but regenerate MCP config and auth each time.
-    const mcpServers = resolveMcpServers(req, session)
-    const externalId = req.session_id ?? session?.externalId
-    const nativeHome = this.opts.stateDir && externalId
-      ? join(this.opts.stateDir, createHash('sha256').update(externalId).digest('hex'))
-      : undefined
-    const legacySession = nativeHome && session?.internalId && !existsSync(nativeHome)
-    if (legacySession && mcpServers) {
-      throw new BackendError(
-        'Codex session has no retained native home; cannot attach MCP without losing its thread. ' +
-        'Continue an existing no-MCP session without MCP, or start a new external session with retained context.',
-        'parse_error',
-      )
-    }
-    const codexHome = materializeMcpServersForCodex(
-      mcpServers,
-      resolveCodexAuthPath(),
-      nativeHome && !legacySession
-        ? ensurePrivateDataDirectory(nativeHome)
-        : undefined,
-    )
-
-    // When MCP passthrough is active, the synthetic CODEX_HOME (selected MCP config
-    // + copied auth) is the source of truth. Register it as the jail's codex auth
-    // source so a CONFINED run gets it surfaced inside the jail with CODEX_HOME
-    // redirected there. Seeded WRITABLE: codex must write PATH aliases,
-    // app-server state, and session
-    // rollouts inside its home before it can run at all. The jail applies this
-    // only when it actually wraps; on docker/fallback paths the host
-    // `CODEX_HOME` env below is used unchanged.
-    if (req.jailSpec && codexHome) {
-      req.jailSpec.authSources = [
-        ...(req.jailSpec.authSources ?? []).filter((s) => s.envVar !== 'CODEX_HOME'),
-        {
-          source: codexHome.homePath,
-          jailRel: '.codex',
-          mode: 'seed-writable',
-          only: ['auth.json', 'config.toml'],
-          envVar: 'CODEX_HOME',
-        },
-      ]
-    }
-
-    let record: ReturnType<typeof openRouterLaunchRecord> | undefined
-    let spawned: Awaited<ReturnType<Spawner>>
-    try {
-      if (router) {
-        // Evidence is created before inference on purpose: an unattributable launch
-        // must be refused, never reported as a success with the record missing.
-        try {
-          router.directory = ensurePrivateDataDirectory(router.directory)
-          const profile = resolveAgentProfile(req, session)
-          record = openRouterLaunchRecord(router, {
-            version: routerVersion!,
-            profileDigest: provisioned.receipt?.effectiveProfileDigest ?? null,
-            configuredTools: profile?.tools ?? null,
-            mcpServers: Object.keys(mcpServers ?? {}).sort(),
-          })
-        } catch (error) {
-          throw new BackendError(
-            'Router receipt preflight: cannot write launch evidence under BRIDGE_LAUNCH_RECORD_DIR '
-            + `(${(error as Error).message})`,
-            'not_configured',
-          )
-        }
-        signal.throwIfAborted()
-      }
-      spawned = await this.spawner(this.opts.bin, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        cwd,
-        env: {
-          ...process.env,
-          ...provisioned.env,
-          ...(codexHome ? { CODEX_HOME: codexHome.homePath } : {}),
-          ...(router ? { TANGLE_ROUTER_CREDENTIAL: router.key } : {}),
-        },
-        ...(req.session_id ? { sessionId: req.session_id } : {}),
-        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
-        ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
-        ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
-        ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
-      })
-    } catch (error) {
-      try { codexHome?.cleanup() } finally { record?.close(signal.aborted ? 'aborted' : 'failed') }
+      if (schemaDir !== undefined) rmSync(schemaDir, { recursive: true, force: true })
       throw error
     }
+    const { cwd, spawned, releaseState } = launched
     const child = spawned.child
     const releaseSpawner = spawned.release
+    const nativeStore = spawned.effectiveNativeStore ? { effective_native_store: spawned.effectiveNativeStore } : {}
 
-    // The spawner registers a synchronous 'error' listener so the spawn
-    // failure event doesn't crash the process before our own listener
-    // can attach. We consult the captured value here (and double-attach
-    // for safety against future spawner refactors).
-    let spawnErrorMessage = ''
+    // Capture both errors already observed by the spawner and errors emitted after this listener attaches.
+    let spawnErrorMessage = spawned.spawnError?.()?.message ?? ''
     child.on('error', (err) => { spawnErrorMessage = err.message })
-    const earlySpawnError = spawned.spawnError?.()
-    if (earlySpawnError) spawnErrorMessage = earlySpawnError.message
 
     // The durable run owns the deadline and delivers it through this signal.
     const onAbort = (): void => { void terminateSpawned(spawned) }
     signal.addEventListener('abort', onAbort, { once: true })
 
     let emittedToolCall = false
-    let recordOutcome: 'closed' | 'failed' = 'failed'
-    let routerTerminated = false
-    const finishRecord = async (): Promise<void> => {
-      if (!record) return
-      await terminateSpawned(spawned)
-      routerTerminated = true
-      record.close(signal.aborted ? 'aborted' : recordOutcome)
+    let terminationOutcome: 'stopped' | 'failed' | 'unknown' | null = null
+    const finishProcess = async (): Promise<'stopped' | 'failed' | 'unknown'> => {
+      terminationOutcome ??= await terminateSpawned(spawned)
+      return terminationOutcome
     }
     try {
+      if (signal.aborted) {
+        onAbort()
+        throw new BackendError('Codex launch was aborted', 'aborted')
+      }
+      if (child.pid !== undefined) {
+        watch.pid = child.pid
+        yield runnerDelta(this.name, child.pid, spawned, req.mode ?? 'byob', cwd, req)
+      }
       let internalSessionId: string | undefined
       const stderr = new BoundedDiagnosticBuffer()
       child.stderr?.on('data', (b) => { stderr.append(b) })
@@ -305,11 +394,16 @@ export class CodexBackend implements Backend {
         throw new BackendError('codex subprocess has no stdout pipe', 'upstream')
       }
       let sawError: BackendFailureReason | null = null
+      let turnFailed = false
+      let sawTerminal = false
+      let usage: ChatDelta['usage']
+      const servedModels = new Set<string>()
+      let beforeTools: ReturnType<typeof confirmedExecReport> | null = undefined
+      const publicCalls = new Map<string, number>()
 
       for await (const event of readProcessLines({ child, stdout: child.stdout })) {
         if (event.kind !== 'line') continue
         const line = event.line
-        record?.append(line)
         if (!line.trim()) continue
         let ev: Record<string, unknown>
         try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
@@ -318,124 +412,452 @@ export class CodexBackend implements Backend {
 
         if (type === 'thread.started' && typeof ev.thread_id === 'string') {
           internalSessionId = ev.thread_id
-          yield { internal_session_id: internalSessionId }
+          watch.nativeSessionId = internalSessionId
+          yield { internal_session_id: internalSessionId, ...nativeStore }
           continue
         }
 
-        if (type === 'error') {
-          sawError = codexFailureReason(ev)
+        if (type === 'turn.started') {
+          yield { activity: { type: 'turn.started' } }
           continue
         }
 
-        const toolCall = extractToolCall(ev)
-        if (toolCall) {
-          record?.observeTool(toolCall.name)
-          yield { tool_calls: [toolCall] }
-          emittedToolCall = true
-          // Fall through to extractText: a tool item can also carry a
-          // string result payload, which consumers audit as evidence.
+        // Codex prints `error` for a dropped stream it is about to retry too, so only `turn.failed`, an error after
+        // `turn.completed`, the exit status and a missing `turn.completed` decide that the turn failed.
+        if (type === 'error' || type === 'turn.failed') {
+          turnFailed ||= type === 'turn.failed' || sawTerminal
+          const reason = codexFailureReason(asRecord(ev.error) ?? ev)
+          // `turn.failed` repeats the words of the `error` before it, without the code.
+          if (reason.type !== 'upstream' || reason.message !== sawError?.message) sawError = reason
+          continue
+        }
+
+        const served = reroutedModel(ev)
+        if (served) {
+          if (!servedModels.has(served)) yield { model: served, provider_models: [served] }
+          servedModels.add(served)
+          continue
+        }
+
+        const item = asRecord(ev.item)
+        const tool = item?.type
+        const failed = item?.status === 'failed' || item?.status === 'declined' || (typeof item?.exit_code === 'number' && item.exit_code !== 0)
+          || (tool === 'mcp_tool_call' && (item?.error != null || asRecord(item?.result)?.isError === true))
+        if ((type === 'item.started' || type === 'item.completed')
+          && (tool === 'command_execution' || tool === 'web_search' || tool === 'file_change' || tool === 'mcp_tool_call')) {
+          // Separate pipes can race. If a tool arrives first, leave this attempt
+          // unconfirmed even if a matching diagnostic is delivered later.
+          if (beforeTools === undefined) beforeTools = confirmedExecReport(stderr, internalSessionId) ?? null
+          const id = typeof item?.id === 'string' && item.id ? item.id : undefined
+          const call = id ? publicCalls.get(id) ?? (watch.lastActivityCall = (watch.lastActivityCall ?? 0) + 1) : undefined
+          if (id && call !== undefined) {
+            if (type === 'item.started') publicCalls.set(id, call)
+            else publicCalls.delete(id)
+          }
+          const activityType = type === 'item.started' ? 'tool.started' : failed ? 'tool.failed' : 'tool.completed'
+          yield { activity: { type: activityType, tool, ...(call === undefined ? {} : { call }) } }
+        }
+        const toolCall = type === 'item.started' || type === 'item.completed' ? extractToolCall(item) : null
+        if (toolCall && item) {
+          // Announce a tool when it starts and answer it when it ends, so the
+          // retained run shows which call was in flight if its runner dies.
+          if (!watch.openTools.has(toolCall.id)) {
+            yield { tool_calls: [toolCall] }
+            emittedToolCall = true
+            watch.textBounded = true
+          }
+          if (type === 'item.started') watch.openTools.set(toolCall.id, toolCall.name)
+          else {
+            watch.openTools.delete(toolCall.id)
+            const result = toolResult(toolCall.id, toolCall.name, failed, codexToolOutput(item))
+            if (tool === 'command_execution' && typeof item.exit_code === 'number' && Number.isSafeInteger(item.exit_code)) {
+              result.exit_code = item.exit_code
+            }
+            yield { tool_results: [result] }
+          }
+          continue
         }
 
         const text = extractText(ev)
         if (text) {
-          yield { content: text }
+          // `codex exec --json` reports each item whole, and reports no item at all for some tool use (codex-cli
+          // 0.172.0: an image view, or a code-mode `exec` call that runs no nested command), so two messages can
+          // arrive with no tool call between them. Only there does a later item's text start a new paragraph: glued
+          // to the message before it, the final message loses the line start its settle object is found by. After a
+          // reported tool call the consumer draws the boundary, as for every other backend.
+          const content: string = item && watch.textBounded === false && !text.startsWith('\n') ? `\n\n${text}` : text
+          watch.textBounded = content.endsWith('\n')
+          yield { content, ...(item?.type === 'agent_message' ? { final_text: text } : {}) }
         }
 
         if (type === 'turn.completed' || type === 'thread.completed') {
-          if (record && signal.aborted) throw new BackendError('Codex receipt launch was aborted', 'upstream')
-          record?.terminal(sawError ? 'error' : 'completed')
-          recordOutcome = sawError ? 'failed' : 'closed'
-          const usage = ev.usage as { input_tokens?: number; output_tokens?: number } | undefined
-          await finishRecord()
-          yield {
-            ...terminalOutcome('codex', sawError, emittedToolCall),
-            usage,
-            internal_session_id: internalSessionId,
-          }
-          return
+          sawTerminal = true
+          usage = normalizeCodexUsage(ev.usage) ?? usage
+          continue
         }
       }
 
-      const exitCode = await waitForProcessClose(child)
+      const closed = await waitForHarnessExit(spawned)
+      // A signal the bridge did not send, before the turn's terminal event: the runner was killed.
+      if (!sawTerminal && closed.signal !== null) watch.exit = closed.signal
+      if (usage) yield { usage }
 
       if (signal.aborted) {
-        await finishRecord()
-        yield { finish_reason: 'error', internal_session_id: internalSessionId }
+        await finishProcess()
+        yield { finish_reason: 'error', internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      if (sawError) {
+      // Codex exits 1 for a turn the provider refused; any other status is Codex itself dying.
+      if (sawError && (turnFailed || closed.code === 1 || (!sawTerminal && closed.code === 0))) {
         // Ended through the delta envelope, not a throw: `BackendError.code` is the
         // bridge's own closed taxonomy and cannot carry a provider discriminant, while
         // the terminal error delta reaches the caller with it. The route answers both
         // shapes 502 (`BackendReportedFailureError`), so only the code is new.
-        record?.terminal('error')
-        await finishRecord()
-        yield { ...terminalOutcome('codex', sawError, emittedToolCall), internal_session_id: internalSessionId }
+        if (await finishProcess() !== 'stopped') {
+          throw new BackendError('Codex process termination is unconfirmed', 'upstream')
+        }
+        yield { ...terminalOutcome('codex', sawError, emittedToolCall), internal_session_id: internalSessionId, ...nativeStore }
         return
       }
-      if (exitCode !== 0 && exitCode !== null) {
-        throw new BackendError(await describeCliExit(spawned, 'codex', exitCode, stderr.render()), 'upstream')
+      await assertSuccessfulHarnessExit(spawned, 'codex', () => [publicCodexStderr(stderr).trim(), sawError?.message].filter(Boolean).join('\n'))
+      if (!sawTerminal)
+        throw new BackendError('Codex launch ended without a native terminal event', 'parse_error')
+      if (await finishProcess() !== 'stopped')
+        throw new BackendError('Codex process termination is unconfirmed', 'upstream')
+      if (signal.aborted) throw new BackendError('Codex launch was aborted', 'aborted')
+      const confirmed = confirmedExecReport(stderr, internalSessionId)
+      if (confirmed && (!session?.internalId || session.internalId === internalSessionId)
+        && (beforeTools === undefined || beforeTools?.turn === confirmed.turn && beforeTools.model === confirmed.model)
+        && !servedModels.has(confirmed.model)) {
+        yield { model: confirmed.model, provider_models: [confirmed.model] }
       }
-      if (record) {
-        throw new BackendError('Codex receipt launch ended without a native terminal event', 'parse_error')
-      }
-      yield { finish_reason: emittedToolCall ? 'tool_calls' : 'stop', internal_session_id: internalSessionId }
+      yield { finish_reason: emittedToolCall ? 'tool_calls' : 'stop', internal_session_id: internalSessionId, ...nativeStore }
     } finally {
       signal.removeEventListener('abort', onAbort)
       // Reap the whole subtree — codex spawns sub-processes for MCP
       // tool calls, model HTTP I/O, etc. and we owe them a clean exit.
-      // Each cleanup runs even if an earlier one throws, so the evidence record is
-      // always closed. `recordOutcome` is 'closed' only after a native terminal event
-      // already closed the record, so this call is a no-op on the success path.
       try {
-        if (!routerTerminated) await terminateSpawned(spawned)
+        // A continuation needs proof the whole tree is gone: a scope that cgroup.kill emptied.
+        watch.drained = await finishProcess() === 'stopped' && spawned.scope !== undefined
       } finally {
         try { releaseSpawner() } finally {
-          try { codexHome?.cleanup() } finally {
-            record?.close(signal.aborted ? 'aborted' : recordOutcome)
+          try { releaseState() } finally {
+            if (schemaDir !== undefined) rmSync(schemaDir, { recursive: true, force: true })
           }
         }
       }
     }
   }
 
-  private flattenPrompt(messages: ChatRequest['messages']): string {
-    if (messages.length === 1) return contentToText(messages[0]?.content ?? '')
-    return messages.map((m) => `[${m.role}] ${contentToText(m.content)}`).join('\n\n')
+  /**
+   * Prepare and spawn one Codex process the way every Codex turn starts: the profile workspace, a per-session
+   * CODEX_HOME holding the turn's MCP servers, the Router route, the jail's access-only auth seed, and
+   * subscription admission on the final inputs. `head` names the subcommand (`exec ...` or `app-server ...`);
+   * `-c` selectors follow it in last-wins order, then `tail`.
+   */
+  private async launch(
+    req: ChatRequest,
+    session: SessionRecord | null,
+    signal: AbortSignal,
+    command: { head: string[]; resume?: string; tail?: () => string[]; stdio: ['ignore' | 'pipe', 'pipe', 'pipe']; evidence?: RetainedLaunchCapture },
+  ): Promise<{ cwd: string | undefined; spawned: Awaited<ReturnType<Spawner>>; releaseState: () => void;
+    invocation: NativeSubscriptionInvocation; readOnly: boolean; capture?: ReturnType<typeof retainedNativeCapture>
+    /** `thread/start` config overrides: the request's MCP servers when the thread runs on the user's own Codex home. */
+    threadConfig?: Record<string, unknown>
+    /** What the row's controls ask of each turn on the app-server wire (its model, as a `turn/start` field). */
+    turnControls: ResolvedControls['calls']
+    /** Refreshes the shared account before a turn that would outlast its token; absent when the runner cannot rotate it. */
+    refreshAuth?: (signal: AbortSignal) => Promise<void> }> {
+    // The host user's configuration is the user's own Codex home: its config.toml with their MCP servers, AGENTS.md,
+    // skills, prompts, hooks and thread store. The Bridge reads it in place and writes nothing there, so no private
+    // home is made and the request's MCP servers travel as thread config overrides.
+    const userSetup = req.hostConfiguration === 'user'
+    // A jail gives the runner a jail home; the user's settings, hooks and memory are not in it.
+    if (userSetup && req.jailSpec)
+      throw new BackendError('a Codex session with the host user\'s configuration cannot run in a jail', 'capability_denied')
+    const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
+    // Codex has `--sandbox` flags but we haven't verified end-to-end that
+    // every FS/shell tool is gated under read-only. Reject hosted-safe
+    // until that audit lands — never fake safety.
+    assertModeSupported(this.name, req.mode ?? 'byob', ['byob'],
+      'codex hosted-safe requires verified --sandbox read-only audit')
+
+    const tail = command.tail?.() ?? []
+    // Codex config separates provider from model. A repeated codex/ is the harness, never a provider.
+    const { provider: splitProvider, model: modelArg } = splitCodexModel(this.extractModel(req.model))
+    const routerArgs = plainRouterArgs(this.extractModel(req.model))
+
+    const args: string[] = [...command.head]
+    // The provider is the Bridge's split of a model id; the model and effort are the row's controls, the resolver the Sandbox uses.
+    if (splitProvider && splitProvider !== this.name) args.push('-c', `model_provider="${splitProvider}"`)
+    const reasoningEffort = nativeReasoningControl(
+      'codex',
+      resolveRequestedReasoningEffort(req, session),
+    )
+    // Through the Router the model is the whole route (`plainRouterArgs`); the row's model control (`-m`, or the
+    // turn's `model`) outranks a `-c model` setting, so it carries the route itself.
+    const model = routerArgs.length > 0 ? this.extractModel(req.model) : modelArg
+    const controls = resolveControls(CODEX_ROW, command.head[0] === 'exec' ? 'exec' : 'codex-app-server', {
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+    })
+    const refused = controls.refused[0]
+    if (refused) throw new BackendError(`codex: ${refused.detail}`, 'capability_denied')
+    args.push(...controls.launch.args)
+
+    if (command.resume) {
+      args.splice(1, 0, 'resume', command.resume)
+      // codex exec resume <id> [prompt]
+    }
+
+    // Session leases own native state; the account queue owns auth rotation.
+    // Keep native state across turns, but regenerate MCP config and auth links.
+    const mcpServers = resolveMcpServers(req, session, { backend: this.name, privateMcpConfig: true })
+    const externalId = req.session_id ?? session?.externalId
+    const nativeHome = !userSetup && this.opts.stateDir && externalId
+      ? join(this.opts.stateDir, createHash('sha256').update(externalId).digest('hex'))
+      : undefined
+    const legacySession = nativeHome && session?.internalId && !existsSync(nativeHome)
+    if (legacySession && mcpServers) {
+      throw new BackendError(
+        'Codex session has no retained native home; cannot attach MCP without losing its thread. ' +
+        'Continue an existing no-MCP session without MCP, or start a new external session with retained context.',
+        'parse_error',
+      )
+    }
+    const authSourcePath = resolveCodexAuthPath()
+    // Reject unsupported profile plans before copying auth or writing MCP
+    // credentials into a synthetic CODEX_HOME.
+    const provisioned = provisionProfileWorkspace(
+      req,
+      session,
+      'codex',
+      cwd,
+      profileExecutionIdentity(req, session, 'codex', reasoningEffort),
+    )
+    const launchEnv = { ...process.env, ...provisioned.env }
+    if (req.subscriptionAdmission) launchEnv.CODEX_HOME ??= launchEnv.HOME ? join(launchEnv.HOME, '.codex') : undefined
+    // Codex's exec override and thread settings both take precedence over a materialized -c sandbox_mode.
+    const readOnly = provisioned.flags.includes('sandbox_mode="read-only"')
+    const rules = provisioned.codexRulesFile
+    if (rules && (!readOnly || !req.jailSpec?.readConfine || !provisioned.workspacePlanDigest)) {
+      provisioned.cleanup?.()
+      throw new BackendError('Codex command denials require a read-only, confined turn', 'capability_denied')
+    }
+    if (args[0] === 'exec' && !readOnly) args.push('--dangerously-bypass-approvals-and-sandbox')
+    // codex -c is last-wins: the Router route follows the split and profile flags.
+    args.push(...provisioned.flags, ...routerArgs)
+    // A profile run turns Codex apps and plugins off; the user's own session keeps what their terminal has.
+    if (provisioned.receipt && !userSetup) args.push(...CODEX_DISABLED_FEATURE_ARGS)
+    const nativeConfigFlags = codexConfigFlags(args)
+    args.push(...tail)
+    let codexHome: ReturnType<typeof materializeMcpServersForCodex>
+    let jailHome: Awaited<ReturnType<typeof prepareCodexJailAuth>> | undefined
+    const releaseState = (): void => {
+      try { codexHome?.cleanup() } finally {
+        try { jailHome?.cleanup() } finally {
+          provisioned.cleanup?.()
+        }
+      }
+    }
+    // Only an unconfined file-backed ChatGPT turn can rotate the shared host credential. Its token is refreshed in the
+    // queue first, so turns, and sessions that stay open, then run side by side: a runner that still refreshes re-reads
+    // auth.json before it does (codex-rs login `refresh_token_with_reason`, 0.172.0). Codex exec prefers env API keys and
+    // access tokens. A session on the user's own Codex home is one more of that user's terminals, which refresh alone.
+    const refreshAuth = !userSetup && !req.jailSpec && authSourcePath && !hasCodexEnvAuth(launchEnv) && isCodexSubscriptionAuth(authSourcePath)
+      ? async (turnSignal: AbortSignal): Promise<void> => {
+        const release = await this.acquireAuthPreparation(turnSignal)
+        try { await refreshExpiringCodexAuth(this.opts.bin, authSourcePath, req.execution?.timeoutMs ?? this.opts.timeoutMs, turnSignal) } finally { release() }
+      } : undefined
+    try {
+      await refreshAuth?.(signal)
+      codexHome = userSetup ? null : materializeMcpServersForCodex(
+        mcpServers,
+        authSourcePath,
+        nativeHome && !legacySession
+          ? ensurePrivateDataDirectory(nativeHome)
+          : undefined,
+      )
+      // Refuse profile/API route overrides before canonical auth preparation may refresh an approved account.
+      await admitNativeSubscription(req, { env: { ...launchEnv, ...(codexHome ? { CODEX_HOME: codexHome.homePath } : {}) },
+        cwd: cwd ?? process.cwd(), model: req.model, flags: nativeConfigFlags, executor: this.spawner.executionEnvironment })
+      if (req.jailSpec) {
+        // Only canonical auth preparation can rotate the account. Access-only
+        // jailed turns may run concurrently after their private seeds exist.
+        const releasePreparation = await this.acquireAuthPreparation(signal)
+        try {
+          jailHome = await prepareCodexJailAuth(
+            this.opts.bin,
+            hasCodexEnvAuth(launchEnv) ? undefined : authSourcePath,
+            codexHome ? join(codexHome.homePath, 'config.toml')
+              : authSourcePath ? join(dirname(authSourcePath), 'config.toml') : undefined,
+            req.execution?.timeoutMs ?? this.opts.timeoutMs,
+            signal,
+            req.jailSpec.readConfine === true,
+            Boolean(codexHome),
+          )
+        } finally {
+          releasePreparation()
+        }
+        if (req.jailSpec.readConfine) req.jailSpec.requireEnforcement = true
+        // The standalone install links ~/.local/bin/codex through ~/.codex/packages/standalone/current, a hop the
+        // PATH-derived binds miss (bwrap: execvp ~/.local/bin/codex ENOENT); declare the root as opencode does.
+        registerJailReadable(req.jailSpec, join(homedir(), '.codex', 'packages'))
+        // The jail seed has no refresh capability. File storage must win over
+        // an account config that would otherwise select an unrelated keyring.
+        args.splice(1, 0, '-c', 'cli_auth_credentials_store="file"')
+        nativeConfigFlags.unshift('-c', 'cli_auth_credentials_store="file"')
+      }
+    } catch (error) {
+      releaseState()
+      throw error
+    }
+
+    // Seed only an access-only credential into the writable jail home. The
+    // source account file is never mounted or promoted from agent-writable state.
+    if (req.jailSpec && jailHome) {
+      // A retained thread must resume with its own policy. Never seed a denial into another role's
+      // writable native home, or import the operator's personal rules.
+      const jailRel = rules ? '.codex-' + provisioned.workspacePlanDigest!.slice('sha256:'.length) : '.codex'
+      req.jailSpec.authSources = [
+        ...(req.jailSpec.authSources ?? []).filter((s) => s.envVar !== 'CODEX_HOME'),
+        {
+          source: jailHome.homePath,
+          jailRel,
+          mode: 'seed-writable',
+          only: ['auth.json', 'config.toml'],
+          envVar: 'CODEX_HOME',
+        },
+      ]
+      if (rules) {
+        req.jailSpec.authSources.push({
+          source: dirname(rules),
+          jailRel: join(jailRel, 'rules'),
+          mode: 'seed-writable',
+          only: [basename(rules)],
+        })
+      }
+    }
+
+    let spawned: Awaited<ReturnType<Spawner>>
+    let invocation: NativeSubscriptionInvocation
+    let capture: ReturnType<typeof retainedNativeCapture> | undefined
+    try {
+      signal.throwIfAborted()
+      // RPC and exec JSONL name reroutes only. Request Codex core's matching
+      // ServerModel events with native turn spans, on the child's separate stderr.
+      const retained = command.head[0] === 'app-server'
+      const observe = !launchEnv.RUST_LOG && !launchEnv.LOG_FORMAT
+      const finalEnv = {
+          ...launchEnv,
+          ...(observe ? { RUST_LOG: 'error,codex_core::tasks=info,codex_core::session=info,opentelemetry_sdk=off,opentelemetry_otlp=off',
+            ...(retained ? { LOG_FORMAT: 'json' } : {}) } : {}),
+          ...(jailHome?.subscription ? {
+            OPENAI_API_KEY: undefined,
+            OPENAI_BASE_URL: undefined,
+            CODEX_ACCESS_TOKEN: undefined,
+            CODEX_API_KEY: undefined,
+          } : {}),
+          ...(codexHome ? { CODEX_HOME: codexHome.homePath } : {}),
+        }
+      invocation = { env: finalEnv, cwd: cwd ?? process.cwd(), model: req.model, args, flags: nativeConfigFlags,
+        executor: this.spawner.executionEnvironment }
+      await admitNativeSubscription(req, invocation)
+      if (command.evidence && req.jailSpec && cwd && !session?.internalId)
+        capture = retainedNativeCapture(command.evidence, req, cwd, 'codex', this.spawner, [])
+      spawned = await (capture?.spawn ?? this.spawner)(this.opts.bin, args, {
+        nativeStore: 'codex',
+        signal,
+        stdio: command.stdio,
+        cwd,
+        env: finalEnv,
+        ...(observe ? { envPassthroughKeys: retained ? ['LOG_FORMAT', 'RUST_LOG'] : ['RUST_LOG'] } : {}),
+        ...(externalId ? { sessionId: externalId } : {}),
+        ...(req.jailSpec ? { jail: req.jailSpec } : {}),
+        ...(req.childLineage ? { lineageEnv: req.childLineage } : {}),
+        ...(req.acquireDeadlineMs !== undefined ? { acquireDeadlineMs: req.acquireDeadlineMs } : {}),
+        ...(req.admissionClass ? { admissionClass: req.admissionClass } : {}),
+      })
+      // A custom spawner may settle after cancellation even if it ignores the
+      // signal. Do not read a late child's output or report a normal stop.
+      if (signal.aborted) {
+        const outcome = await terminateSpawned(spawned)
+        spawned.release()
+        throw new BackendError(`Codex launch aborted during spawn; termination ${outcome}`, 'aborted')
+      }
+    } catch (error) {
+      try { await capture?.close() } finally { releaseState() }
+      throw error
+    }
+    const threadConfig = userSetup ? codexMcpThreadConfig(mcpServers) : undefined
+    return { cwd, spawned, releaseState, invocation, readOnly, capture, turnControls: controls.calls, ...(refreshAuth ? { refreshAuth } : {}), ...(threadConfig ? { threadConfig } : {}) }
+  }
+
+  private async acquireAuthPreparation(signal: AbortSignal): Promise<() => void> {
+    const prior = this.authPreparationTail
+    let release!: () => void
+    const own = new Promise<void>((resolve) => { release = resolve })
+    this.authPreparationTail = prior.then(() => own)
+    let onAbort: (() => void) | undefined
+    try {
+      await Promise.race([
+        prior,
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(new BackendError('Codex account preparation aborted while queued', 'aborted'))
+          signal.addEventListener('abort', onAbort, { once: true })
+          if (signal.aborted) onAbort()
+        }),
+      ])
+      if (signal.aborted) throw new BackendError('Codex account preparation aborted while queued', 'aborted')
+      return release
+    } catch (error) {
+      release()
+      throw error
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+    }
   }
 
   private extractModel(fullModel: string): string | null {
-    const lower = fullModel.toLowerCase()
-    if (lower === 'codex') return null
-    // `codex/default` is the alias for "no model override; let codex
-    // CLI use whatever ~/.codex/config.toml resolves to". Returning
-    // null here suppresses the `-c model="..."` flag in chat() so the
-    // call works on accounts without entitlement for the gated alias.
-    if (lower === 'codex/default') return null
-    if (lower.startsWith('codex/')) {
-      const rest = fullModel.slice('codex/'.length)
-      return rest.length > 0 ? rest : null
-    }
-    return null
+    if (!fullModel.toLowerCase().startsWith('codex/')) return null
+    return fullModel.slice('codex/'.length) || null
   }
 }
 
-/**
- * Split a provider-qualified codex model remainder (`openai/gpt-5.1-codex`)
- * into its `model_provider` / `model` config pair. A remainder with no slash
- * is a bare model id under the account's default provider. Codex model ids
- * themselves never contain `/` (OSS variants use `:`), so the first segment
- * is always the provider when a slash is present.
- */
+function codexTransferChatRequest(request: ContextTransferRequest): ChatRequest {
+  const cwd = request.workspace?.cwd
+  if (!cwd) throw new BackendError('Codex native context import requires an explicit existing host workspace cwd', 'capability_denied')
+  return {
+    model: contextTransferRoute(request),
+    messages: [], agent_profile: request.profile, session_id: request.plan.destination.sessionId,
+    cwd: workspaceCwdPathForBase(cwd, 'host', 'Codex context transfer'), mode: 'byob',
+  }
+}
+
+/** Preserve nested model ids while separating the provider; default omits only the model override. */
 export function splitCodexModel(
   remainder: string | null,
 ): { provider: string | null; model: string | null } {
   if (!remainder) return { provider: null, model: null }
   const slash = remainder.indexOf('/')
-  if (slash <= 0) return { provider: null, model: remainder }
-  return { provider: remainder.slice(0, slash), model: remainder.slice(slash + 1) }
+  const provider = slash > 0 ? remainder.slice(0, slash) : null
+  const model = slash > 0 ? remainder.slice(slash + 1) : remainder
+  return { provider, model: model.toLowerCase() === 'default' ? null : model }
 }
 
+/**
+ * CODEX_TANGLE_ROUTER_URL sends the whole provider-qualified slug through the Router's responses API
+ * (it authorizes `zai/glm-5.3`, not `glm-5.3`). Codex reads TANGLE_API_KEY through env_key and fails
+ * the turn when it is unset, so the key never reaches argv; `tangle-router` avoids reserved ids such as openai.
+ */
+function plainRouterArgs(route: string | null): string[] {
+  const url = process.env.CODEX_TANGLE_ROUTER_URL?.trim()
+  if (!url) return []
+  if (!route?.includes('/')) throw new BackendError('CODEX_TANGLE_ROUTER_URL needs a codex/<provider>/<model> route', 'not_configured')
+  const table = `name = "Tangle Router", base_url = ${JSON.stringify(validateUpstreamBaseUrl(url, 'codex/tangle-router'))}, `
+    + 'env_key = "TANGLE_API_KEY", wire_api = "responses", requires_openai_auth = false'
+  return ['-c', `model_providers.tangle-router = { ${table} }`, '-c', 'model_provider = "tangle-router"', '-c', `model = ${JSON.stringify(route)}`]
+}
 
 /**
  * Path to the user's persistent codex auth.json. cli-bridge points
@@ -450,28 +872,7 @@ function resolveCodexAuthPath(): string | undefined {
   return home ? join(home, 'auth.json') : undefined
 }
 
-/**
- * Read one codex failure event as a reason a caller can branch on.
- *
- * Codex states the same refusal in two places and the bridge sees both. It sets
- * its own `CodexErrorInfo` discriminant — `server_overloaded` (410),
- * `response_too_many_failed_attempts` (309), `other` (164),
- * `usage_limit_exceeded` (92) and `unauthorized` (8) across the 983 refusals
- * recorded on this machine — and where the refusal came over the wire it quotes
- * the provider's JSON body inside the message text, which is where
- * `invalid_request_error` and its `code` live.
- *
- * Both were flattened into one opaque `upstream` string, which made a capacity
- * refusal that clears on its own indistinguishable from a request that will
- * fail identically forever — the difference between waiting and giving up.
- * agent-runtime reads the relayed `type` as `upstreamCode` and the relayed
- * `status` through its own classifier, which is what ends the retry loop on a
- * malformed request instead of re-driving it to the attempt ceiling.
- *
- * Permissive on shape for the same reason `extractText` is: codex's field
- * naming has drifted across versions, and a reason with no code is still a
- * reason. An unrecognized payload keeps `upstream` and the CLI's own words.
- */
+/** Preserve only native structured error discriminants and provider JSON; prose never grants authority. */
 export function codexFailureReason(ev: Record<string, unknown>): BackendFailureReason {
   const message = firstString(ev.message) ?? 'codex error'
   const codexCode = codexErrorDiscriminant(ev.codex_error_info)
@@ -519,6 +920,49 @@ function httpStatus(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
     ? value
     : undefined
+}
+
+/**
+ * Translate Codex's native token classes into the bridge's canonical receipt.
+ * Codex's `input_tokens` is the whole prompt total and `cached_input_tokens`
+ * is the portion served from its prompt cache; Runtime charges
+ * `input - cacheRead + output`, so dropping the split charged the cached
+ * prefix in full (measured 2026-09-09: 81-99% of every prompt, up to 19.1 M
+ * tokens/hour against a 32 M pool — #208). Emit nothing for a class Codex did
+ * not report; never infer zero.
+ */
+function normalizeCodexUsage(raw: unknown): ChatDelta['usage'] | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const usage = raw as {
+    input_tokens?: unknown
+    cached_input_tokens?: unknown
+    cache_write_input_tokens?: unknown
+    output_tokens?: unknown
+    reasoning_output_tokens?: unknown
+  }
+  const tokenCount = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  const input = tokenCount(usage.input_tokens)
+  const cacheRead = tokenCount(usage.cached_input_tokens)
+  const cacheWrite = tokenCount(usage.cache_write_input_tokens)
+  const output = tokenCount(usage.output_tokens)
+  const reasoning = tokenCount(usage.reasoning_output_tokens)
+  const fresh = input !== undefined && cacheRead !== undefined && input >= cacheRead
+    ? input - cacheRead
+    : undefined
+  if (
+    input === undefined && cacheRead === undefined && cacheWrite === undefined
+    && output === undefined && reasoning === undefined
+  ) return undefined
+  return {
+    estimated: false,
+    ...(input !== undefined ? { input_tokens: input } : {}),
+    ...(fresh !== undefined ? { fresh_input_tokens: fresh } : {}),
+    ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cache_write_input_tokens: cacheWrite } : {}),
+    ...(output !== undefined ? { output_tokens: output } : {}),
+    ...(reasoning !== undefined ? { reasoning_output_tokens: reasoning } : {}),
+  }
 }
 
 /** Codex's own discriminant for a failure it did not classify. */
@@ -637,11 +1081,11 @@ function firstString(...values: unknown[]): string | undefined {
 
 /**
  * Item types that carry tool activity rather than assistant text.
- * `codex exec --json` reports each tool invocation as an
- * `item.completed` whose `item.type` names the tool class:
+ * `codex exec --json` reports each tool invocation as an `item.started`
+ * and then an `item.completed` whose `item.type` names the tool class:
  *   command_execution — {command, aggregated_output, exit_code, status}
- *   mcp_tool_call     — {server, tool, arguments?, status}
- *   web_search        — {query}
+ *   mcp_tool_call     — {server, tool, arguments?, result?, error?, status}
+ *   web_search        — {query, results?}
  *   file_change       — {changes:[{path,kind}], status}
  * These must surface as ChatDelta.tool_calls (not flattened to text):
  * downstream consumers audit tool usage per call — a treatment gate
@@ -649,10 +1093,8 @@ function firstString(...values: unknown[]): string | undefined {
  * call" unless the call is a first-class delta.
  */
 function extractToolCall(
-  ev: Record<string, unknown>,
+  item: Record<string, unknown> | null,
 ): { id: string; name: string; arguments: string } | null {
-  if (String(ev.type ?? '') !== 'item.completed') return null
-  const item = ev.item as Record<string, unknown> | undefined
   if (!item) return null
   const itemType = String(item.type ?? '')
   const id = String(item.id ?? '')
@@ -669,12 +1111,7 @@ function extractToolCall(
       if (!server && !tool) return null
       // Matches the MCP convention consumers key on: <server>_<tool>.
       const name = server && tool ? `${server}_${tool}` : server || tool
-      const args = item.arguments ?? {}
-      return {
-        id,
-        name,
-        arguments: typeof args === 'string' ? args : JSON.stringify(args),
-      }
+      return { id, name, arguments: codexMcpArguments(item.arguments) }
     }
     case 'web_search':
       return {
@@ -686,7 +1123,7 @@ function extractToolCall(
       return {
         id,
         name: 'apply_patch',
-        arguments: JSON.stringify({ changes: item.changes ?? [] }),
+        arguments: JSON.stringify({ changes: codexFileChanges(item.changes) }),
       }
     default:
       return null
@@ -699,20 +1136,28 @@ function extractToolCall(
  * we'd rather capture text from a slightly-wrong shape than silently
  * drop it.
  */
-function extractText(ev: Record<string, unknown>): string | null {
-  // Common patterns we've seen
-  const candidates: unknown[] = [
-    ev.text,
-    ev.content,
-    (ev.message as Record<string, unknown> | undefined)?.text,
-    (ev.message as Record<string, unknown> | undefined)?.content,
-    (ev.item as Record<string, unknown> | undefined)?.text,
-    (ev.item as Record<string, unknown> | undefined)?.content,
-    (ev.delta as Record<string, unknown> | undefined)?.text,
-    (ev.delta as Record<string, unknown> | undefined)?.content,
-  ]
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.length > 0) return c
+function extractText(ev: Record<string, unknown>): string | undefined {
+  const [message, item, delta] = [asRecord(ev.message), asRecord(ev.item), asRecord(ev.delta)]
+  return firstString(ev.text, ev.content, message?.text, message?.content, item?.text, item?.content, delta?.text, delta?.content)
+}
+
+/** `codex exec --json` renders ModelReroute as an error item (exec/src/event_processor_with_jsonl_output.rs). */
+function reroutedModel(ev: Record<string, unknown>): string | undefined {
+  const item = ev.type === 'item.completed' ? asRecord(ev.item) : null
+  if (item?.type !== 'error' || typeof item.message !== 'string') return undefined
+  return /^model rerouted: \S+ -> (\S+) \([^)]*\)$/u.exec(item.message)?.[1]
+}
+
+/** Forward only effective native configuration selectors to the read-only app-server. */
+function codexConfigFlags(args: readonly string[]): string[] {
+  const result: string[] = []
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index]!
+    if (['-c', '--config', '-p', '--profile', '--enable', '--disable'].includes(flag)) {
+      const value = args[++index]
+      if (value === undefined) throw new Error('Codex native configuration selector has no value')
+      result.push(flag === '-p' ? '--profile' : flag, value)
+    } else if (/^--(?:config|profile|enable|disable)=/u.test(flag)) result.push(flag)
   }
-  return null
+  return result
 }

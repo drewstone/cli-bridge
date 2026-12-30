@@ -2,15 +2,13 @@
  * Replay and live tailing of a retained session's durable event log.
  *
  * SQLite is the only source of events. A live canonical notification is
- * treated purely as a wake-up: the stream re-reads by cursor and dedupes by
- * event id, so a notification can never surface an uncommitted or duplicate
- * event, and a commit landing between two reads cannot open a gap.
+ * treated purely as a wake-up. SQLite enforces unique session cursors,
+ * run sequences and event IDs across pages.
  */
 
-import type { InteractionRequest, Part } from '@tangle-network/agent-interface'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { RunRegistry } from '../../runs/registry.js'
-import type { RetainedEventRecord, SessionStore } from '../store.js'
-import { isUsageEvent } from './native-turn.js'
+import { RETAINED_EVENT_PAGE_SIZE, type RetainedEventRecord, type SessionStore } from '../store.js'
 import type { RetainedSessionState } from './state.js'
 import { RetainedSessionError } from './types.js'
 
@@ -20,37 +18,6 @@ export class RetainedEvents {
     private readonly runs: RunRegistry,
     private readonly state: RetainedSessionState,
   ) {}
-
-  transcript(id: string): Record<string, unknown> {
-    this.state.require(id)
-    const events = this.store.retainedEventsAfter(id)
-    const messages = new Map<string, { id: string; role: 'assistant'; parts: Part[] }>()
-    const interactions: InteractionRequest[] = []
-    const usage: unknown[] = []
-    for (const item of events) {
-      const event = item.envelope.event
-      if (event.type === 'message.part.updated') {
-        const messageId = event.part.messageID
-        const message = messages.get(messageId) ?? { id: messageId, role: 'assistant', parts: [] }
-        const index = message.parts.findIndex((part) => part.id === event.part.id)
-        if (index >= 0) message.parts[index] = event.part
-        else message.parts.push(event.part)
-        messages.set(messageId, message)
-      } else if (event.type === 'interaction') {
-        interactions.push(event.request)
-      } else if (event.type === 'raw' && isUsageEvent(event.event)) {
-        usage.push(event.event)
-      }
-    }
-    return {
-      session_id: id,
-      messages: [...messages.values()],
-      interactions,
-      usage,
-      event_count: events.length,
-      last_event_id: this.store.latestRetainedEvent(id)?.envelope.cursor ?? null,
-    }
-  }
 
   assertSessionCursor(id: string, afterCursor: number): void {
     this.state.require(id)
@@ -113,53 +80,49 @@ export class RetainedEvents {
   }): AsyncGenerator<RetainedEventRecord> {
     let cursor = input.afterCursor
     const seen = new Set<string>()
-    const live: Array<{ seq: number; envelope: RetainedEventRecord['envelope'] }> = []
+    // A notification only wakes the reader, so it keeps no event: an event carries its part's whole text, and a
+    // reader held by a slow client would otherwise keep one copy per event committed meanwhile.
+    let notified = false
     let wake: (() => void) | null = null
     let unsubscribe: (() => void) | null = null
     const control = input.runId ? this.runs.get(input.runId) : this.runs.nativeSession(input.sessionId)?.run
     if (control && (!input.runId || control.id === input.runId)) {
-      unsubscribe = control.subscribeCanonical((event) => {
-        live.push({ seq: event.seq, envelope: event.envelope })
+      unsubscribe = control.subscribeCanonical(() => {
+        notified = true
         wake?.()
       })
     }
     const readAfter = (from: number): RetainedEventRecord[] =>
       input.runCursor
-        ? this.store.retainedEventsAfterRun(input.sessionId, input.runId!, from)
-        : this.store.retainedEventsAfter(input.sessionId, from)
+        ? this.store.retainedEventsAfterRun(input.sessionId, input.runId!, from, RETAINED_EVENT_PAGE_SIZE)
+        : this.store.retainedEventsAfter(input.sessionId, from, RETAINED_EVENT_PAGE_SIZE)
     const cursorOf = (event: RetainedEventRecord): number =>
       input.runCursor ? event.envelope.sequence : Number(event.envelope.cursor ?? event.sessionSequence)
     try {
       while (!input.signal.aborted) {
-        let progressed = false
-        for (const event of readAfter(cursor)) {
+        const page = readAfter(cursor)
+        seen.clear()
+        for (const event of page) {
           if (input.signal.aborted) return
           const eventCursor = cursorOf(event)
-          if (eventCursor <= cursor || seen.has(event.envelope.eventId)) continue
-          if (input.runId && event.envelope.runId !== input.runId) continue
+          if (!Number.isSafeInteger(eventCursor) || eventCursor <= cursor || seen.has(event.envelope.eventId)) {
+            throw new Error('Retained event does not advance the requested cursor')
+          }
+          if (input.runId && event.envelope.runId !== input.runId) throw new Error('Retained event belongs to another run')
           seen.add(event.envelope.eventId)
           cursor = eventCursor
-          progressed = true
           yield event
         }
+        if (page.length === RETAINED_EVENT_PAGE_SIZE) await nextTurn()
 
         // A live notification is only a wake-up. Re-read SQLite by cursor and
         // dedupe by event id; the notification cannot expose an uncommitted or
         // duplicate event and a commit between reads cannot create a gap.
-        if (live.length > 0) {
-          live.length = 0
+        if (notified) {
+          notified = false
           continue
         }
-        for (const event of readAfter(cursor)) {
-          const eventCursor = cursorOf(event)
-          if (eventCursor <= cursor || seen.has(event.envelope.eventId)) continue
-          if (input.runId && event.envelope.runId !== input.runId) continue
-          seen.add(event.envelope.eventId)
-          cursor = eventCursor
-          progressed = true
-          yield event
-        }
-        if (progressed) continue
+        if (page.length > 0) continue
 
         const active = input.runId ? this.runs.get(input.runId) : this.runs.nativeSession(input.sessionId)?.run
         if (!active || active.snapshot().terminal) {
@@ -181,7 +144,7 @@ export class RetainedEvents {
         await waitForEventNotification(
           input.signal,
           () => {
-            if (live.length > 0) return true
+            if (notified) return true
             wake = null
             return false
           },

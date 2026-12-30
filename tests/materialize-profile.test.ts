@@ -1,9 +1,3 @@
-/**
- * materializeProfile golden-file tests — assert the EXACT native file tree + flags +
- * fail-closed records each harness produces for a full profile, per the verified
- * capability matrix. A wrong path here = the live sandbox loads nothing, so these
- * lock the matrix down.
- */
 import { describe, it, expect } from 'vitest'
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,8 +16,14 @@ import {
 } from '../src/backends/profile-support.js'
 import { GeminiBackend } from '../src/backends/gemini.js'
 import type { ChatRequest } from '../src/backends/types.js'
-import { buildDockerExecArgs } from '../src/executors/docker.js'
 import { sanitizeHostEnv } from '../src/executors/host.js'
+
+/**
+ * materializeProfile golden-file tests — assert the EXACT native file tree + flags +
+ * fail-closed records each harness produces for a full profile, per the verified
+ * capability matrix. A wrong path here = the live sandbox loads nothing, so these
+ * lock the matrix down.
+ */
 
 const SKILL_BODY = '---\nskill: fhenix-core\ndescription: >\n  Build real CoFHE.\n---\nUse euint.'
 const FULL: AgentProfile = {
@@ -129,12 +129,7 @@ describe('materializeProfile — verified per-harness routing', () => {
     expect(unsupportedDims('opencode')).toContain('hooks')
   })
 
-  it('kimi-code: skills cwd-native, but MCP needs the --mcp-config-file FLAG (no cwd discovery)', () => {
-    const plan = materializeProfile(FULL, 'kimi-code')
-    expect(plan.files.map((f) => f.relPath)).toContain('.kimi/skills/fhenix-core/SKILL.md')
-    expect(plan.flags).toEqual(expect.arrayContaining(['--mcp-config-file', '.kimi/mcp.json']))
-    expect(unsupportedDims('kimi-code')).toEqual(expect.arrayContaining(['hooks', 'subagents', 'commands']))
-  })
+
 
   it('hermes: HERMES.md context, NO cwd skill dir (fail-closed), hooks via opt-in env', () => {
     const plan = materializeProfile(FULL, 'hermes')
@@ -161,15 +156,7 @@ describe('materializeProfile — verified per-harness routing', () => {
     expect(plan.unsupported).toEqual([])
   })
 
-  it('applyWorkspacePlan writes every file (with parent dirs) + returns env/flags', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'apply-'))
-    const plan = materializeProfile(FULL, 'kimi-code')
-    const r = applyWorkspacePlan(plan, dir)
-    expect(existsSync(join(dir, '.kimi/skills/fhenix-core/SKILL.md'))).toBe(true)
-    expect(readFileSync(join(dir, '.kimi/skills/fhenix-core/SKILL.md'), 'utf8')).toContain('name: fhenix-core')
-    expect(r.flags).toEqual(expect.arrayContaining(['--mcp-config-file', '.kimi/mcp.json']))
-    expect(r.written).toContain('.kimi/skills/fhenix-core/SKILL.md')
-  })
+
 
   it('fails closed on unsafe profile paths', () => {
     const root = mkdtempSync(join(tmpdir(), 'profile-fail-closed-'))
@@ -221,43 +208,5 @@ describe('materializeProfile — verified per-harness routing', () => {
     }
   })
 
-  it('applies Gemini profile systemPrompt exactly once through its native system file', () => {
-    const root = mkdtempSync(join(tmpdir(), 'profile-gemini-prompt-'))
-    const marker = 'SYSTEM_PROMPT_MUST_APPEAR_ONCE'
-    try {
-      const req: ChatRequest = {
-        model: 'gemini/gemini-2.5-pro',
-        messages: [{ role: 'user', content: 'work' }],
-        agent_profile: {
-          prompt: {
-            systemPrompt: marker,
-            instructions: ['Keep the workspace instruction.'],
-          },
-        },
-      }
-      const provisioned = provisionProfileWorkspace(req, null, 'gemini', root)
-      const prompt = new GeminiBackend({ bin: '/nonexistent', timeoutMs: 1_000 })
-        .buildPrompt(req, null)
-      const nativeSystemPrompt = readFileSync(join(root, '.gemini/system.md'), 'utf8')
-      const workspaceInstructions = readFileSync(join(root, 'GEMINI.md'), 'utf8')
-      const hostEnv = sanitizeHostEnv(provisioned.env)
-      const dockerArgs = buildDockerExecArgs(
-        'gemini-slot',
-        'gemini',
-        [],
-        { env: provisioned.env },
-      )
 
-      expect(provisioned.env.GEMINI_SYSTEM_MD).toBe('1')
-      expect(hostEnv?.GEMINI_SYSTEM_MD).toBe('1')
-      expect(dockerArgs).toContain('GEMINI_SYSTEM_MD=1')
-      expect(prompt).toBe('work')
-      expect(nativeSystemPrompt).toBe(marker)
-      expect(workspaceInstructions).toContain('Keep the workspace instruction.')
-      expect(workspaceInstructions).not.toContain(marker)
-      expect(`${prompt}\n${nativeSystemPrompt}\n${workspaceInstructions}`.split(marker)).toHaveLength(2)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
 })

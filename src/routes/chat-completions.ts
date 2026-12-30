@@ -1,3 +1,6 @@
+import type { ContentfulStatusCode } from 'hono/utils/http-status'
+import type { DurableRunWriter } from '../sessions/durable-writer.js'
+import { legacyRequestMetadata } from '../sessions/legacy-metadata.js'
 /**
  * POST /v1/chat/completions — OpenAI-compatible.
  *
@@ -14,8 +17,8 @@
  * belt-and-suspenders fallback.
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { Context, Hono } from 'hono'
-import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
   canonicalAgentProfileDigest,
@@ -25,11 +28,12 @@ import {
   type ContextTransferRequest,
   type RequestedInteractions,
 } from '@tangle-network/agent-interface'
-import { routerReceiptsRequired } from '../backends/router-launch.js'
 import type { BackendRegistry } from '../backends/registry.js'
 import {
+  RETAINED_EVENT_PAGE_SIZE,
   SessionExecutionAbortedError,
   SessionIdentityConflictError,
+  ContextTransferSessionPendingError,
   SessionProfileBindingConflictError,
   type SessionExecutionLease,
   type SessionProfileBinding,
@@ -41,13 +45,13 @@ import type { Backend, ChatDelta, ChatRequest, ProtectedModelCredential } from '
 import { ExecutorConfigurationError, ExecutorSaturatedError } from '../executors/types.js'
 import { resolveHostAcquireDeadlineMs } from '../executors/host.js'
 import { BackendError } from '../backends/types.js'
+import { BackendReportedFailureError, describeRunFailure } from '../runs/error-shape.js'
 import { parseMode, ModeNotSupportedError } from '../modes.js'
+import { canonicalProtectedModelBaseUrl, durableRunRequestDigest, protectedCredentialDigest } from './run-identity.js'
 import { collectNonStreaming } from '../streaming/sse.js'
 import { estimateMessagesChars, tokensFromChars } from '../backends/content.js'
-import { resolveJailSpec } from '../jail/resolve-spec.js'
-import { resolveNetJailSpec } from '../jail/resolve-net-spec.js'
-import { assertNetJailEnforced, type NetJailRegistry } from '../jail/enforce-net-jail.js'
-import { authSourcesFor } from '../jail/auth-preserve.js'
+import { hostRequestJail } from '../jail/host-request.js'
+import { noteTurnLogin } from '../backends/health.js'
 import { AdmissionRejectedError, type AdmissionClass, type AdmissionGate, type AdmissionSlot } from '../admission.js'
 import {
   type Run,
@@ -55,15 +59,20 @@ import {
   RunReplayCursorError,
   type RunRegistry,
 } from '../runs/registry.js'
-import { BackendReportedFailureError } from '../runs/error-shape.js'
+import { chatCompletionDeltaOptions } from '../runs/delta-stream.js'
 import type { RequestSpanRecorder, TraceEmitter } from '../trace/emitter.js'
 import { resolveCallerTrace } from '../trace/ids.js'
 import { lineageChildEnv } from '../trace/lineage.js'
+import { withRawProcessCapture } from '../executors/raw-capture.js'
+import { privateExecutionRedaction, type PrivateRunRedactionObserver } from '../private-mcp.js'
+import { admitCallerTools, callerToolsRequestSchema, type CallerTools, type CallerToolsGrant } from '../caller-tools.js'
+import { mergeMcpInputs, parseMcpHeader } from './mcp-inputs.js'
+import type { NativeCaptureTarget } from '../executors/native-capture.js'
 import {
   assertPiOutputTokenRequest,
   assertProfileRequestAuthority,
+  exactSessionProfileBinding,
   resolveAgentProfile,
-  resolveRequestedReasoningEffort,
 } from '../backends/profile-support.js'
 import { resolveRunEventCursor, streamChatDeltaEvents, streamRunEvents } from './run-events.js'
 import { setRunIdentityHeaders } from '../runs/headers.js'
@@ -71,7 +80,7 @@ import { isLoopbackRequest } from '../http/request-source.js'
 import {
   parseSafeCallerMetadata,
   parseSafeRetainedMcp,
-  parseSafeRetainedEnv,
+  parseSafeRetainedEnv, takeRuntimeCoordinationBearer,
   parseSafePublicRecord,
   retainedEnvSchema,
   retainedExecutionSchema,
@@ -79,7 +88,7 @@ import {
 } from '../sessions/retained/contract.js'
 import { ENVIRONMENT_ID, RetainedSessionError } from '../sessions/retained/types.js'
 import { wireIdentifierSchema } from '../runs/identifiers.js'
-import { retainedRunSnapshot, unknownRunSnapshot } from '../sessions/retained/state.js'
+import { durableRunSnapshot, retainedRunSnapshot } from '../sessions/retained/state.js'
 import type { RetainedEventRecord } from '../sessions/store.js'
 import { chatDeltaFromRetainedEvent } from '../runs/persisted-chat-event.js'
 
@@ -119,10 +128,9 @@ const chatRequestSchema = z.object({
   model: z.string().min(1),
   messages: z.array(z.object({
     role: z.enum(['system', 'user', 'assistant', 'tool']),
-    // Per OpenAI Chat Completions: `content` is nullable when
-    // `tool_calls` is present on an assistant message. Accepting null
-    // here is the difference between "agent loops work" and "every
-    // assistant tool-call round trips back as invalid chat request".
+    // Per OpenAI Chat Completions: `content` is nullable, or absent, when `tool_calls` is present on an assistant message
+    // (an SDK `model_dump(exclude_none=True)` drops it: Harvey LAB's adapters). Absent reads as null. Accepting both
+    // is the difference between "agent loops work" and "every assistant tool-call round trips back as invalid chat request".
     content: z.union([
       z.string(),
       z.null(),
@@ -150,7 +158,7 @@ const chatRequestSchema = z.object({
           path: z.string().optional(),
         }).passthrough(),
       ])),
-    ]),
+    ]).default(null),
     // Assistant messages from the model carry `tool_calls` so the
     // server-side history retains the decision the model made. Without
     // this field declared, Zod's default strip-mode silently drops it
@@ -169,6 +177,15 @@ const chatRequestSchema = z.object({
   stream: z.boolean().optional(),
   temperature: z.number().optional(),
   max_tokens: z.number().optional(),
+  // Standard OpenAI tool-choice field. Only the explicit text-inference request
+  // `'none'` (and the everywhere-default `'auto'`) are accepted: `'none'` is
+  // honored solely by backends that declare a verified native zero-ambient-tool
+  // control (see the guard below); every other spelling is refused at parse
+  // rather than accepted and ignored — this route never claims a tool control
+  // it does not enforce. An absent field is NOT a request: ordinary turns keep
+  // their native coding tools, and an absent/empty `tools` list never implies it.
+  tool_choice: z.union([z.literal('none'), z.literal('auto')]).optional(),
+  tools: callerToolsRequestSchema.optional(), // caller-executed tools: src/caller-tools.ts
   // Mirrors the canonical ReasoningEffort ladder in @tangle-network/agent-interface.
   effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultracode']).optional(),
   interaction_policy: z.enum(['interactive', 'unattended-deny', 'unattended-allow']).optional(),
@@ -259,11 +276,9 @@ const chatRequestSchema = z.object({
     jail: z.object({
       mode: z.enum(['off', 'write-jail', 'fs-jail']).optional(),
       root: z.string().optional(),
+      network: z.enum(['none', 'router', 'relay']).optional(),
     }).optional(),
-    netJail: z.object({
-      mode: z.enum(['off', 'net-jail']).optional(),
-      allow: z.array(z.string()).optional(),
-    }).optional(),
+    netJail: z.never({ error: 'execution.netJail is no longer supported' }).optional(),
     timeoutMs: z.number().int().positive().max(maxExecutionTimeoutMs).optional(),
     /**
      * How long this turn may WAIT for an executor slot before the bridge
@@ -377,21 +392,31 @@ export function mountChatCompletions(
   app: Hono,
   deps: {
     registry: BackendRegistry
+    onRunRedaction?: PrivateRunRedactionObserver
+    captureNative?: NativeCaptureTarget
+    /** Trusted server startup snapshot; null disables capture regardless of ambient env. */
+    rawCaptureDir?: string | null
+    admitSubscription?: (request: ChatRequest, backend: string, signal: AbortSignal) => Promise<void | (() => void)>
+    callerTools?: CallerTools
+    /** Captured operator jail defaults; standalone mounts retain process defaults. */
+    jailEnv?: NodeJS.ProcessEnv
     sessions: SessionStore
+    durableWriter?: Pick<DurableRunWriter, 'commit'>
     retainedRuns?: Pick<SessionStore, 'getRetainedRun' | 'claimRetainedRun' | 'updateRetainedRun' | 'appendRetainedDelta' | 'retainedEventsAfterRun'>
     runs: RunRegistry
+    /** Writes the change ledger rows of each turn; absent means none are written. */
+    changes?: import('../change-ledger/recorder.js').ChangeRecorder
     admission?: AdmissionGate
     /**
      * `x-tangle-client` prefixes routed to the reserved admission lane.
      * Absent = every caller is `bulk`.
      */
     admissionReservedClients?: string[]
-    /** Backends with a provisioned, verified net-jail. Absent map = none. */
-    netJail?: NetJailRegistry
     /** Emits one conforming span per request. Absent = no tracing. */
     trace?: TraceEmitter
     /** Durable context admission shared with retained-session execution. */
     contextTransfers?: {
+      assertContextSessionDispatch?: (sessionId: string, callerId: string, dispatch: { backend: string; hasTransferRequest: boolean; executionKind: 'host' | 'sandbox' }) => void
       contextMessages: (
         value: unknown,
         callerId: string,
@@ -403,6 +428,8 @@ export function mountChatCompletions(
           executionId: string
           model: string
           profile: import('@tangle-network/agent-interface').AgentProfile | undefined
+          cwd?: string
+          executionKind?: 'host' | 'sandbox'
         },
       ) => ChatRequest['messages']
     }
@@ -459,6 +486,8 @@ export function mountChatCompletions(
     // here to match the ChatRequest type.
     const {
       response_format,
+      tool_choice,
+      tools: callerToolDefs,
       agent_profile,
       cwd,
       execution,
@@ -526,9 +555,38 @@ export function mountChatCompletions(
         persistedSession = candidates[0] ?? null
       }
     }
-    const selectedModel = typeof persistedSession?.metadata.model === 'string'
+    // A durable session is bound to the model it was admitted with. When a
+    // stored binding exists, the binding comparison below owns refusals (and
+    // deliberately absorbs an SDK restart's inferred provider default, see
+    // execution-router's restart case). A legacy session with only
+    // metadata.model used to silently swap the requested model for the stored
+    // one, executing the run on a model the caller did not name with receipts
+    // that look internally clean (#182). Refuse the change before
+    // substitution on that legacy path only.
+    const persistedModel = typeof persistedSession?.metadata.model === 'string'
       ? persistedSession.metadata.model
-      : rest.model
+      : undefined
+    const hasStoredBinding = typeof persistedSession?.metadata.agent_profile_binding === 'object'
+      && persistedSession.metadata.agent_profile_binding !== null
+    if (
+      !hasStoredBinding && persistedModel !== undefined
+      && rest.model !== undefined && rest.model !== persistedModel
+    ) {
+      return c.json({
+        error: {
+          type: 'session_model_conflict',
+          session_id: sessionId,
+          message: `session ${JSON.stringify(sessionId)} is bound to model ${JSON.stringify(persistedModel)}; `
+            + `this request names ${JSON.stringify(rest.model)}. A durable session never rebinds its model; `
+            + 'start a new session to use a different model.',
+          stored_model: persistedModel,
+          received_model: rest.model,
+          /** The refusal happens before any spawn, so nothing was executed. */
+          provider_dispatch: 'not_started',
+        },
+      }, 409)
+    }
+    const selectedModel = persistedModel ?? rest.model
     const persistedProfile = persistedSession?.metadata.agent_profile
     const effectiveProfile = agent_profile ?? (
       persistedProfile && typeof persistedProfile === 'object' ? persistedProfile : undefined
@@ -546,12 +604,12 @@ export function mountChatCompletions(
     const requestedAcquireTimeoutMs = effectiveExecution?.kind === 'sandbox'
       ? undefined
       : effectiveExecution?.acquireTimeoutMs
-    let effectiveEnv: Record<string, string> | undefined
+    let effectiveEnv: Record<string, string> | undefined, runtimeCoordinationBearer: string | undefined
     try {
-      const storedEnv = persistedSession?.metadata.env
-      effectiveEnv = env === undefined
-        ? storedEnv === undefined ? undefined : parseSafeRetainedEnv(storedEnv)
-        : parseSafeRetainedEnv(env)
+      const taken = takeRuntimeCoordinationBearer(env)
+      runtimeCoordinationBearer = taken.bearer
+      const sourceEnv = env === undefined ? persistedSession?.metadata.env : taken.env
+      effectiveEnv = sourceEnv === undefined ? undefined : parseSafeRetainedEnv(sourceEnv)
     } catch (error) {
       return invalidRequest(c, error instanceof Error ? error.message : String(error))
     }
@@ -599,16 +657,25 @@ export function mountChatCompletions(
     if (!backend) {
       return c.json({
         error: {
-          // Receipt-required deployments admit only the harness whose Router tuple carrier is
-          // verified, so say that instead of letting an excluded harness look unregistered.
-          message: routerReceiptsRequired()
-            ? `no backend admitted for model "${selectedModel}": BRIDGE_ROUTER_RECEIPTS_REQUIRED=1 admits only codex, `
-              + 'the one harness whose Tangle Router receipt-tuple carrier is verified. '
-              + 'Unset it to launch the other harnesses without receipts.'
-            : `no backend matches model "${selectedModel}". Check /health for registered backends.`,
+          message: `no backend matches model "${selectedModel}". Check /health for registered backends.`,
           type: 'not_found_error',
         },
       }, 404)
+    }
+    // Refuse unsupported native or delegated controls before claiming a session identity.
+    if (tool_choice === 'none' && (!backend.textOnlyToolChoice || effectiveExecution?.kind === 'sandbox')) {
+      const sandboxGap = Boolean(backend.textOnlyToolChoice) && effectiveExecution?.kind === 'sandbox'
+      const message = sandboxGap
+            ? `backend "${backend.name}" cannot enforce tool_choice "none" through sandbox execution: `
+              + 'the sandbox task boundary does not carry the field, and the in-container turn would run '
+              + 'with ambient action tools; this route refuses the field rather than ignoring it. '
+              + 'Run the turn on the host executor, or extend the sandbox task contract with the '
+              + 'tool-surface field first.'
+            : `backend "${backend.name}" cannot enforce tool_choice "none": no verified native control `
+              + 'removes its ambient action tools from the model request; this route refuses the field '
+              + 'rather than ignoring it. Send the request without tool_choice to keep native tools, '
+              + 'or route it through a backend that declares the control.'
+      return invalidRequest(c, message)
     }
     const oneShotInteractionError = oneShotInteractionCapabilityError(
       backend.name,
@@ -665,6 +732,10 @@ export function mountChatCompletions(
       } : {}),
       mode,
       ...(response_format ? { responseFormat: normalizeResponseFormat(response_format) } : {}),
+      // `'auto'` is the native default on every harness; translating it to
+      // no field keeps an ordinary request byte-identical to one that never
+      // sent `tool_choice`. Only the explicit `'none'` reaches a backend.
+      ...(tool_choice === 'none' ? { toolChoice: 'none' as const } : {}),
       ...(effectiveProfile !== undefined ? { agent_profile: effectiveProfile as ChatRequest['agent_profile'] } : {}),
       ...(effectiveMcp ? { mcp: effectiveMcp } : {}),
       // Attachments are process-ephemeral: applied to this request only,
@@ -674,7 +745,7 @@ export function mountChatCompletions(
         : {}),
       ...(cwd ? { cwd } : {}),
       ...(effectiveExecution ? { execution: effectiveExecution } : {}),
-      ...(effectiveEnv ? { env: effectiveEnv } : {}),
+      ...(effectiveEnv ? { env: effectiveEnv } : {}), ...(runtimeCoordinationBearer ? { runtimeCoordinationBearer } : {}),
       ...(effectiveContext ? { context: effectiveContext } : {}),
       ...(effectiveProviderOptions ? { providerOptions: effectiveProviderOptions } : {}),
       ...(protectedModelCredential ? { protectedModelCredential } : {}),
@@ -687,6 +758,16 @@ export function mountChatCompletions(
       },
     }
 
+    if (req.session_id) {
+      try {
+        deps.contextTransfers?.assertContextSessionDispatch?.(req.session_id, canonicalCandidateDigest(c.req.header('authorization') ?? 'loopback'), {
+          backend: backend.name, hasTransferRequest: context_transfer !== undefined,
+          executionKind: req.execution?.kind === 'sandbox' ? 'sandbox' : 'host',
+        })
+      } catch (error) {
+        return errorResponse(c, error)
+      }
+    }
     if (context_transfer !== undefined) {
       if (!deps.contextTransfers || !exactCoordinates.value) {
         return invalidRequest(c, 'context transfer requires an exact provider, environment, session, run, and execution')
@@ -704,6 +785,8 @@ export function mountChatCompletions(
             executionId: exactCoordinates.value.executionId,
             model: req.model,
             profile: profile ?? undefined,
+            ...(req.cwd ? { cwd: req.cwd } : {}),
+            executionKind: req.execution?.kind === 'sandbox' ? 'sandbox' : 'host',
           },
         )
         req.messages = [...messages, ...req.messages]
@@ -712,12 +795,15 @@ export function mountChatCompletions(
       }
     }
 
+    const caller = await admitToolControls(c, req, backend, persistedSession, deps, callerToolDefs)
+    if (caller instanceof Response) return caller
     if (req.session_id) {
       try {
         deps.sessions.assertSessionIdentityAvailable(req.session_id, 'legacy')
         deps.sessions.claimSessionIdentity(req.session_id, 'legacy')
       } catch (error) {
         if (error instanceof SessionIdentityConflictError) return sessionIdentityConflict(c, error)
+        if (error instanceof ContextTransferSessionPendingError) return errorResponse(c, error)
         throw error
       }
     }
@@ -771,15 +857,22 @@ export function mountChatCompletions(
       const runEnvironmentId = exactCoordinates.value?.environmentId ?? ENVIRONMENT_ID
       claim = deps.runs.claim(runId, requestDigest, {
         owner: 'one-shot',
+        model: req.model,
         provider: runProvider,
         environmentId: runEnvironmentId,
         sessionId: runSessionId,
         executionId: runExecutionId,
         ...(deps.retainedRuns ? {
           commitDelta: (input) => {
+            if (deps.durableWriter) return deps.durableWriter.commit({
+              method: 'appendRetainedDelta', args: [runSessionId, input],
+            })
             deps.retainedRuns!.appendRetainedDelta(runSessionId, input)
           },
           commitSnapshot: (snapshot) => {
+            if (deps.durableWriter) return deps.durableWriter.commit({
+              method: 'updateRetainedRun', args: [runId, requestDigest, snapshot],
+            })
             deps.retainedRuns!.updateRetainedRun(runId, requestDigest, snapshot)
           },
         } : {}),
@@ -879,6 +972,13 @@ export function mountChatCompletions(
 
     let admissionSlot: AdmissionSlot | null = null
     let sessionLease: SessionExecutionLease | null = null
+    let releaseSubscription: void | (() => void)
+    const endJobResources = (): void => {
+      releaseSubscription?.()
+      sessionLease?.release()
+      // No-op when the stream's catch already closed the span.
+      recorder?.end()
+    }
     try {
       // Distinct runs that continue one backend session must own its full
       // read → execute → update interval. The duplicate-run attachment path
@@ -907,19 +1007,28 @@ export function mountChatCompletions(
       if (!req.cwd && session?.cwd) {
         req.cwd = session.cwd
       }
+      // Read the working repository before the harness runs. A sandbox executes elsewhere, so its repository is not this host's.
+      await deps.changes?.begin({
+        sessionId: req.session_id ?? runId,
+        backend: backend.name,
+        turnId: run.executionId ?? runId,
+        runId,
+        cwd: req.execution?.kind === 'sandbox' || backend.name === 'sandbox' ? null : req.cwd ?? null,
+        priorTurns: session?.turns ?? 0,
+        oneShot: !req.session_id,
+        nativeSessionId: () => (req.session_id ? deps.sessions.get(req.session_id, backend.name)?.internalId : null) || null,
+      }, run)
       const profile = assertProfileRequestAuthority(req, session)
+      if (!(req.execution?.kind === 'sandbox' && backend.name !== 'sandbox')) {
+        req.jailSpec = hostRequestJail(req, backend.name, deps.jailEnv ?? process.env)
+      }
+      releaseSubscription = await deps.admitSubscription?.(req, backend.name, run.signal)
       if (backend.name === 'pi') assertPiOutputTokenRequest(req, profile)
       const sessionProfileBinding = exactSessionProfileBinding(req, session)
       if (session) {
         assertSessionProfileBinding(session, sessionProfileBinding)
       }
-      // Name the agent on this run's span. Placed here because this is the
-      // first point where the effective profile is settled for BOTH sources
-      // that can supply it — the request body and the session being resumed —
-      // and it costs nothing: the binding already hashed the profile, and
-      // `resolveAgentProfile` memoizes per request, so the digest stamped here
-      // is the same string as the run's `effectiveProfileDigest`, not a second
-      // computation that could disagree with it.
+      // Record the same effective profile binding that owns this invocation.
       if (sessionProfileBinding) {
         recorder?.recordNode({
           profileDigest: sessionProfileBinding.effectiveProfileDigest,
@@ -933,36 +1042,11 @@ export function mountChatCompletions(
           model: req.model,
           internalId: session?.internalId ?? null,
           cwd: req.cwd ?? session?.cwd ?? null,
-          metadata: {
-            ...(Object.keys(safeBodyMetadata).length > 0 ? { request_metadata: safeBodyMetadata } : {}),
-            ...(req.agent_profile ? { agent_profile: req.agent_profile } : {}),
-            ...(sessionProfileBinding ? { agent_profile_binding: sessionProfileBinding } : {}),
-            ...(req.execution ? { execution: req.execution } : {}),
-            ...(req.env ? { env: req.env } : {}),
-            ...(req.context ? { context: req.context } : {}),
-            ...(req.providerOptions ? { provider_options: req.providerOptions } : {}),
-            ...(req.mcp ? { mcp: req.mcp } : {}),
-          },
+          metadata: legacyRequestMetadata(req, safeBodyMetadata, sessionProfileBinding),
         })
         // A legacy row may be durable before its first native id exists.
         // Keep that placeholder out of backend resume state until upsert records the id.
         session = session?.internalId ? remembered : null
-      }
-
-      // Deny-by-default egress, gated before any execution path is chosen so a
-      // net-jail cannot be requested of a mode that would not apply it.
-      const netJailSpec = resolveNetJailSpec({
-        execMode: req.execution?.netJail?.mode,
-        ...(req.execution?.netJail?.allow ? { execAllow: req.execution.netJail.allow } : {}),
-        env: process.env,
-      })
-      if (netJailSpec) {
-        assertNetJailEnforced({
-          backend: backend.name,
-          executionKind: req.execution?.kind ?? 'host',
-          spec: netJailSpec,
-          registry: deps.netJail ?? new Map(),
-        })
       }
 
       let makeSource: ((run: Run) => AsyncIterable<ChatDelta>) | null = null
@@ -993,21 +1077,6 @@ export function mountChatCompletions(
           req,
         )
       } else {
-        // Host execution: resolve the write-jail spec from execution.jail
-        // (host variant) layered over the BRIDGE_JAIL_* env defaults, using
-        // the same cwd the backend will spawn in (req.cwd already folds in
-        // session.cwd above; backends fall back to process.cwd()). The
-        // resolved spec rides on req.jailSpec down to the spawn seam; null
-        // means no jail and the spawn is unchanged.
-        req.jailSpec = resolveJailSpec({
-          execMode: req.execution?.kind === 'host' ? req.execution.jail?.mode : undefined,
-          execRoot: req.execution?.kind === 'host' ? req.execution.jail?.root : undefined,
-          cwd: req.cwd ?? process.cwd(),
-          env: process.env,
-        })
-        // Preserve this backend's host credentials inside the jail so the
-        // confined CLI still authenticates as the operator.
-        if (req.jailSpec) req.jailSpec.authSources = authSourcesFor(backend.name)
         // The lane rides on the request so the scoped-host executor honours the
         // same reservation. Set even when this bridge has no admission gate:
         // the executor semaphore exists either way.
@@ -1018,7 +1087,7 @@ export function mountChatCompletions(
         if (requestedAcquireTimeoutMs !== undefined) {
           req.acquireDeadlineMs = resolveHostAcquireDeadlineMs(requestedAcquireTimeoutMs)
         }
-        if (deps.admission && shouldApplyHostAdmission(backend.name, req)) {
+        if (deps.admission && backend.name !== 'sandbox') {
           // Admission is owned by the job. Explicit cancellation can remove
           // a queued job before it ever acquires a process slot. The slot is
           // bound to the job's lifetime below; the run's terminal state is the
@@ -1047,13 +1116,17 @@ export function mountChatCompletions(
         [Symbol.asyncIterator]: async function* () {
           let sawUsage = false
           let failed = false
+          const unfinished = !session || session.metadata?.first_turn_unfinished === true
           let emittedProfileMaterialization = false
           let completionChars = 0
           try {
             for await (const delta of source) {
               recorder?.observe(delta)
               if (delta.usage) sawUsage = true
-              if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') failed = true
+              if (delta.finish_reason === 'error' || delta.finish_reason === 'timeout') {
+                failed = true
+                if (delta.error) noteTurnLogin(backend, req, delta.error.message)
+              }
               // Reasoning is billed as output tokens, so it counts toward the
               // estimate a usage-less backend gets.
               completionChars += (delta.content?.length ?? 0)
@@ -1069,20 +1142,10 @@ export function mountChatCompletions(
                   internalId: delta.internal_session_id,
                   cwd: req.cwd ?? session?.cwd ?? null,
                   metadata: {
-                    ...(Object.keys(safeBodyMetadata).length > 0 ? { request_metadata: safeBodyMetadata } : {}),
-                    model: req.model,
-                    ...(req.agent_profile ? { agent_profile: req.agent_profile } : {}),
-                    ...(sessionProfileBinding
-                      ? { agent_profile_binding: sessionProfileBinding }
-                      : {}),
-                    ...(req.execution ? { execution: req.execution } : {}),
-                    ...(req.env ? { env: req.env } : {}),
-                    ...(req.context ? { context: req.context } : {}),
-                    ...(req.providerOptions ? { provider_options: req.providerOptions } : {}),
-                    ...(req.mcp ? { mcp: req.mcp } : {}),
-                    ...(req.profile_materialization_receipt
-                      ? { profile_materialization: req.profile_materialization_receipt }
-                      : {}),
+                    ...legacyRequestMetadata(req, safeBodyMetadata, sessionProfileBinding),
+                    ...(unfinished ? { first_turn_unfinished: true } : {}),
+                    ...(delta.effective_native_store ? { effective_native_store: { ...delta.effective_native_store,
+                      nativeSessionId: delta.internal_session_id, runId: run.id, requestDigest: run.requestDigest } } : {}),
                   },
                 })
               }
@@ -1120,6 +1183,12 @@ export function mountChatCompletions(
               recorder?.observe(acknowledgment)
               yield acknowledgment
             }
+            if (!failed && !run.signal.aborted) {
+              noteTurnLogin(backend, req)
+              if (unfinished && req.session_id) {
+                deps.sessions.remember({ externalId: req.session_id, backend: backend.name, model: req.model, metadata: { first_turn_unfinished: false } })
+              }
+            }
             // Successful backends whose CLI reports no usage (kimi-code, opencode)
             // get a bounded estimate. A failure without measured usage stays unknown:
             // inventing tokens after error/timeout masks the real terminal condition.
@@ -1144,36 +1213,22 @@ export function mountChatCompletions(
             // with an empty error while the only copy of the reason went to the
             // bridge's stdout — measured with a configuration error whose message
             // named the exact env var to set. This catch exists solely to close
-            // the span with that reason; adding anything else to it re-opens the
-            // defect above.
+            // the span and /health's login verdict with that reason; adding
+            // anything else to it re-opens the defect above.
             recorder?.fail(error)
+            noteTurnLogin(backend, req, error instanceof Error ? error.message : String(error))
             throw error
           }
         },
       })
 
-      // The run pumps the source to completion on its own. This connection is only one reader;
-      // dropping it never touches `run.signal` or releases job-owned admission.
-      //
-      // Every job-owned resource is released from the JOB'S promise, never from
-      // the delta stream's `finally`: a stream that is never consumed never runs
-      // that `finally`, and `Run.pump` returns without consuming its source when
-      // the run is already committed terminal. `pump()` always settles — it
-      // returns the settled promise on that path — so this binding has no exit
-      // to skip.
-      const endJobResources = (): void => {
-        sessionLease?.release()
-        sessionLease = null
-        // No-op when the stream's catch already closed the span.
-        recorder?.end()
-      }
-      // The receipt supplier is read at FAILURE time: the backend retains the
-      // receipt on `req` during materialization (before spawn), so a thrown
-      // subprocess failure still acknowledges the profile instead of letting
-      // the caller misread the whole run as a missing-receipt transport fault.
-      const job = run.pump(wrap(makeSource(run)), {
-        terminalReceipt: () => req.profile_materialization_receipt,
-      })
+      // Reader disconnect leaves the job and its admission alone. Capture settles
+      // before the job promise releases private grants and native configuration.
+      const redaction = privateExecutionRedaction(req, run, sessionProfileBinding?.effectiveProfileDigest ?? null, deps.onRunRedaction)
+      const terminal = deps.captureNative ? async (input: Parameters<import('../executors/raw-capture.js').TerminalNativeCapture>[0]) => run.setNativeCapture(await deps.captureNative!({ ...input,
+        snapshot: run.snapshot(), backend: backend.name, cwd: req.cwd, profileDigest: sessionProfileBinding?.effectiveProfileDigest ?? null })) : undefined
+      const job = run.pump(wrap(withRawProcessCapture(makeSource(run), run.snapshot(), backend.name, req.cwd, redaction, terminal, deps.rawCaptureDir)), chatCompletionDeltaOptions(req))
+      caller?.bind(run, job)
       admissionSlot?.holdUntil(job)
       admissionSlot = null
       void job.then(endJobResources, endJobResources)
@@ -1183,17 +1238,17 @@ export function mountChatCompletions(
       // slot: had this line been skipped, the gate would reclaim it once
       // `run.failSetup` commits the run terminal.
       admissionSlot?.holdUntil(Promise.resolve())
-      sessionLease?.release()
-      sessionLease = null
+      caller?.release()
       run.failSetup(error)
       // A request rejected at admission or misconfigured before spawn never
       // reaches the wrapped stream, and it is exactly the request an operator
       // goes looking for. The span records why it never ran.
       recorder?.fail(error)
+      endJobResources()
       return errorResponse(c, error)
     }
 
-    return respondFromRun(c, run, req, afterSeq)
+    return caller ? caller.respond(c, run) : respondFromRun(c, run, req, afterSeq)
   })
 }
 
@@ -1280,7 +1335,7 @@ async function respondFromPersistedRun(
   afterSeq: number,
   store: Pick<SessionStore, 'retainedEventsAfterRun'>,
 ): Promise<Response> {
-  const snapshot = persistedOneShotSnapshot(admission)
+  const snapshot = durableRunSnapshot(admission)
   try {
     assertPersistedReplayCursor(admission, afterSeq)
   } catch (error) {
@@ -1304,38 +1359,12 @@ async function respondFromPersistedRun(
   }
 }
 
-function persistedOneShotSnapshot(admission: RetainedRunAdmission) {
-  const persisted = retainedRunSnapshot(
-    admission.snapshot,
-    admission.runId,
-    admission.executionId,
-    admission.requestDigest,
-    admission.sessionId,
-    { provider: admission.provider, environmentId: admission.environmentId },
-  )
-  return persisted.terminal
-    ? persisted
-    : unknownRunSnapshot(
-        admission.runId,
-        admission.executionId,
-        admission.requestDigest,
-        admission.sessionId,
-        { provider: admission.provider, environmentId: admission.environmentId },
-      )
-}
-
 function assertPersistedReplayCursor(
   admission: RetainedRunAdmission,
   afterSeq: number,
 ): void {
-  const persisted = retainedRunSnapshot(
-    admission.snapshot,
-    admission.runId,
-    admission.executionId,
-    admission.requestDigest,
-    admission.sessionId,
-    { provider: admission.provider, environmentId: admission.environmentId },
-  )
+  const persisted = retainedRunSnapshot(admission.snapshot, admission.runId, admission.executionId, admission.requestDigest,
+    admission.sessionId, { provider: admission.provider, environmentId: admission.environmentId })
   const lastSeq = 'lastSeq' in persisted ? persisted.lastSeq : 0
   const replay = 'replay' in persisted ? persisted.replay : undefined
   const firstAvailableSeq = replay?.firstAvailableSeq ?? 1
@@ -1351,37 +1380,37 @@ function assertPersistedReplayCursor(
   }
 }
 
-function persistedChatDeltas(
+async function* persistedChatDeltas(
   admission: RetainedRunAdmission,
   store: Pick<SessionStore, 'retainedEventsAfterRun'>,
   afterSeq: number,
   expectedLastSeq: number | undefined,
 ): AsyncIterable<{ seq: number; delta: ChatDelta }> {
-  return {
-    async *[Symbol.asyncIterator](): AsyncIterator<{ seq: number; delta: ChatDelta }> {
-      const events = store.retainedEventsAfterRun(admission.sessionId, admission.runId, afterSeq)
-      let nextSequence = afterSeq + 1
-      for (const record of events) {
-        if (record.envelope.sequence !== nextSequence) {
-          throw new Error(
-            `persisted run ${JSON.stringify(admission.runId)} has a replay gap at sequence ${nextSequence}`,
-          )
-        }
-        const delta = chatDeltaFromRetainedEvent(record)
-        if (!delta) {
-          throw new Error(
-            `persisted run ${JSON.stringify(admission.runId)} contains a non-chat event at sequence ${record.envelope.sequence}`,
-          )
-        }
-        yield { seq: record.envelope.sequence, delta }
-        nextSequence += 1
-      }
-      if (expectedLastSeq !== undefined && nextSequence - 1 !== expectedLastSeq) {
+  let cursor = afterSeq
+  for (;;) {
+    const page = store.retainedEventsAfterRun(admission.sessionId, admission.runId, cursor, RETAINED_EVENT_PAGE_SIZE)
+    for (const record of page) {
+      if (record.envelope.sequence !== cursor + 1) {
         throw new Error(
-          `persisted run ${JSON.stringify(admission.runId)} ends at sequence ${nextSequence - 1}, expected ${expectedLastSeq}`,
+          `persisted run ${JSON.stringify(admission.runId)} has a replay gap at sequence ${cursor + 1}`,
         )
       }
-    },
+      const delta = chatDeltaFromRetainedEvent(record)
+      if (!delta) {
+        throw new Error(
+          `persisted run ${JSON.stringify(admission.runId)} contains a non-chat event at sequence ${record.envelope.sequence}`,
+        )
+      }
+      cursor = record.envelope.sequence
+      yield { seq: cursor, delta }
+    }
+    if (page.length < RETAINED_EVENT_PAGE_SIZE) break
+    await nextTurn()
+  }
+  if (expectedLastSeq !== undefined && cursor !== expectedLastSeq) {
+    throw new Error(
+      `persisted run ${JSON.stringify(admission.runId)} ends at sequence ${cursor}, expected ${expectedLastSeq}`,
+    )
   }
 }
 
@@ -1488,79 +1517,8 @@ function resolveExactRunCoordinates(input: {
   }
 }
 
-/** Bind a run id to execution semantics, not response representation. `stream` and runtime-owned
- * materialization fields do not change the backend job and are deliberately excluded. */
-function durableRunRequestDigest(req: ChatRequest, backend: string): string {
-  const {
-    stream: _stream,
-    jailSpec: _jailSpec,
-    profile_materialization_receipt: _materialization,
-    // Runtime attachments are process-ephemeral platform endpoints. A
-    // dispatcher that restarts re-issues the same job from a new port, and
-    // that reconnect must re-attach to the in-flight run, not conflict.
-    runtime_attachments: _runtimeAttachments,
-    protectedModelCredential,
-    ...executionRequest
-  } = req
-  // The request originated as JSON, but object spreads can reintroduce
-  // optional `undefined` properties. A JSON round trip restores exact wire
-  // semantics before RFC 8785 canonicalization (undefined object fields are
-  // absent; array values retain their JSON form).
-  const normalized = JSON.parse(JSON.stringify({
-    schema: 'cli-bridge.durable-run-request.v1',
-    backend,
-    request: executionRequest,
-    ...(protectedModelCredential
-      ? {
-          protectedModelCredentialDigest: protectedModelCredential.digest,
-          protectedModelBaseUrlDigest: protectedModelCredential.baseUrlDigest,
-        }
-      : {}),
-  })) as Parameters<typeof canonicalCandidateDigest>[0]
-  return canonicalCandidateDigest(normalized)
-}
+/** Bind a run id to execution semantics, not response representation — see run-identity.ts. */
 
-function protectedCredentialDigest(token: string): `sha256:${string}` {
-  return `sha256:${createHash('sha256').update(token).digest('hex')}`
-}
-
-function canonicalProtectedModelBaseUrl(value: string): string | undefined {
-  let target: URL
-  try {
-    target = new URL(value)
-  } catch {
-    return undefined
-  }
-  if (
-    target.protocol !== 'https:'
-    || target.username
-    || target.password
-    || target.search
-    || target.hash
-  ) {
-    return undefined
-  }
-  return target.toString().replace(/\/$/u, '')
-}
-
-function exactSessionProfileBinding(
-  req: ChatRequest,
-  session: SessionRecord | null,
-): SessionProfileBinding | null {
-  const profile = resolveAgentProfile(req, session)
-  if (!profile) return null
-  const parts = req.model.split('/')
-  const provider = parts.length >= 3 && parts[1]
-    ? parts[1]
-    : profile.model?.provider ?? null
-  return {
-    schema: 'cli-bridge.session-agent-profile.v1',
-    effectiveProfileDigest: canonicalAgentProfileDigest(profile),
-    provider,
-    model: req.model,
-    requestedReasoningEffort: resolveRequestedReasoningEffort(req, session),
-  }
-}
 
 /**
  * Refuse a session presented under a binding that is not the one it holds.
@@ -1696,36 +1654,21 @@ function replayCursorError(c: Context, error: RunReplayCursorError): Response {
 }
 
 /**
- * Parse the `X-Mcp-Config` request header. Accepts the canonical
- * `{ mcpServers: { … } }` shape; invalid JSON is silently dropped
- * rather than 400-ing the whole request so callers can opportunistically
- * set the header without it becoming a brittle hard dep.
+ * The tool controls a request asks for, before any harness starts: the text-only `tool_choice: "none"` check a backend enforces,
+ * then caller-executed tools (a resumed turn's response, a refusal, or a grant for a new turn).
  */
-function parseMcpHeader(value: string | undefined): ChatRequest['mcp'] | undefined {
-  if (!value) return undefined
-  try {
-    const parsed = JSON.parse(value) as unknown
-    if (parsed && typeof parsed === 'object') return parsed as ChatRequest['mcp']
-  } catch {
-    // ignore — malformed header is best-effort
+async function admitToolControls(
+  c: Context, req: ChatRequest, backend: Pick<Backend, 'textOnlyToolChoice'>, persistedSession: SessionRecord | null,
+  deps: { callerTools?: CallerTools; runs: RunRegistry }, tools: Parameters<typeof admitCallerTools>[3],
+): Promise<Response | CallerToolsGrant | undefined> {
+  if (req.toolChoice === 'none' && typeof backend.textOnlyToolChoice === 'function') {
+    try {
+      backend.textOnlyToolChoice(req, persistedSession)
+    } catch (error) {
+      return errorResponse(c, error)
+    }
   }
-  return undefined
-}
-
-/**
- * Merge MCP inputs from the header and the body, with body winning on
- * per-server name collisions. Either side can be undefined.
- */
-function mergeMcpInputs(
-  fromHeader: ChatRequest['mcp'] | undefined,
-  fromBody: ChatRequest['mcp'] | undefined,
-): ChatRequest['mcp'] | undefined {
-  if (!fromHeader && !fromBody) return undefined
-  const headerServers = (fromHeader?.mcpServers ?? {}) as Record<string, unknown>
-  const bodyServers = (fromBody?.mcpServers ?? {}) as Record<string, unknown>
-  const merged = { ...headerServers, ...bodyServers }
-  if (Object.keys(merged).length === 0) return undefined
-  return { mcpServers: merged } as ChatRequest['mcp']
+  return admitCallerTools(c, deps.callerTools, req, tools, deps.runs)
 }
 
 function normalizeResponseFormat(format: { type: 'text' | 'json_object' | 'json_schema' }): ChatRequest['responseFormat'] {
@@ -1742,6 +1685,7 @@ function errorResponse(c: Context, err: unknown): Response {
     )
   }
   if (err instanceof SessionIdentityConflictError) return sessionIdentityConflict(c, err)
+  if (err instanceof ContextTransferSessionPendingError) return c.json({ error: { message: err.message, type: err.code } }, 409)
   if (err instanceof SessionProfileBindingConflictError) return sessionProfileBindingConflict(c, err)
   if (err instanceof ExecutorSaturatedError) return executorSaturated(c, err)
   if (err instanceof RunReplayCursorError) return replayCursorError(c, err)
@@ -1760,18 +1704,18 @@ function errorResponse(c: Context, err: unknown): Response {
   if (err instanceof ExecutorConfigurationError) {
     return c.json({ error: { message: err.message, type: err.code } }, 501)
   }
-  // A failure the backend YIELDED as a terminal error delta rather than throwing.
-  // It reaches here through `run.failure()`, and it is an upstream fault by
-  // construction — the CLI ran and ended badly — so 502, or 504 when the reason
-  // is a timeout. Falling through to the generic 500 below would have relabelled
-  // every upstream fault as a bridge fault.
+  // Preserve a verified native provider status. Other upstream faults use the bridge fallback.
   if (err instanceof BackendReportedFailureError) {
     return c.json(
-      { error: { message: err.message, type: err.code, ...providerDispatchMetadata(err) } },
-      err.code === 'timeout' ? 504 : 502,
+      { error: describeRunFailure(err) },
+      (err.nativeProvider?.status ?? (err.code === 'timeout' ? 504 : 502)) as ContentfulStatusCode,
     )
   }
   if (err instanceof BackendError) {
+    if (err.code === 'subscription_required') {
+      const error = describeRunFailure(err)
+      return c.json({ error }, error.status === 403 ? 403 : 500)
+    }
     if (err.code === 'parse_error') {
       return c.json(
         { error: { message: err.message, type: err.code, ...providerDispatchMetadata(err) } },
@@ -1877,27 +1821,11 @@ function admissionErrorResponse(c: Context, err: unknown): Response {
   }, 503)
 }
 
-function shouldApplyHostAdmission(backendName: string, req: ChatRequest): boolean {
-  if (req.execution?.kind === 'sandbox') return false
-  return backendName !== 'sandbox' && backendName !== 'passthrough'
-}
-
-/**
- * Map a host harness name (the `Backend.name` field — `claude`,
- * `kimi-code`, `gemini`, `codex`, `opencode`, `amp`, `factory`, `forge`) to the
- * matching in-container backend type the sandbox SDK accepts. The two
- * sets are mostly 1:1; the only divergence today is `factory` (host)
- * vs `factory-droids` (sandbox), which mirrors the upstream package
- * naming conventions.
- *
- * Unknown harnesses fall through as-is — sandbox-api will 400 if it
- * doesn't recognise the type, which is the right loud failure.
- */
+/** Map a registered host harness to its sandbox execution name. */
 function harnessToSandboxBackendType(harnessName: string): string {
   switch (harnessName) {
     case 'claude': return 'claude-code'
     case 'claudish': return 'claude-code'
-    case 'factory': return 'factory-droids'
     default: return harnessName
   }
 }
