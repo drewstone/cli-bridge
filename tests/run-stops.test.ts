@@ -2,7 +2,8 @@
  * A run names its ending only after its processes were proven gone, and it never waits for ever for that proof.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
@@ -149,9 +150,18 @@ it.each([[true, 'emptied'], [undefined, 'stopped']] as const)('counts an empty c
   expect(await stops.settle()).toBe(expected)
 })
 
-describe.skipIf(!new LinuxBwrapJail().isAvailable())('a real run in a Bubblewrap jail', () => {
-  const hasCgroup = () => { try { createOwnedCgroup().remove(); return true } catch { return false } }
+function hasCgroup(): boolean {
+  try { createOwnedCgroup().remove(); return true } catch { return false }
+}
 
+it.skipIf(!hasCgroup())('removes an empty cgroup with the empty ones below it', () => {
+  const owned = createOwnedCgroup()
+  mkdirSync(`${owned.directory}/child/grandchild`, { recursive: true })
+  owned.remove()
+  expect(existsSync(owned.directory)).toBe(false)
+})
+
+describe.skipIf(!new LinuxBwrapJail().isAvailable())('a real run in a Bubblewrap jail', () => {
   it.each([['write-jail', false], ['fs-jail', true]] as const)('%s', async (_mode, readConfine) => {
     const projectDir = realpathSync(mkdtempSync(join(tmpdir(), 'run-stops-')))
     try {
@@ -184,6 +194,28 @@ describe.skipIf(process.platform !== 'linux')('what the Bubblewrap jail says abo
       await wrap.cleanup?.()
       expect(wrap.hostSocketsClosed).toBe(expected)
     } finally { rmSync(projectDir, { recursive: true, force: true }) }
+  })
+
+  it.each([['the socket itself', true], ['the directory it lies in', false]] as const)('fs-jail with a bound socket, granted by %s', async (_what, itself) => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'run-stops-')))
+    const projectDir = join(base, 'project'), service = join(base, 'service'), socket = join(service, 's')
+    mkdirSync(projectDir); mkdirSync(service)
+    const server = createServer()
+    const closed = async () => {
+      const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'exit 0'], { root: join(projectDir, '.agent-home'), projectDir,
+        network: 'none', readConfine: true, extraReadablePaths: [itself ? socket : service] })
+      await wrap.cleanup?.()
+      return wrap.hostSocketsClosed
+    }
+    try {
+      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve) })
+      expect(await closed()).toBeUndefined()
+      await new Promise((resolve) => server.close(resolve))
+      expect(await closed()).toBe(true)
+    } finally {
+      server.close()
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })
 

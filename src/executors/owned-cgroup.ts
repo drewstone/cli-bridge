@@ -7,7 +7,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 
 export interface OwnedCgroup {
@@ -59,12 +59,20 @@ export function createOwnedCgroup(): OwnedCgroup {
       return scopePopulated(directory)
     },
     remove(): void {
-      try {
-        rmdirSync(directory)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
+      removeEmpty(directory)
     },
+  }
+}
+
+/** Remove an empty cgroup and the empty ones below it, deepest first: the kernel refuses one that still has children. */
+function removeEmpty(directory: string): void {
+  try {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) removeEmpty(`${directory}/${entry.name}`)
+    }
+    rmdirSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 }
 

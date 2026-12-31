@@ -54,7 +54,9 @@ export interface NativeCaptureInput {
   /**
    * Every process above ran in a cgroup of its own, in a jail that closes off the host's services, and the kernel
    * reported each cgroup empty before this copy was made. Absent when one of these was not so, which does not say
-   * that something still runs.
+   * that something still runs. It does not cover a service whose socket lies in a granted directory, or one the
+   * Bridge itself connects to the jail. Bound sockets are read once, when the command is wrapped, and only for
+   * this network namespace.
    */
   treeGone?: true
   journal?: NativeJournalCursor

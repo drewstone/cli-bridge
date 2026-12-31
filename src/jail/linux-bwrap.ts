@@ -1,12 +1,13 @@
 /** Linux namespace jail. The shared path policy owns filesystem grants. */
 import { spawnSync } from 'node:child_process'
 import { statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { subreaperHelper } from '../executors/subreaper.js'
 import { hookMounts } from './linux-hook-mounts.js'
 import { prepareEgress } from './egress.js'
 import { prepareLinuxPaths, whichPath, type LinuxPathRule } from './linux-paths.js'
-import { isWithin, OFFLINE_SHELL, type JailBackend, type JailSpec, type JailWrap } from './types.js'
+import { canonicalizeJailPath, isWithin, OFFLINE_SHELL, type JailBackend, type JailSpec, type JailWrap } from './types.js'
 export { toolchainReadPaths, isSafeReadPath } from './linux-paths.js'
 const BWRAP_BIN = 'bwrap'
 
@@ -45,22 +46,36 @@ export class LinuxBwrapJail implements JailBackend {
       for (const [key, value] of Object.entries({ ...egress.env, ...policy.env })) argv.push('--setenv', key, value)
       argv.push('--chdir', spec.projectDir, '--die-with-parent', ...egress.prefix, bin, ...args)
       const activeEgress = egress
+      const hostSocketsClosed = spec.readConfine && !await holdsHostSocket(policy.paths)
       // --unshare-pid makes bwrap the reaper of the command, which runs as PID 2 and
       // reaches the Bridge only as bwrap's exit status: 134 for a SIGABRT death.
       return { bin: BWRAP_BIN, args: argv, effectiveHome: policy.root, effectiveNativeStore: policy.effectiveNativeStore,
         exitStatusCarriesSignal: true,
-        ...(spec.readConfine && !policy.paths.some(showsHostSockets) && { hostSocketsClosed: true as const }),
+        ...(hostSocketsClosed && { hostSocketsClosed: true as const }),
         cleanup: async () => { try { await activeEgress.cleanup() } finally { await policy.cleanup() } } }
     } catch (error) { try { await egress?.cleanup() } finally { await policy.cleanup() }; throw error }
   }
 }
 
-/** Whether a granted path is a socket itself or shows the directory where the host's services keep theirs, as far as this can tell. */
-function showsHostSockets({ source }: LinuxPathRule): boolean {
+/**
+ * Whether a granted path is a socket, overlaps /run, or holds a bound socket. What can't be read or placed counts
+ * as yes.
+ */
+async function holdsHostSocket(paths: readonly LinuxPathRule[]): Promise<boolean> {
   try {
-    const found = statSync(source, { throwIfNoEntry: false })
-    if (!found || found.isFile()) return false
-    return found.isSocket() || isWithin('/run', source) || isWithin(source, '/run')
+    const granted = paths.flatMap(({ source }) => {
+      const found = statSync(source, { throwIfNoEntry: false })
+      return !found || found.isFile() ? [] : [{ path: canonicalizeJailPath(source), socket: found.isSocket() }]
+    })
+    if (granted.some(({ path, socket }) => socket || isWithin('/run', path) || isWithin(path, '/run'))) return true
+    // The name follows seven columns. An abstract one starts with @ and has no place in the filesystem.
+    const bound = new Set<string>()
+    for (const row of (await readFile('/proc/net/unix', 'utf8')).split('\n').slice(1)) {
+      const name = /^(?:\S+ +){7}([^@].*)$/u.exec(row)?.[1]
+      if (name) bound.add(name)
+    }
+    const within = (name: string) => granted.some(({ path }) => name.startsWith(`${path}/`))
+    return [...bound].some((name) => !name.startsWith('/') || within(name) || within(canonicalizeJailPath(name)))
   } catch {
     return true
   }
