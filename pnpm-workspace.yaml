@@ -19,9 +19,13 @@ minimumReleaseAgeExclude:
   - 'vitest@5.0.5'
   - 'zod@4.6.7'
 
-# Dependencies allowed to run install scripts. esbuild (under tsx, a development dependency) needs its platform binary.
+# Which dependencies run their install scripts; `pnpm install` fails on one not named here. esbuild (under tsx, a
+# development dependency) needs its platform binary. The other two come with Pi (tests/runtime-consumer) and need none:
+# their scripts print a line at most.
 allowBuilds:
   esbuild: true
+  '@google/genai': false
+  protobufjs: false
 
 overrides:
   '@tangle-network/agent-interface': 5.10.56
