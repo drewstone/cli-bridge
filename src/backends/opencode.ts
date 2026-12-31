@@ -48,6 +48,7 @@ import { homedir, tmpdir } from 'node:os'
 import { flattenMessages, toolResult } from './content.js'
 import { scopedHostExecutorSnapshot, scopedHostSpawner } from '../executors/scoped-host.js'
 import { outsideRunCapture } from '../executors/raw-capture.js'
+import { currentRunStops } from '../executors/run-stops.js'
 import { hostExecutorSnapshot } from '../executors/host.js'
 import { ExecutorSaturatedError, resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForHarnessExit } from './process-lines.js'
@@ -735,6 +736,12 @@ export class OpencodeBackend implements NativeSessionBackend {
    * cannot take a slot or open a session.
    */
   private async readyStandby(standby: OpencodeStandbySession, req: ChatRequest, signal: AbortSignal): Promise<boolean> {
+    // The server was started as no run's process. From here on it is this turn's.
+    currentRunStops()?.add(async () => {
+      await standby.close()
+      if (standby.leftBehind()) throw new Error('something the opencode server started may still run')
+      return 'stopped'
+    })
     try {
       await standby.executorSlot?.resume(req.acquireDeadlineMs, signal)
     } catch (error) {

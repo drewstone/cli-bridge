@@ -77,11 +77,13 @@ function parentCgroupDirectory(): string {
   return relative === '/' ? '/sys/fs/cgroup' : `/sys/fs/cgroup${relative}`
 }
 
-function scopePopulated(directory: string): boolean {
+/** Whether a cgroup still holds a task. A removed one holds none; any other failed read is no answer and throws. */
+export function scopePopulated(directory: string): boolean {
   try {
     return /^populated 1$/mu.test(readFileSync(`${directory}/cgroup.events`, 'utf8'))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    // ENODEV: it was removed between the open and the read.
+    if (['ENOENT', 'ENODEV'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
     throw error
   }
 }

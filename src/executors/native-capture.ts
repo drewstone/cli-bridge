@@ -51,6 +51,12 @@ export interface NativeCaptureInput {
   nativeSessionIds: readonly string[]
   processIds: readonly string[]
   processes: readonly NativeProcessTerminal[] | readonly [LiveNativeProcess]
+  /**
+   * Every process above ran in a cgroup of its own, and the kernel reported each of them empty before this copy was
+   * made: no tool the agent started runs any more, also none that left its process group. Absent when that was not
+   * proven, which does not say that something still runs.
+   */
+  treeGone?: true
   journal?: NativeJournalCursor
   /** The last message observed on this turn's native stream. */
   messageId?: string
@@ -209,6 +215,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
       bridge: { schema: 'cli-bridge.native-capture.v1', runId: snapshot.id, requestDigest: snapshot.requestDigest, sessionId: snapshot.sessionId,
         executionId: snapshot.executionId, provider: snapshot.provider, environmentId: snapshot.environmentId,
         profileDigest: input.profileDigest, cwd, nativeStore: store, processIds: input.processIds, processes: input.processes,
+        ...(input.treeGone === true && !live && { treeGone: true }),
         ...(input.messageId && { messageId: input.messageId }),
         ...(input.journal && { journal: { offset: previous?.byteLength ?? 0, prefixSha256: previous?.sha256 ?? digest(Buffer.alloc(0)) } }),
         familyVerified, files: provenance,

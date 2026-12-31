@@ -609,7 +609,9 @@ A bridge restart loses the in-memory registry; `404` after a restart means the o
 
 `GET /v1/runs/:id?wait_ms=N` returns the current snapshot and can wait up to 30 seconds for terminal state.
 The `state` field is `running` while a reader is attached, `detached` while the job continues without readers, `cancelling` after explicit cancellation but before process exit, and `terminal` only after the backend iterator exits.
-The separate `status` field records the outcome as `running`, `done`, `error`, or `cancelled`.
+The separate `status` field records the outcome as `running`, `done`, `error`, `cancelled`, or `unknown`.
+A run ends as `unknown`, however its turn went, when the bridge could not prove that the processes it started for it are gone.
+That is a final answer: a caller that waits for the end gets it, and must not start work that a surviving agent could disturb.
 
 `GET /v1/runs/:id/events` opens a replay-only SSE reader without repeating the original dispatch request.
 Send `Last-Event-ID` or `X-Last-Event-Id` to resume strictly after one retained event.
@@ -1615,7 +1617,11 @@ come from `@tangle-network/harness-sessions`.
 Native copies are written only to `BRIDGE_RAW_CAPTURE_DIR`, beside the process
 frames; without it a run reports `native-capture-not-configured`. The Bridge
 applies no retention to that directory: its operator owns the byte and age
-bound. A capture that commits no manifest removes the payloads it wrote. macOS descriptor-relative capture and Pi's retained native-session
+bound. A capture that commits no manifest removes the payloads it wrote.
+`bridge.treeGone: true` in a manifest says that every process of the run had a
+cgroup of its own and that the kernel reported each one empty before the copy
+was made. It is left out when that was not proven: the stop failed, or the host
+gave the run no cgroup. macOS descriptor-relative capture and Pi's retained native-session
 API jobs are unsupported by this producer. The filesystem jail's network policy
 also applies to local MCP/Hub URLs; an unjailed authentication test does not prove
 their reachability from a jailed native process.

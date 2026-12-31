@@ -1315,7 +1315,7 @@ async function respondFromRun(
           // run the CALLER cancelled. That is not a server fault, so it must not
           // wear a 5xx — but it must not wear a 200 with an empty message
           // either, which is what a benchmark harness would score 0.000.
-          return c.json({ error: body.error }, run.snapshot().status === 'cancelled' ? 409 : 500)
+          return c.json({ error: body.error }, run.isCancelling() ? 409 : 500)
         }
       }
       return c.json(body)

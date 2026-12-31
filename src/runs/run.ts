@@ -10,6 +10,7 @@
 
 import type { ChatDelta, NativeSession, ProfileMaterializationReceipt } from '../backends/types.js'
 import type { RuntimeEventEnvelope } from '@tangle-network/agent-interface'
+import { RunStops } from '../executors/run-stops.js'
 import { CanonicalRunStream } from './canonical-stream.js'
 import { DeltaRunStream } from './delta-stream.js'
 import { RunInteractionCancelledError, RunLifetimeExceededError } from './errors.js'
@@ -44,6 +45,8 @@ export class Run {
   private readonly deltas: DeltaRunStream
   private readonly native: NativeRunControl
   private readonly interactions = new RunInteractionLedger()
+  /** The processes the executors started for this run's source. */
+  private readonly stops = new RunStops()
   private lifetimeTimer: ReturnType<typeof setTimeout> | null = null
 
   /** Aborts the owned backend job. A socket signal never reaches this controller. */
@@ -310,7 +313,7 @@ export class Run {
     options: { terminalReceipt?: () => ProfileMaterializationReceipt | undefined; requireFinalOutput?: boolean } = {},
   ): Promise<void> {
     if (this.settled) return this.settled
-    this.settled = this.deltas.pump(source, options)
+    this.settled = this.deltas.pump(this.stops.own(source), options)
     return this.settled
   }
 
@@ -450,7 +453,7 @@ export class Run {
       if (!this.isTerminal()) {
         if (this.cancelRequestedAt === null) this.cancelRequestedAt = Date.now()
         this.ac.abort()
-        this.status = this.canonical.durabilityUnknown() ? 'unknown' : 'cancelled'
+        this.status = this.canonical.durabilityUnknown() || !this.stops.proven ? 'unknown' : 'cancelled'
         this.endedAt = Date.now()
       }
       this.disposed = true
@@ -475,10 +478,14 @@ export class Run {
   private async commitTerminal(status: Exclude<RunStatus, 'running'>): Promise<void> {
     this.log.seal()
     await this.log.flush()
-    // `cancelled` says that nothing of the run is left, and a caller may start its next work on that word. When the
-    // runner could not be proven gone, the run's end is unknown.
-    const gone = status !== 'cancelled' || !this.nativeCancellationRequest
+    // Every ending says that nothing of the run is left, and a caller may start its next work on that word. When the
+    // runner could not be proven gone, the run's end is unknown. A retained runner outlives its turn, so only
+    // `cancelled` speaks for it.
+    const released = status !== 'cancelled' || !this.nativeCancellationRequest
       || await this.nativeCancellationRequest.then(() => true, () => false)
+    const stopped = await this.stops.settle() !== 'unconfirmed'
+    if (!stopped) console.error(`[cli-bridge] run ${this.id} ended as ${status}, but a process it started could not be proven gone`)
+    const gone = released && stopped
     if (this.isTerminal() || this.disposed) return
     try {
       this.cancelOutstandingInteractions(status === 'cancelled' ? 'run cancelled' : 'run ended')

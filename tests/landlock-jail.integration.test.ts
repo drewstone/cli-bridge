@@ -9,6 +9,8 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { hostSpawner } from '../src/executors/host.js'
+import { withRawProcessCapture, type TerminalNativeCapture } from '../src/executors/raw-capture.js'
+import { RunRegistry } from '../src/runs/registry.js'
 import { LinuxLandlockJail, selectJailBackend } from '../src/jail/index.js'
 import { configuredJailBackend, JAIL_HOST_EGRESS_ENV, JAIL_OUTER_PROXY_ENV } from '../src/config.js'
 import { resolveJailSpec } from '../src/jail/resolve-spec.js'
@@ -109,6 +111,50 @@ describe.skipIf(!enabled)(`Landlock real spawn (ABI ${probe.stdout.trim() || 'un
     const leaf = `const fs=require('node:fs'),a=require('node:assert/strict');a.throws(()=>fs.readFileSync(${JSON.stringify(outside)}),{code:'EACCES'});console.log('inherited')`
     const child = `const p=require('node:child_process').spawnSync(process.execPath,['-e',${JSON.stringify(leaf)}],{encoding:'utf8'});require('node:assert/strict').equal(p.status,0,p.stderr);process.stdout.write(p.stdout)`
     await discriminate('c', `const cp=require('node:child_process'),a=require('node:assert/strict');for(const code of [${JSON.stringify(leaf)},${JSON.stringify(child)}]){const p=cp.spawnSync(process.execPath,['-e',code],{encoding:'utf8'});a.equal(p.status,0,p.stderr);a.match(p.stdout,/inherited/);}`)
+  })
+
+  // Landlock makes no process namespace, so a tool that leaves the process group outlives its command unless a cgroup
+  // or the Bridge's own parent process finds it.
+  it('says that nothing is left of a run with a detached tool only when its cgroup was emptied', async () => {
+    const pidFile = join(workspace, 'detached.pid'), seen = join(workspace, 'detached.seen')
+    const command = `const fs=require('node:fs');
+      const tool=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},120000)'],{detached:true,stdio:'ignore'});
+      tool.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(tool.pid));
+      const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(seen)}))clearInterval(wait)},20)`
+    const runs = new RunRegistry()
+    const { run } = runs.claim('landlock-detached-tool', 'digest')
+    let captured: Parameters<TerminalNativeCapture>[0] | undefined
+    let tool = 0
+    async function* turn() {
+      const spawned = await hostSpawner(process.execPath, ['-e', command], { cwd: workspace, jail: spec(), env: { PATH: process.env.PATH } })
+      try {
+        const ended = output(spawned.child)
+        yield { content: 'started' }
+        const result = await ended
+        expect(result.code, result.stderr).toBe(0)
+        yield { finish_reason: 'stop' as const }
+      } finally { await spawned.terminate?.(); spawned.release() }
+    }
+    try {
+      const job = run.pump(withRawProcessCapture(turn(), run.snapshot(), 'landlock', workspace, { values: [] }, async (input) => { captured = input }, null))
+      for (let waited = 0; !tool && waited < 10_000; waited += 20) {
+        tool = Number(await readFile(pidFile, 'utf8').catch(() => '0'))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(tool).toBeGreaterThan(0)
+      const contained = (await readFile(`/proc/${tool}/cgroup`, 'utf8')).includes('/cli-bridge-')
+      await writeFile(seen, '')
+      await job
+      expect(run.snapshot().status).toBe('done')
+      const state = await readFile(`/proc/${tool}/stat`, 'utf8').then((stat) => stat.slice(stat.lastIndexOf(')') + 2)[0], () => undefined)
+      expect(['Z', 'X', undefined]).toContain(state)
+      expect(captured?.processes).toHaveLength(1)
+      expect(captured?.treeGone).toBe(contained ? true : undefined)
+      console.log(`detached tool under Landlock: ${contained ? 'cgroup emptied, treeGone' : 'no cgroup on this host, treeGone left out'}`)
+    } finally {
+      if (tool) try { process.kill(tool, 'SIGKILL') } catch { /* gone, as it should be */ }
+      runs.clear()
+    }
   })
 
   it('d: relay TCP port works, another loopback TCP port and all TCP binds fail', async () => {
