@@ -165,6 +165,7 @@ it('settles a json_object run on the last JSON of its final message, and never s
     ['{}', {}],
     [`${json(draft)}\nCorrected:\n{}`, refused],
     [`${json(draft)}\nCorrected:\n${fence('js', '{}')}\nDone.`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '[{"approved":true}]')}\nDone.`, refused],
     [`${json(draft)}\n> \`\`\`js\n> {"approved":true}\n> \`\`\`\nDone.`, refused],
     [`${json(draft)}\nUse \`\`\`foo\`\`\`, then\nCorrected:\n{"approved":true}\n${fence('sh', 'ls')}`, refused],
     // The last member of a list that was cut off is a fragment, not the answer.
