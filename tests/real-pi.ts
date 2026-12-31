@@ -40,6 +40,7 @@ const BOX_ENV: Record<string, string> = {
   CLI_BRIDGE_PI_BOX: '1', HOME: '/tmp/home', TMPDIR: '/tmp', LANG: 'C.UTF-8', NO_COLOR: '1', PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
   PI_OFFLINE: '1', PI_TELEMETRY: '0', // no catalog refresh, version check, download or install report is even tried
   CLI_BRIDGE_REQUIRE_REAL_PI: '1', CLI_BRIDGE_REQUIRE_LANDLOCK: '1', // a missing jail fails too
+  XDG_DATA_HOME: '/tmp/vitest', // Vitest keeps a token of its own there, or else in the home
 }
 /** The variables a process of the box started with. The first is bwrap itself, the second Vitest: a worker's own list has Vitest's additions. */
 const startedWith = (pid: number) => readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(Boolean).map((line) => line.split('=')[0]!)
@@ -57,6 +58,7 @@ if (piRuns) {
     ...(process.env.PATH ?? '').split(delimiter).flatMap((dir) => ['pi', 'prime-agent'].map((name) => join(dir, name))).filter(existsSync),
   ]
   if (wrong.length) throw new Error(`Pi does not start: its box has ${wrong.join(', ')}.`)
+  delete process.env.XDG_DATA_HOME // for Vitest alone: no test and no agent program gets it
 }
 
 // Where Vitest and Vite write. All else in node_modules is read-only: its files are links into the machine's package store.
