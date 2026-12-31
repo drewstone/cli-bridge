@@ -161,6 +161,15 @@ it('settles a json_object run on the last JSON of its final message, and never s
     [`Draft:\n${json(draft)}\nFinal:\n${fence('', '{"approved":true}')}`, { approved: true }],
     [`${json(answer)}\nIt printed:\n${fence('', '42')}`, answer],
     [`${json(answer)}\nThe cause:\n${fence('ts', 'if (x)\n{\n  y({ "a": 1 })\n}')}\n{file} is a placeholder.`, answer],
+    // An empty object competes too, and a sentence with inline backticks opens no fence that could hide an object.
+    ['{}', {}],
+    [`${json(draft)}\nCorrected:\n{}`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '{}')}\nDone.`, refused],
+    [`${json(draft)}\n> \`\`\`js\n> {"approved":true}\n> \`\`\`\nDone.`, refused],
+    [`${json(draft)}\nUse \`\`\`foo\`\`\`, then\nCorrected:\n{"approved":true}\n${fence('sh', 'ls')}`, refused],
+    // The last member of a list that was cut off is a fragment, not the answer.
+    ['Result:\n{"checks":[\n{"approved":true}', refused],
+    ['{"checks":[\n{"id":1},\n{"approved":true}', refused],
     // A chat answer keeps its own, narrower rule: only whole JSON or a json fence is a result.
     [`${fence('ts', 'print(x)')}\nThis prints:\n{"x":1}`, refused, true],
     ['Wrap it in ```json fences. Example:\n{"x":1}', refused, true],
