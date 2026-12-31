@@ -52,9 +52,9 @@ export interface NativeCaptureInput {
   processIds: readonly string[]
   processes: readonly NativeProcessTerminal[] | readonly [LiveNativeProcess]
   /**
-   * Every process above ran in a cgroup of its own, and the kernel reported each of them empty before this copy was
-   * made: no tool the agent started runs any more, also none that left its process group. Absent when that was not
-   * proven, which does not say that something still runs.
+   * Every process above ran in a cgroup of its own, in a jail that closes off the host's services, and the kernel
+   * reported each cgroup empty before this copy was made. Absent when one of these was not so, which does not say
+   * that something still runs.
    */
   treeGone?: true
   journal?: NativeJournalCursor

@@ -2,11 +2,16 @@
  * A run names its ending only after its processes were proven gone, and it never waits for ever for that proof.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Hono } from 'hono'
 import type { ChatDelta } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
+import { createOwnedCgroup } from '../src/executors/owned-cgroup.js'
 import { spawnCaptured, withRawProcessCapture, type TerminalNativeCapture } from '../src/executors/raw-capture.js'
-import { currentRunStops, type ProvenStop } from '../src/executors/run-stops.js'
+import { currentRunStops, recordRunStop, RunStops, type ProvenStop } from '../src/executors/run-stops.js'
+import { LinuxBwrapJail } from '../src/jail/index.js'
 import { mountRuns } from '../src/routes/runs.js'
 import { RunRegistry } from '../src/runs/registry.js'
 
@@ -98,7 +103,9 @@ describe('what the capture says about the process tree', () => {
     try {
       await run.pump(withRawProcessCapture(source(), run.snapshot(), 'any-harness', undefined, { values: [] }, async (input) => { seen = input }, null))
     } finally { for (const child of children) child.kill('SIGKILL') }
-    return { seen: seen!, status: run.snapshot().status }
+    const answer: ChatDelta[] = []
+    for await (const { delta } of run.attach()) answer.push(delta)
+    return { seen: seen!, status: run.snapshot().status, answer, failure: run.failure() }
   }
 
   it('says that nothing is left when every process had a cgroup that was emptied', async () => {
@@ -121,11 +128,62 @@ describe('what the capture says about the process tree', () => {
   })
 
   it('still ends when a process can not be stopped and never closes its output', async () => {
-    const { seen, status } = await capture([failed], 'setTimeout(()=>{},60000)')
+    const { seen, status, answer, failure } = await capture([failed], 'setTimeout(()=>{},60000)')
     expect(status).toBe('unknown')
+    // The turn had finished, and its answer stays a finished answer.
+    expect(answer.at(-1)).toMatchObject({ finish_reason: 'stop' })
+    expect(failure).toBeUndefined()
     expect(seen.processIds).toHaveLength(1)
     expect(seen.processes).toHaveLength(0)
     expect(seen).not.toHaveProperty('treeGone')
+  })
+})
+
+it.each([[true, 'emptied'], [undefined, 'stopped']] as const)('counts an empty cgroup only with the jail for it (%s)', async (hostSocketsClosed, expected) => {
+  const stops = new RunStops()
+  const child = { pid: undefined, exitCode: null, signalCode: null } as never
+  for await (const _ of stops.own((async function* () {
+    recordRunStop(child, { hostSocketsClosed }, emptied)
+    yield 'started'
+  })())) { /* read it */ }
+  expect(await stops.settle()).toBe(expected)
+})
+
+describe.skipIf(!new LinuxBwrapJail().isAvailable())('a real run in a Bubblewrap jail', () => {
+  const hasCgroup = () => { try { createOwnedCgroup().remove(); return true } catch { return false } }
+
+  it.each([['write-jail', false], ['fs-jail', true]] as const)('%s', async (_mode, readConfine) => {
+    const projectDir = realpathSync(mkdtempSync(join(tmpdir(), 'run-stops-')))
+    try {
+      const { run } = claim()
+      let seen: Parameters<TerminalNativeCapture>[0] | undefined
+      async function* source(): AsyncIterable<ChatDelta> {
+        const spawned = await hostSpawner('/bin/sh', ['-c', 'exit 0'], { cwd: projectDir, env: { PATH: process.env.PATH },
+          jail: { root: join(projectDir, '.agent-home'), projectDir, readConfine, network: 'none', backend: 'bwrap' } })
+        try { yield { content: 'the answer' } } finally { await spawned.terminate?.(); spawned.release() }
+      }
+      await run.pump(withRawProcessCapture(source(), run.snapshot(), 'any-harness', projectDir, { values: [] }, async (input) => { seen = input }, null))
+      expect(run.snapshot().status).toBe('done')
+      expect(seen!.processes).toHaveLength(1)
+      expect(seen!.treeGone).toBe(readConfine && hasCgroup() ? true : undefined)
+    } finally { rmSync(projectDir, { recursive: true, force: true }) }
+  })
+})
+
+describe.skipIf(process.platform !== 'linux')('what the Bubblewrap jail says about itself', () => {
+  it.each([
+    ['fs-jail', { readConfine: true }, true],
+    ['write-jail', {}, undefined],
+    ['fs-jail with /run granted', { readConfine: true, extraReadablePaths: ['/run'] }, undefined],
+  ] as const)('%s', async (_mode, extra, expected) => {
+    const projectDir = realpathSync(mkdtempSync(join(tmpdir(), 'run-stops-')))
+    try {
+      const { extraReadablePaths, ...rest } = { extraReadablePaths: [] as readonly string[], ...extra }
+      const wrap = await new LinuxBwrapJail().wrap('/bin/sh', ['-c', 'exit 0'],
+        { root: join(projectDir, '.agent-home'), projectDir, network: 'none', ...rest, extraReadablePaths: [...extraReadablePaths] })
+      await wrap.cleanup?.()
+      expect(wrap.hostSocketsClosed).toBe(expected)
+    } finally { rmSync(projectDir, { recursive: true, force: true }) }
   })
 })
 

@@ -1,11 +1,12 @@
 /** Linux namespace jail. The shared path policy owns filesystem grants. */
 import { spawnSync } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { subreaperHelper } from '../executors/subreaper.js'
 import { hookMounts } from './linux-hook-mounts.js'
 import { prepareEgress } from './egress.js'
-import { prepareLinuxPaths, whichPath } from './linux-paths.js'
-import { OFFLINE_SHELL, type JailBackend, type JailSpec, type JailWrap } from './types.js'
+import { prepareLinuxPaths, whichPath, type LinuxPathRule } from './linux-paths.js'
+import { isWithin, OFFLINE_SHELL, type JailBackend, type JailSpec, type JailWrap } from './types.js'
 export { toolchainReadPaths, isSafeReadPath } from './linux-paths.js'
 const BWRAP_BIN = 'bwrap'
 
@@ -48,8 +49,20 @@ export class LinuxBwrapJail implements JailBackend {
       // reaches the Bridge only as bwrap's exit status: 134 for a SIGABRT death.
       return { bin: BWRAP_BIN, args: argv, effectiveHome: policy.root, effectiveNativeStore: policy.effectiveNativeStore,
         exitStatusCarriesSignal: true,
+        ...(spec.readConfine && !policy.paths.some(showsHostSockets) && { hostSocketsClosed: true as const }),
         cleanup: async () => { try { await activeEgress.cleanup() } finally { await policy.cleanup() } } }
     } catch (error) { try { await egress?.cleanup() } finally { await policy.cleanup() }; throw error }
+  }
+}
+
+/** Whether a granted path is a socket itself or shows the directory where the host's services keep theirs, as far as this can tell. */
+function showsHostSockets({ source }: LinuxPathRule): boolean {
+  try {
+    const found = statSync(source, { throwIfNoEntry: false })
+    if (!found || found.isFile()) return false
+    return found.isSocket() || isWithin('/run', source) || isWithin(source, '/run')
+  } catch {
+    return true
   }
 }
 

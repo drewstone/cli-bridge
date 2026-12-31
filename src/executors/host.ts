@@ -317,8 +317,12 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       if (owned?.populated()) {
         throw new Error(`owned cgroup ${owned.name} still has tasks after termination (exit=${exit} signal=${signal})`)
       }
-      owned?.remove()
-      owned = undefined
+      if (owned) {
+        const emptied = owned
+        owned = undefined
+        // Nothing runs in it any more, so a directory that can't be removed yet is not a failed stop.
+        try { emptied.remove() } catch { retryCleanupUntilSuccessful(() => emptied.remove()) }
+      }
       if (pid !== undefined && process.platform === 'win32' && child?.exitCode === null && child?.signalCode === null) {
         throw new Error(`host process ${pid} termination is unconfirmed`)
       }
@@ -376,7 +380,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       detached: true,
     })
     let adopted = false
-    recordRunStop(child, opts.probe, async () => {
+    recordRunStop(child, { probe: opts.probe, hostSocketsClosed: jailed.hostSocketsClosed }, async () => {
       await terminate()
       if (parented?.leftBehind()) throw new Error(`something below ${child?.pid} may still run after its parent ended`)
       return adopted ? 'emptied' : 'stopped'

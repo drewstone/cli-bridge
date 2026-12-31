@@ -639,7 +639,7 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
     }
     return scopeStop
   }
-  recordRunStop(started, opts.probe, async () => {
+  recordRunStop(started, { probe: opts.probe, hostSocketsClosed: jailed.hostSocketsClosed }, async () => {
     await terminateScopedWorkload(started, unitName, stopScope)
     return await stopScope() && stoppedAfterExit ? 'emptied' : 'stopped'
   })

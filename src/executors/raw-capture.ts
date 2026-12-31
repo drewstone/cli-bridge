@@ -24,6 +24,8 @@ interface CaptureScope {
   workspace?: string
   pending: Array<{ child: ChildProcess; done: Promise<void>; sync?: () => void; terminal?: NativeProcessTerminal }>
   failures: Error[]
+  /** A process could not be stopped and still holds its output open. The run's ending says so; this is no failure of the answer. */
+  leftOpen?: true
   nativeSessionIds: Set<string>
   processIds: string[]
   protectedValues: readonly string[]
@@ -52,7 +54,7 @@ function commitRawManifest(scope: CaptureScope, evidence?: Record<string, unknow
     try {
       const bytes = Buffer.from(JSON.stringify({ ...scope.identity, backend: scope.backend,
         nativeSessionIds: [...scope.nativeSessionIds], processIds: scope.processIds,
-        processStreams: scope.failures.length ? 'incomplete' : 'captured', nativeStore: 'external', ...evidence,
+        processStreams: scope.failures.length || scope.leftOpen ? 'incomplete' : 'captured', nativeStore: 'external', ...evidence,
         ...(scope.protectedValues.length && { redaction: 'private-mcp-secrets' }),
       }) + '\n')
       for (let offset = 0; offset < bytes.length;) {
@@ -129,7 +131,10 @@ export function withRawProcessCapture<T>(source: AsyncIterable<T>, snapshot: Run
         const closed = Promise.all(scope.pending.map(({ done }) => done))
         // A process that could not be stopped may never close its output, and the run must still end.
         await (proof === 'unconfirmed' ? Promise.race([closed, delay(UNSTOPPED_OUTPUT_MS)]) : closed)
-        if (scope.pending.some(({ terminal }) => !terminal)) scope.failures.push(new Error('A process of this run could not be stopped, so its output is incomplete'))
+        if (scope.pending.some(({ terminal }) => !terminal)) {
+          scope.leftOpen = true
+          console.error(`[cli-bridge] run ${scope.identity.id}: a process could not be stopped, so its captured output is incomplete`)
+        }
         // Only when the executor proved it for every process this capture holds.
         const treeGone = proof === 'emptied' && stops?.size === scope.processIds.length
         try { await scope.terminal?.({ store: scope.nativeStoreConflict ? undefined : scope.nativeStore,

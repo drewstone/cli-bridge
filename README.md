@@ -1619,9 +1619,8 @@ frames; without it a run reports `native-capture-not-configured`. The Bridge
 applies no retention to that directory: its operator owns the byte and age
 bound. A capture that commits no manifest removes the payloads it wrote.
 `bridge.treeGone: true` in a manifest says that every process of the run had a
-cgroup of its own and that the kernel reported each one empty before the copy
-was made. It is left out when that was not proven: the stop failed, or the host
-gave the run no cgroup. macOS descriptor-relative capture and Pi's retained native-session
+cgroup of its own, that it ran under `fs-jail`, and that the kernel reported
+each cgroup empty before the copy was made. Otherwise it is left out. macOS descriptor-relative capture and Pi's retained native-session
 API jobs are unsupported by this producer. The filesystem jail's network policy
 also applies to local MCP/Hub URLs; an unjailed authentication test does not prove
 their reachability from a jailed native process.

@@ -13,9 +13,9 @@ import { waitForExitOrTimeout } from './process-tree.js'
 const PROBE_END_MS = 10_000
 
 /**
- * `emptied`: the kernel reported the cgroup that held the command and everything it started as empty.
- * `stopped`: the command and what the executor could still find of it are gone; a tool that left its process group
- * may not have been found.
+ * `emptied`: the command ran in a jail that closes off the host's services, and the kernel reported the cgroup that
+ * held it and everything it started as empty.
+ * `stopped`: the command and everything the executor holds for it are gone.
  */
 export type ProvenStop = 'emptied' | 'stopped'
 
@@ -79,12 +79,18 @@ export function currentRunStops(): RunStops | undefined {
 
 /**
  * Hand one process to the run it was started for. A probe may be shared by several runs and ends by its own limit, so
- * a run gives it time to end before it stops it.
+ * a run gives it time to end before it stops it. An empty cgroup counts as `emptied` only for a command whose jail
+ * says `hostSocketsClosed`.
  */
-export function recordRunStop(child: ChildProcess, probe: boolean | undefined, stop: () => Promise<ProvenStop>): void {
+export function recordRunStop(
+  child: ChildProcess,
+  { probe, hostSocketsClosed }: { probe?: true; hostSocketsClosed?: true },
+  stop: () => Promise<ProvenStop>,
+): void {
   current.getStore()?.add(async () => {
     if (probe && child.pid !== undefined && child.exitCode === null && child.signalCode === null) await waitForExitOrTimeout(child, PROBE_END_MS)
-    return stop()
+    const proof = await stop()
+    return hostSocketsClosed ? proof : 'stopped'
   })
 }
 
