@@ -37,6 +37,11 @@ describe('opencode profile instructions under the write jail', () => {
     const savedConfigHome = process.env.XDG_CONFIG_HOME
     const saved = process.env.BRIDGE_JAIL_MODE
     const savedConfig = process.env.OPENCODE_CONFIG_CONTENT
+    // OpenCode opens its log and database before a turn, and a test host's own home can be read-only.
+    const savedData = process.env.XDG_DATA_HOME
+    const data = mkdtempSync(join(tmpdir(), 'opencode-write-jail-data-'))
+    workspaces.push(data)
+    process.env.XDG_DATA_HOME = data
     process.env.BRIDGE_JAIL_MODE = 'write-jail'
     const frame = (delta: Record<string, unknown>, finish: string | null) => `data: ${JSON.stringify({ id: 'c',
       object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
@@ -92,6 +97,8 @@ describe('opencode profile instructions under the write jail', () => {
       else process.env.BRIDGE_JAIL_MODE = saved
       if (savedConfig === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
       else process.env.OPENCODE_CONFIG_CONTENT = savedConfig
+      if (savedData === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = savedData
       model.closeAllConnections()
       await new Promise<void>((resolve) => model.close(() => resolve()))
     }
