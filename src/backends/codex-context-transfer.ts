@@ -26,6 +26,8 @@ export const CODEX_NATIVE_IMPORT_SINCE = '0.164.0'
 
 const MAX_RPC_LINE_BYTES = 8 * 1024 * 1024
 const RPC_TIMEOUT_MS = 30_000
+// Optional choices share one budget across all pages. Resolving an unconfigured default is required.
+const OPTIONAL_MODEL_LIST_MS = 2_000
 
 /** Returns the exact public profile the native thread will be created with. */
 export function validateCodexContextTransfer(request: ContextTransferRequest): AgentProfile {
@@ -124,12 +126,12 @@ export class CodexContextTransfer implements PreparedContextTransfer {
     let listedModels: string[] | undefined
     if ((!model && !configuration.profile) || (listModels && subscription)) {
       try {
-        const catalog = await this.readModelList()
+        const catalog = await this.readModelList(model ? performance.now() + OPTIONAL_MODEL_LIST_MS : undefined)
         model ??= catalog.defaultModel
         if (listModels && subscription) listedModels = catalog.models
       } catch (error) {
-        // A configured default remains usable when optional discovery fails.
-        this.signal.throwIfAborted()
+        // Even the transport deadline can expire here after a slow account read.
+        // readCatalog checks caller cancellation separately from that deadline.
         if (!model) throw error
       }
     }
@@ -141,11 +143,13 @@ export class CodexContextTransfer implements PreparedContextTransfer {
     }
   }
 
-  private async readModelList() {
+  private async readModelList(deadline?: number) {
     const models = new Set<string>()
     let cursor: string | undefined, defaultModel: string | undefined
     for (let page = 0; page < 4; page++) {
-      const catalog = await this.rpc('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) })
+      const remaining = deadline === undefined ? RPC_TIMEOUT_MS : deadline - performance.now()
+      if (remaining <= 0) throw new Error('Codex model listing timed out')
+      const catalog = await this.rpc('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) }, remaining)
       if (!Array.isArray(catalog.data) || catalog.data.length > 100) throw new Error('Codex returned an invalid bounded model catalog')
       const entries = catalog.data.map(nativeObject)
       const defaults = entries.filter((entry) => entry.isDefault === true)
@@ -219,7 +223,7 @@ export class CodexContextTransfer implements PreparedContextTransfer {
     void this.close().catch(() => {})
   }
 
-  private rpc(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private rpc(method: string, params: Record<string, unknown>, timeoutMs = RPC_TIMEOUT_MS): Promise<Record<string, unknown>> {
     this.signal.throwIfAborted()
     if (this.closed) return Promise.reject(new Error('Codex native import transport is closed'))
     this.method = method
@@ -228,7 +232,7 @@ export class CodexContextTransfer implements PreparedContextTransfer {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error('Codex app-server acknowledgement timed out'))
-      }, RPC_TIMEOUT_MS)
+      }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       try { this.write({ id, method, params }) } catch (error) {
         clearTimeout(timer)
