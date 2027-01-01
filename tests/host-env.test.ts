@@ -26,6 +26,11 @@ describe('sanitizeHostEnv PWD/cwd agreement', () => {
     expect(out?.PWD).toBe('/srv/bridge')
   })
 
+  it('keeps a separate state directory when the home directory is read-only', () => {
+    const out = sanitizeHostEnv({ HOME: '/readonly', XDG_STATE_HOME: '/work/state' })
+    expect(out?.XDG_STATE_HOME).toBe('/work/state')
+  })
+
   it('forwards dynamically selected MCP tools while dropping unrelated environment', () => {
     const out = sanitizeHostEnv({
       HOME: '/home/x',

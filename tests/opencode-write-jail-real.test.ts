@@ -18,7 +18,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { OpencodeBackend } from '../src/backends/opencode.js'
-import { jailFloor } from '../src/jail/resolve-spec.js'
+import { resolveJailSpec } from '../src/jail/resolve-spec.js'
 import type { ChatDelta, ChatRequest } from '../src/backends/types.js'
 
 const BIN = process.env.OPENCODE_BIN ?? join(homedir(), '.opencode/bin/opencode')
@@ -34,8 +34,7 @@ afterAll(() => {
 
 describe('opencode profile instructions under the write jail', () => {
   it.skipIf(!ENABLED)('completes a turn without touching the read-only project tree', async () => {
-    // Prove the jail is actually armed for this run; an unjailed pass would
-    // prove nothing about #145.
+    const savedConfigHome = process.env.XDG_CONFIG_HOME
     const saved = process.env.BRIDGE_JAIL_MODE
     const savedConfig = process.env.OPENCODE_CONFIG_CONTENT
     // OpenCode opens its log and database before a turn, and a test host's own home can be read-only.
@@ -57,14 +56,18 @@ describe('opencode profile instructions under the write jail', () => {
     process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ provider: { scripted: { npm: '@ai-sdk/openai-compatible', name: 'scripted',
       options: { baseURL: `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1`, apiKey: 'local' }, models: { m: { name: 'm', tool_call: true } } } } })
     try {
-      expect(jailFloor()).toBe('write-jail')
-
       const cwd = mkdtempSync(join(tmpdir(), 'opencode-write-jail-'))
       workspaces.push(cwd)
+      // The route normally resolves this before calling the backend.
+      const jailSpec = resolveJailSpec({ cwd, env: { BRIDGE_JAIL_MODE: process.env.BRIDGE_JAIL_MODE } })!
+      jailSpec.hostLoopbackPorts = [(model.address() as AddressInfo).port]
+      // Prepare the plugin in the same config directory the jailed process sees.
+      process.env.XDG_CONFIG_HOME = join(jailSpec.root, '.config')
       const backend = new OpencodeBackend({ bin: BIN, timeoutMs: 120_000 })
 
       const request: ChatRequest = {
         cwd,
+        jailSpec,
         session_id: 'write-jail-instructions',
         mode: 'byob',
         model: 'opencode/scripted/m',
@@ -85,7 +88,11 @@ describe('opencode profile instructions under the write jail', () => {
       expect(failure, `turn failed: ${JSON.stringify(failure ?? {})}`).toBeUndefined()
       expect(deltas.some((delta) => typeof delta.content === 'string' && delta.content.length > 0)).toBe(true)
       expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
+      expect(existsSync(join(cwd, '.opencode'))).toBe(false)
+      expect(existsSync(join(jailSpec.root, '.local', 'state', 'opencode'))).toBe(true)
     } finally {
+      if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = savedConfigHome
       if (saved === undefined) delete process.env.BRIDGE_JAIL_MODE
       else process.env.BRIDGE_JAIL_MODE = saved
       if (savedConfig === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
