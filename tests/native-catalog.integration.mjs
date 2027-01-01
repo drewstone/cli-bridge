@@ -142,6 +142,8 @@ child.on('close', code => process.exit(code ?? 0));
     assert.equal(configured.provider, 'openai')
     assert.equal(configured.default, true)
     assert.equal(configured.authentication.status, 'signed_out')
+    assert.deepEqual(catalog.data.filter((row) => row.backend === 'codex').map((row) => row.id),
+      ['codex/default', configured.id], 'a signed-out runner must not advertise subscription choices')
     const request = async (body, extra = {}) => fetch(`${server.url}/v1/chat/completions`, { method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify({ model: 'codex/openai/native-config-canary', cwd: workspace, messages: [{ role: 'user', content: 'must never run' }], ...body }) })
     const refusal = async (response, cause) => {
       assert.equal(response.status, 403)
@@ -345,6 +347,16 @@ test('mandatory GTR Codex native deadline default and caller overrides stop befo
     assert.equal(native.provider, 'openai', 'precondition: the real native route must select OpenAI')
     assert.equal(native.authentication.status, 'authenticated', 'precondition: an existing actual native account must be authenticated')
     assert.equal(native.authentication.authMode, 'subscription', 'precondition: the account must be an actual native subscription')
+    const codex = models.data.filter((row) => row.backend === 'codex')
+    assert.equal(codex.filter((row) => row.default).length, 1)
+    assert.equal(new Set(codex.map((row) => row.id)).size, codex.length)
+    const choices = codex.filter((row) => !row.default && row.id !== 'codex/default')
+    assert.ok(choices.length, 'the multi-model subscription must also expose its other visible Codex choices')
+    for (const choice of choices) {
+      assert.match(choice.id, /^codex\/[^/]+$/)
+      assert.equal(choice.provider, native.provider)
+      assert.deepEqual(choice.authentication, native.authentication)
+    }
     const request = async (id, execution = {}) => {
       const response = await fetch(`${server.url}/v1/chat/completions`, { method: 'POST', headers, signal: AbortSignal.timeout(60_000),
         body: JSON.stringify({ model: 'codex/default', cwd: workspace, run_id: id, messages: [{ role: 'user', content: 'must never run' }],

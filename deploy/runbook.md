@@ -68,7 +68,7 @@ Model ids you can use:
 | `bridge/claude/claude-sonnet-5-6` | specific Anthropic version id |
 | `bridge/claudish/google@gemini-3.8-flash` | Claude Code workflow, Gemini brain |
 | `bridge/claudish/<whatever>` | whatever BIG_MODEL / SMALL_MODEL are set to in env |
-| `bridge/codex` / `bridge/codex/gpt-6.2-sol` | Codex CLI, Codex subscription |
+| `bridge/codex` / `bridge/codex/gpt-6.3-astra` | Codex CLI, Codex subscription |
 | `bridge/opencode/kimi-for-coding` | opencode + kimi plugin → Kimi Code sub |
 | `bridge/opencode/anthropic/claude-sonnet-5-6` | opencode against Anthropic |
 | `bridge/openai/gpt-6.2-sol` | direct OpenAI API, metered |

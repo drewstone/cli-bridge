@@ -109,7 +109,7 @@ claudish/openrouter@deepseek/deepseek-v4.1-flash  # Claude Code workflow, DeepSe
 claudish/google@gemini-3.8-flash           # Claude Code workflow, Gemini brain
 claudish/zai@glm-5.3                       # Claude Code workflow, Z.AI brain
 
-codex/gpt-6.2-sol                    # Codex CLI, GPT-6.2 Sol
+codex/gpt-6.3-astra                  # Codex CLI, when the subscription lists GPT-6.3 Astra
 opencode/kimi-for-coding             # opencode + kimi-full plugin (Kimi Code sub)
 opencode/anthropic/claude-sonnet-5-6 # opencode's configured anthropic provider
 gemini/gemini-4-hydrogen             # Gemini CLI with explicit model
@@ -137,6 +137,11 @@ For native model discovery without starting an HTTP listener or creating executi
 `listLocalModels({ config, cwd, signal })` from the package root. Its options are optional. It returns the same ordered native model
 entries and authentication facts as `/v1/models`. It reads local metadata only and rejects on cancellation;
 it does not validate an execution jail or start a model turn.
+
+For a signed-in Codex subscription, both listings include the visible models returned by
+Codex's `model/list`. The configured model still wins for `codex/default`. The
+`codex-engineer` profile requests GPT-6.3 Astra explicitly, so check that the
+subscription offers it before selecting the profile.
 
 `localBackends` from the package root is the server-owned list of local driver
 registrations, with `name` (the `BRIDGE_BACKENDS` key), canonical `harness`, and
