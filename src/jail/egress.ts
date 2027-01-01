@@ -31,6 +31,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ProxySecretBinding } from '@tangle-network/agent-interface'
 import { SHIM_PORT, adoptTcpHostServices, startEgressRelay, type EgressRelay } from './egress-relay.js'
+import { kimiHosts } from '../kimi-membership.js'
 import type { JailSpec } from './types.js'
 
 import type { JailNetwork } from '../config.js'
@@ -47,7 +48,7 @@ const ROUTER_HOSTS: readonly string[] = ['router.tangle.tools']
  * Router and its proxySecrets hosts under `relay`.
  */
 const ANTHROPIC_HOSTS = ['api.anthropic.com', 'platform.claude.com', 'console.anthropic.com']
-const KIMI_HOSTS = ['auth.kimi.com', 'code.kimi.com', 'api.kimi.com', 'cdn.kimi.com']
+const KIMI_HOSTS = [...kimiHosts, 'code.kimi.com', 'cdn.kimi.com']
 const VENDOR_HOSTS: Record<string, readonly string[]> = {
   'claude-code': ANTHROPIC_HOSTS,
   claude: ANTHROPIC_HOSTS,

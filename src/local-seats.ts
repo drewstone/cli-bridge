@@ -1,3 +1,4 @@
+import { kimiMembershipEndpoints } from './kimi-membership.js'
 import { spawn } from 'node:child_process'
 import { cursorEnvironment, cursorPlanHasRoom } from './lib/cursor-auth.js'
 import { join, resolve } from 'node:path'
@@ -298,9 +299,6 @@ async function opencodeInventory(store: Record<string, unknown>, probe: OpenCode
     row.provider && !row.defaultModel && model?.startsWith(`${row.provider}/`) ? { ...row, defaultModel: model } : row)
 }
 
-/** Kimi Code's membership endpoint. A key here draws the plan's own quota; Moonshot platform endpoints bill per token. */
-const KIMI_CODE_PLAN_ENDPOINT = 'https://api.kimi.com/coding/v1'
-
 /**
  * Kimi Code's own local server answers whether its managed subscription login holds a token (`GET /api/v1/auth`),
  * which configured provider serves a model (`GET /api/v1/config`) and whether that provider holds a key
@@ -361,7 +359,7 @@ function kimiPlanKey(entry: Record<string, unknown>): boolean {
   const endpoint = typeof entry.base_url === 'string' && URL.canParse(entry.base_url) ? new URL(entry.base_url) : undefined
   return entry.type === 'kimi' && entry.has_api_key === true && entry.status === 'connected'
     && !!endpoint && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash
-    && `${endpoint.origin}${endpoint.pathname.replace(/\/+$/u, '')}` === KIMI_CODE_PLAN_ENDPOINT
+    && kimiMembershipEndpoints.has(`${endpoint.origin}${endpoint.pathname.replace(/\/+$/u, '')}`)
 }
 
 /** Read Gemini's selected native auth mode without retrieving a key from its keychain. */

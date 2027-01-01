@@ -258,6 +258,9 @@ test('plan-keyed and Kimi subscription seats reach graph admission through the r
   assert.equal(models.get('kimi-code/kimi-for-coding').authentication.credential, 'plan_key')
   // A Moonshot platform key bills per token and stays refused beside an admitted plan key.
   assert.equal(admitted('kimi-code/kimi-k2.6'), false)
+  await kimiConfig(['base_url = "https://api.kimi.ai/coding/v1"', 'api_key = "fixture-kimi-plan-key"'])
+  assert.deepEqual(await kimiSeat(),
+    [{ provider: 'moonshot', status: 'authenticated', authMode: 'subscription', credential: 'plan_key', source: 'native_status' }])
   // Kimi refuses a provider holding both a key and its OAuth table, so that pair is no seat.
   await kimiConfig(['base_url = "https://api.kimi.com/coding/v1"', 'api_key = "fixture-kimi-plan-key"', 'oauth = { storage = "file", key = "oauth/kimi-code" }'])
   assert.deepEqual(await kimiSeat(), signedOut)
