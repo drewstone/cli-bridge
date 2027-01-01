@@ -7,6 +7,14 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { tsImport } from 'tsx/esm/api'
 const { loadConfig, startServer } = await tsImport('../src/server.ts', import.meta.url)
+const { createOwnedCgroup } = await tsImport('../src/executors/owned-cgroup.ts', import.meta.url)
+const { scopedHostExecutorSnapshot } = await tsImport('../src/executors/scoped-host.ts', import.meta.url)
+
+/** Whether this host gives a runner a cgroup of its own: through systemd, or made by the Bridge. */
+function runnersGetACgroup() {
+  if (scopedHostExecutorSnapshot().memory_max !== null) return true
+  try { createOwnedCgroup().remove(); return true } catch { return false }
+}
 
 for (const [harness, override, unsafeLabels = false] of [['codex', false], ['claude-code', false], ['claude-code', true], ['claude-code', false, true]]) test(`${harness} exact session lookup reports the actual host-visible native store across restart (override ${override}, private label ${unsafeLabels})`, { timeout: 30_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-native-store-'))
@@ -135,6 +143,7 @@ ln -s "${nativeRoot}/${directory}/${filename}" "${nativeRoot}/${directory}/$labe
       assert.equal(manifest.bridge.processes[0].exitCode, 0)
       assert.equal(manifest.bridge.processes[0].signal, null)
       assert.ok(Number.isFinite(Date.parse(manifest.bridge.processes[0].closedAt)))
+      assert.equal(manifest.bridge.treeGone, runnersGetACgroup() ? true : undefined)
       assert.equal(manifest.nativeSessions[0].process.pid, manifest.bridge.processes[0].pid)
       assert.equal(manifest.nativeSessions[0].process.exitCode, 0)
       assert.equal(manifest.nativeSessions[0].complete, true)

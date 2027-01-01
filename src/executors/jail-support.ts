@@ -34,6 +34,8 @@ export interface JailedCommand {
   exitStatusCarriesSignal?: boolean
   /** The command runs inside a jail, whose own egress settings replace the host's. */
   confined?: true
+  /** See `JailWrap.hostSocketsClosed`. */
+  hostSocketsClosed?: true
 }
 
 const ENABLE_HINT =
@@ -90,6 +92,7 @@ export async function applyJail(
     bin: wrap.bin, args: wrap.args, env, cleanup: wrap.cleanup, confined: true,
     effectiveNativeStore: wrap.effectiveNativeStore, effectiveHome: wrap.effectiveHome,
     ...(wrap.exitStatusCarriesSignal ? { exitStatusCarriesSignal: true } : {}),
+    ...(wrap.hostSocketsClosed ? { hostSocketsClosed: true } : {}),
   }
 }
 

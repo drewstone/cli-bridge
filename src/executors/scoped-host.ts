@@ -60,6 +60,8 @@ import { promisify } from 'node:util'
 import { withLineageEnv } from '../trace/lineage.js'
 import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughKeys } from './host.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { scopePopulated } from './owned-cgroup.js'
+import { recordRunStop } from './run-stops.js'
 import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
 import type { ExecutorSlot, Spawner, SpawnResult } from './types.js'
 import { assertScopedLimits, scopeLimitsFromEnv, type ScopedExecutorLimits } from '../config.js'
@@ -416,7 +418,8 @@ async function resolveUnitControlGroup(unitName: string): Promise<string | null>
   }
 }
 
-async function stopScopeUnit(unitName: string): Promise<void> {
+/** Resolves true when systemd has no such unit any more: `--collect` removes a scope only once it is empty. */
+async function stopScopeUnit(unitName: string): Promise<boolean> {
   if (!isOwnedScopeUnitName(unitName)) throw new Error('refusing to stop an unowned scope unit')
   try {
     await execFileAsync(
@@ -424,6 +427,7 @@ async function stopScopeUnit(unitName: string): Promise<void> {
       ['--user', '--quiet', 'stop', unitName],
       { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 },
     )
+    return false
   } catch (error) {
     // A collected scope is stopped. A missing user manager is not proof.
     const { stdout } = await execFileAsync(
@@ -432,18 +436,22 @@ async function stopScopeUnit(unitName: string): Promise<void> {
       { encoding: 'utf8', timeout: 3000, maxBuffer: 4096 },
     )
     if (stdout.trim() !== 'not-found') throw error
+    return true
   }
 }
 
 /**
  * Kill every task in one owned scope and return only once the scope is empty.
  * A bridge restart calls this with a unit an earlier bridge process recorded.
+ *
+ * Resolves true when the empty scope was seen, and false when systemd stopped the unit but its cgroup could not be read.
  */
-export async function killCgroup(unitName: string): Promise<void> {
+export async function killCgroup(unitName: string): Promise<boolean> {
   const controlGroup = await resolveUnitControlGroup(unitName)
   const currentControlGroup = resolveProcessControlGroup(process.pid)
+  let cgPath: string | undefined
   if (controlGroup && isOwnedScopeControlGroup(controlGroup, unitName, currentControlGroup)) {
-    const cgPath = `/sys/fs/cgroup${controlGroup}`
+    cgPath = `/sys/fs/cgroup${controlGroup}`
     let killed = false
     try {
       if (!statSync(cgPath).isDirectory()) throw new Error('scope cgroup is not a directory')
@@ -457,7 +465,7 @@ export async function killCgroup(unitName: string): Promise<void> {
     }
     if (killed) {
       for (let waited = 0; waited < 5_000; waited += 20) {
-        if (!scopePopulated(cgPath)) return
+        if (!scopePopulated(cgPath)) return true
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       throw new Error(`scope ${unitName} still has tasks 5 s after cgroup.kill`)
@@ -465,7 +473,8 @@ export async function killCgroup(unitName: string): Promise<void> {
   }
   // Safe fallback: stop only the exact random unit. Never infer a kill target
   // from the launcher's PID when ownership could not be proven.
-  await stopScopeUnit(unitName)
+  const collected = await stopScopeUnit(unitName)
+  return collected || (cgPath !== undefined && !scopePopulated(cgPath))
 }
 
 /**
@@ -480,20 +489,11 @@ export async function drainOrphanScope(unitName: string): Promise<boolean> {
   return true
 }
 
-/** A removed cgroup directory is an empty one. */
-function scopePopulated(cgPath: string): boolean {
-  try {
-    return /^populated 1$/mu.test(readFileSync(`${cgPath}/cgroup.events`, 'utf8'))
-  } catch {
-    return false
-  }
-}
-
 /** The request cannot finish until its owned scope stop has settled. */
 export async function terminateScopedWorkload(
   child: SpawnResult['child'],
   unitName: string,
-  stopScope: (unit: string) => Promise<void> = killCgroup,
+  stopScope: (unit: string) => Promise<unknown> = killCgroup,
 ): Promise<void> {
   await killTree(child)
   await stopScope(unitName)
@@ -622,14 +622,27 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   let spawnError: Error | null = null
   child.on('error', (err) => { spawnError = err })
   let released = false
-  let scopeStop: Promise<void> | null = null
-  const stopScope = (): Promise<void> => {
-    scopeStop ??= killCgroup(unitName).catch((error) => {
-      scopeStop = null
-      throw error
-    })
+  let scopeStop: Promise<boolean> | null = null
+  let stoppedAfterExit = false
+  const started = child
+  const stopScope = (): Promise<boolean> => {
+    const exited = started.exitCode !== null || started.signalCode !== null
+    // An abort reaches this before systemd-run has ended, and it may still create the scope: look once more then.
+    if (scopeStop && !stoppedAfterExit && exited) scopeStop = null
+    if (!scopeStop) {
+      stoppedAfterExit = exited
+      const stopping: Promise<boolean> = killCgroup(unitName).catch((error) => {
+        if (scopeStop === stopping) scopeStop = null
+        throw error
+      })
+      scopeStop = stopping
+    }
     return scopeStop
   }
+  recordRunStop(started, { probe: opts.probe, hostSocketsClosed: jailed.hostSocketsClosed }, async () => {
+    await terminateScopedWorkload(started, unitName, stopScope)
+    return await stopScope() && stoppedAfterExit ? 'emptied' : 'stopped'
+  })
   const cleanup = async (): Promise<void> => {
     await stopScope()
     releaseSemaphore()

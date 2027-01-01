@@ -4,13 +4,18 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, fstatSync, fsyncSync, openSync, writeSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Transform } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { RunSnapshot } from '../runs/types.js'
 import type { NativeCaptureInput, NativeProcessTerminal } from './native-capture.js'
 import type { EffectiveNativeStore } from '../jail/types.js'
 import type { RunRedaction } from '../private-mcp.js'
 import { isPrivateDirectory } from '../runtime/single-instance.js'
+import { currentRunStops, outsideRunStops } from './run-stops.js'
 
-export type TerminalNativeCapture = (input: Pick<NativeCaptureInput, 'store' | 'nativeSessionIds' | 'processIds' | 'processes'>) => Promise<void>
+/** How long a run waits for the output of a process it could not stop. */
+const UNSTOPPED_OUTPUT_MS = 1_000
+
+export type TerminalNativeCapture = (input: Pick<NativeCaptureInput, 'store' | 'nativeSessionIds' | 'processIds' | 'processes' | 'treeGone'>) => Promise<void>
 
 interface CaptureScope {
   root?: string
@@ -19,6 +24,8 @@ interface CaptureScope {
   workspace?: string
   pending: Array<{ child: ChildProcess; done: Promise<void>; sync?: () => void; terminal?: NativeProcessTerminal }>
   failures: Error[]
+  /** A process could not be stopped and still holds its output open. The run's ending says so; this is no failure of the answer. */
+  leftOpen?: true
   nativeSessionIds: Set<string>
   processIds: string[]
   protectedValues: readonly string[]
@@ -47,7 +54,7 @@ function commitRawManifest(scope: CaptureScope, evidence?: Record<string, unknow
     try {
       const bytes = Buffer.from(JSON.stringify({ ...scope.identity, backend: scope.backend,
         nativeSessionIds: [...scope.nativeSessionIds], processIds: scope.processIds,
-        processStreams: scope.failures.length ? 'incomplete' : 'captured', nativeStore: 'external', ...evidence,
+        processStreams: scope.failures.length || scope.leftOpen ? 'incomplete' : 'captured', nativeStore: 'external', ...evidence,
         ...(scope.protectedValues.length && { redaction: 'private-mcp-secrets' }),
       }) + '\n')
       for (let offset = 0; offset < bytes.length;) {
@@ -119,10 +126,20 @@ export function withRawProcessCapture<T>(source: AsyncIterable<T>, snapshot: Run
         // A parser may stop at a terminal message before consuming the last pipe bytes.
         for (const { child } of scope.pending) { child.stdout?.resume(); child.stderr?.resume() }
         await closing
-        await Promise.all(scope.pending.map(({ done }) => done))
+        const stops = currentRunStops()
+        const proof = await stops?.settle()
+        const closed = Promise.all(scope.pending.map(({ done }) => done))
+        // A process that could not be stopped may never close its output, and the run must still end.
+        await (proof === 'unconfirmed' ? Promise.race([closed, delay(UNSTOPPED_OUTPUT_MS)]) : closed)
+        if (scope.pending.some(({ terminal }) => !terminal)) {
+          scope.leftOpen = true
+          console.error(`[cli-bridge] run ${scope.identity.id}: a process could not be stopped, so its captured output is incomplete`)
+        }
+        // Only when the executor proved it for every process this capture holds.
+        const treeGone = proof === 'emptied' && stops?.size === scope.processIds.length
         try { await scope.terminal?.({ store: scope.nativeStoreConflict ? undefined : scope.nativeStore,
           nativeSessionIds: [...scope.nativeSessionIds], processIds: scope.processIds,
-          processes: scope.pending.flatMap(({ terminal }) => terminal ? [terminal] : []) }) }
+          processes: scope.pending.flatMap(({ terminal }) => terminal ? [terminal] : []), ...(treeGone && { treeGone: true as const }) }) }
         catch (error) { sourceErrors.push(error) }
         try {
           commitRawManifest(scope)
@@ -210,7 +227,7 @@ function trackChild(scope: CaptureScope, child: ChildProcess, captureId: string,
  * the next turn (opencode-standby.ts).
  */
 export function outsideRunCapture<T>(start: () => T): T {
-  return scopes.exit(start)
+  return outsideRunStops(() => scopes.exit(start))
 }
 
 /** All shared executors use this spawn seam; harness adapters do not select capture behavior. */
