@@ -223,7 +223,7 @@ it('settles a json_object run on the last JSON of its final message, and never s
   }
 }, 60_000)
 
-it('gives the live reader an answer the store has no room for, and tells a reader after a restart that it was cut', async () => {
+it('gives a large answer whole, live and after a restart, and says so when the store had no room for it', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-stored-cut-'))
   const bin = join(root, 'native.cjs')
   await writeFile(bin, nativeProcess)
@@ -235,7 +235,9 @@ it('gives the live reader an answer the store has no room for, and tells a reade
     'a nesting of 30 levels': Array.from({ length: 30 }).reduce<object>((inner) => ({ inner }), {}),
     'over 8,192 values': { groups: Array.from({ length: 10 }, () => list(500)) },
     'a text of 20,000 characters': { report: 'x'.repeat(20_000) },
+    'more than an event holds': { report: 'x'.repeat(1_200_000) },
   }
+  const tooLarge = 'more than an event holds'
   const request = (index: number, stream: boolean) => ({ model: 'claude-code/protocol-fixture', cwd: root, mode: 'byob', stream,
     messages: [{ role: 'user', content: 'a large answer' }], response_format: { type: 'json_object' }, run_id: `stored-cut-${index}` })
   let server = await startServer(root, bin)
@@ -254,15 +256,18 @@ it('gives the live reader an answer the store has no room for, and tells a reade
     await server.stop()
     server = await startServer(root, bin)
     for (const [index, [name, answer]] of Object.entries(answers).entries()) {
-      const cut = { fields: ['final_output'], preview: expect.stringContaining(JSON.stringify(answer).slice(0, 100)) }
+      const message = JSON.stringify(answer)
       const events = await fetch(`${server.url}/v1/runs/stored-cut-${index}/events`, { headers: { 'Last-Event-ID': '0' } })
-      const replay = frames(await events.text())
-      expect.soft(replay.filter((frame) => Object.hasOwn(frame, 'final_output')), name).toEqual([])
-      // The mark is on the frame that ends the run, which keeps its finish reason.
-      expect.soft(replay.at(-1), name).toMatchObject({ stored_cut: cut, choices: [{ finish_reason: 'stop' }] })
-      const response = await (await dispatch(server.url, request(index, false))).json()
-      expect.soft(response, name).toMatchObject({ stored_cut: cut, choices: [{ finish_reason: 'stop' }] })
-      expect.soft(response, name).not.toHaveProperty('final_output')
+      // The last frame has the answer or the mark that it was cut, and the finish reason either way.
+      const last = frames(await events.text()).at(-1)!
+      const response = await (await dispatch(server.url, request(index, false))).json() as Record<string, unknown>
+      for (const reply of [last, response]) {
+        expect.soft(reply, name).toMatchObject({ choices: [{ finish_reason: 'stop' }] })
+        expect.soft({ final_output: reply.final_output, stored_cut: reply.stored_cut }, name).toEqual(name === tooLarge
+          ? { final_output: undefined, stored_cut: { fields: ['final_output'], preview: expect.stringContaining(message.slice(0, 100)) } }
+          : { final_output: answer, stored_cut: undefined })
+      }
+      if (name !== tooLarge) expect.soft(response, name).toMatchObject({ choices: [{ message: { content: message } }] })
     }
     expect((await readFile(join(root, 'dispatches.txt'), 'utf8')).trim().split('\n')).toHaveLength(Object.keys(answers).length)
   } finally {

@@ -352,28 +352,37 @@ export function clampRetainedStrings(value: unknown): unknown {
   return value
 }
 
+/** A delta as it is stored. An answer that the contract refuses as JSON, for its lists, fields or depth, is kept as its JSON text. */
+export type StoredDelta = ChatDelta & { final_output_json?: string }
+
 /**
- * The stored copy of a delta, which the envelope contract always accepts. Long strings are cut in place. A field that
- * still does not fit (a list, an object, a nesting or a total past the contract's limits) is left out and named in
- * `stored_cut`. So is a `final_output` with any cut in it: a result with a piece missing would read as the answer.
+ * The stored copy of a delta, which the envelope contract always accepts. The answer, `content` and `final_output`, is
+ * kept whole up to the contract's size for one event (1 MiB). Every other long string is cut in place. A field that
+ * still does not fit is left out and named in `stored_cut`; a `final_output` never comes back with a piece missing.
  */
-export function fitRetainedDelta(delta: ChatDelta): ChatDelta {
-  const kept = clampRetainedStrings(JSON.parse(JSON.stringify(delta))) as Record<string, unknown>
-  const answer = JSON.stringify(delta.final_output)
+export function fitRetainedDelta(delta: ChatDelta): StoredDelta {
+  const { content, final_output, ...rest } = JSON.parse(JSON.stringify(delta)) as ChatDelta
+  const kept = clampRetainedStrings(rest) as Record<string, unknown>
+  const answer = JSON.stringify(final_output)
+  if (content !== undefined) kept.content = content
+  if (final_output !== undefined) {
+    if (isBoundedEventContentJson({ final_output })) kept.final_output = final_output
+    else kept.final_output_json = answer
+  }
+  if (content !== undefined && !isBoundedEventContentJson(kept)) kept.content = clampRetainedStrings(content)
   const fields: string[] = []
-  const leaveOut = (field: string): void => {
-    delete kept[field]
-    fields.push(field)
+  const leaveOut = (key: string): void => {
+    delete kept[key]
+    fields.push(key === 'final_output_json' ? 'final_output' : key)
     // Only the answer is previewed: other fields, such as `runner`, never go to a reader.
     kept.stored_cut = { fields, ...(fields.includes('final_output') ? { preview: cut(answer, RETAINED_STRING_BOUND) } : {}) }
   }
-  if (JSON.stringify(kept.final_output) !== answer) leaveOut('final_output')
-  for (const field of Object.keys(kept)) if (!isBoundedEventContentJson({ [field]: kept[field] })) leaveOut(field)
+  for (const key of Object.keys(kept)) if (!isBoundedEventContentJson({ [key]: kept[key] })) leaveOut(key)
   // Fields that each fit can still be too much together: the largest goes first, so a finish reason stays.
-  const size = (field: string): number => JSON.stringify(kept[field]).length
+  const size = (key: string): number => JSON.stringify(kept[key]).length
   while (!isBoundedEventContentJson(kept))
-    leaveOut(Object.keys(kept).filter((field) => field !== 'stored_cut').reduce((a, b) => size(b) > size(a) ? b : a))
-  return kept as ChatDelta
+    leaveOut(Object.keys(kept).filter((key) => key !== 'stored_cut').reduce((a, b) => size(b) > size(a) ? b : a))
+  return kept as StoredDelta
 }
 
 export class SessionStore implements RetainedInteractionPersistence {
