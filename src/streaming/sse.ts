@@ -62,6 +62,7 @@ function isLowSurrogate(code: number): boolean {
  */
 export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | null {
   const hasFinalOutput = Object.hasOwn(delta, 'final_output')
+  const hasStoredCut = delta.stored_cut !== undefined
   const hasContent = delta.content !== undefined
   const hasReasoning = delta.reasoning !== undefined
   const providerModels = [...new Set(delta.provider_models ?? [])]
@@ -74,7 +75,7 @@ export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | 
 
   // Keepalive and `internal_session_id`-only deltas carry no OpenAI
   // content; `deltaToBridgeOnlyFrame` renders them instead.
-  if (!hasContent && !hasReasoning && !hasIdentity && !hasToolCalls && !hasToolResults && !hasFinish && !hasUsage && !hasProfileMaterialization && !hasFinalOutput) {
+  if (!hasContent && !hasReasoning && !hasIdentity && !hasToolCalls && !hasToolResults && !hasFinish && !hasUsage && !hasProfileMaterialization && !hasFinalOutput && !hasStoredCut) {
     return null
   }
 
@@ -97,7 +98,7 @@ export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | 
   // Usage/profile metadata without content/reasoning/tool_calls/finish carries
   // `choices: []`, not an empty choice, so strict OpenAI clients do not parse
   // it as output.
-  const metadataOnly = (hasIdentity || hasUsage || hasProfileMaterialization || hasFinalOutput) && !hasContent && !hasReasoning && !hasToolCalls && !hasToolResults && !hasFinish
+  const metadataOnly = (hasIdentity || hasUsage || hasProfileMaterialization || hasFinalOutput || hasStoredCut) && !hasContent && !hasReasoning && !hasToolCalls && !hasToolResults && !hasFinish
   const usage = delta.usage
   const trustedCostProvenance = usage?.cost_provenance === 'provider-receipt'
     || usage?.cost_provenance === 'billing-receipt'
@@ -168,6 +169,7 @@ export function deltaToOpenAIChunk(delta: ChatDelta, meta: ChunkMeta): string | 
       ? { profile_materialization: delta.profile_materialization }
       : {}),
     ...(hasFinalOutput ? { final_output: delta.final_output } : {}),
+    ...(hasStoredCut ? { stored_cut: delta.stored_cut } : {}),
     ...(delta.system_fingerprint ? { system_fingerprint: delta.system_fingerprint } : {}),
   }
   return `data: ${JSON.stringify(payload)}\n\n`
@@ -220,6 +222,7 @@ export async function collectNonStreaming(
   model: string,
 ): Promise<unknown> {
   let finalOutput: { value: unknown } | undefined
+  let storedCut: ChatDelta['stored_cut']
   let content = ''
   const toolCalls: Array<{ id: string; name: string; arguments: string }> = []
   let finishReason: string | null = null
@@ -234,6 +237,7 @@ export async function collectNonStreaming(
     // Backend-liveness signals are transport-layer and have no place in
     // the non-streaming response body. Drop them silently.
     if (Object.hasOwn(d, 'final_output')) finalOutput = { value: d.final_output }
+    if (d.stored_cut) storedCut = { ...storedCut, ...d.stored_cut, fields: [...new Set([...storedCut?.fields ?? [], ...d.stored_cut.fields])] }
     if (d.keepalive) continue
     // Reasoning deltas never fold into `message.content` — the non-streaming
     // body keeps the plain OpenAI shape and drops them.
@@ -312,6 +316,7 @@ export async function collectNonStreaming(
       },
     ],
     ...(finalOutput && !error ? { final_output: finalOutput.value } : {}),
+    ...(storedCut ? { stored_cut: storedCut } : {}),
     ...(usageOut ? { usage: usageOut } : {}),
     ...(profileMaterialization ? { profile_materialization: profileMaterialization } : {}),
     ...(systemFingerprint ? { system_fingerprint: systemFingerprint } : {}),

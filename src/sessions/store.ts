@@ -19,8 +19,9 @@ import type {
   InteractionRequest,
   RuntimeEventEnvelope,
 } from '@tangle-network/agent-interface'
-import { canonicalCandidateDigest, RuntimeEventEnvelopeSchema } from '@tangle-network/agent-interface'
+import { canonicalCandidateDigest, isBoundedEventContentJson, RuntimeEventEnvelopeSchema } from '@tangle-network/agent-interface'
 import type { ChatDelta } from '../backends/types.js'
+import { cut } from '../runs/fit-event.js'
 import type { RunOwner } from '../runs/types.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
 import {
@@ -349,6 +350,30 @@ export function clampRetainedStrings(value: unknown): unknown {
     return value
   }
   return value
+}
+
+/**
+ * The stored copy of a delta, which the envelope contract always accepts. Long strings are cut in place. A field that
+ * still does not fit (a list, an object, a nesting or a total past the contract's limits) is left out and named in
+ * `stored_cut`. So is a `final_output` with any cut in it: a result with a piece missing would read as the answer.
+ */
+export function fitRetainedDelta(delta: ChatDelta): ChatDelta {
+  const kept = clampRetainedStrings(JSON.parse(JSON.stringify(delta))) as Record<string, unknown>
+  const answer = JSON.stringify(delta.final_output)
+  const fields: string[] = []
+  const leaveOut = (field: string): void => {
+    delete kept[field]
+    fields.push(field)
+    // Only the answer is previewed: other fields, such as `runner`, never go to a reader.
+    kept.stored_cut = { fields, ...(fields.includes('final_output') ? { preview: cut(answer, RETAINED_STRING_BOUND) } : {}) }
+  }
+  if (JSON.stringify(kept.final_output) !== answer) leaveOut('final_output')
+  for (const field of Object.keys(kept)) if (!isBoundedEventContentJson({ [field]: kept[field] })) leaveOut(field)
+  // Fields that each fit can still be too much together: the largest goes first, so a finish reason stays.
+  const size = (field: string): number => JSON.stringify(kept[field]).length
+  while (!isBoundedEventContentJson(kept))
+    leaveOut(Object.keys(kept).filter((field) => field !== 'stored_cut').reduce((a, b) => size(b) > size(a) ? b : a))
+  return kept as ChatDelta
 }
 
 export class SessionStore implements RetainedInteractionPersistence {
@@ -1065,9 +1090,9 @@ export class SessionStore implements RetainedInteractionPersistence {
 
   /** Persist one OpenAI delta in the existing canonical retained event log.
    *
-   * The retained copy is CLAMPED to the envelope contract's string bound before it is
-   * validated. A codex director at xhigh effort emits legitimate single events holding a whole
-   * charter or ledger (measured 2026-08-31: strings to 1,048,547 chars in one rollout event,
+   * The retained copy is FITTED to the envelope contract's bounds before it is validated
+   * (fitRetainedDelta), so nothing an agent answers can fail this write. A codex director at
+   * xhigh effort emits legitimate single events holding a whole charter or ledger (measured 2026-08-31: strings to 1,048,547 chars in one rollout event,
    * against CONTRACT_MAX_STRING_LENGTH 16,384). Refusing the retained write threw inside
    * commitDelta, which killed the LIVE stream: three 10-minute director attempts died on
    * "value exceeds the contract bounds or is not finite JSON" with the caller's work lost.
@@ -1079,7 +1104,6 @@ export class SessionStore implements RetainedInteractionPersistence {
     sequence: number
     delta: ChatDelta
   }): RetainedEventRecord {
-    const event = clampRetainedStrings(JSON.parse(JSON.stringify(input.delta)))
     return this.appendRetainedEvent(sessionId, {
       runId: input.runId,
       eventId: retainedDeltaEventId(input.runId, input.sequence),
@@ -1088,7 +1112,7 @@ export class SessionStore implements RetainedInteractionPersistence {
       event: {
         type: 'raw',
         backend: 'cli-bridge.chat',
-        event,
+        event: fitRetainedDelta(input.delta),
       },
     })
   }
