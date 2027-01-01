@@ -26,15 +26,16 @@ import {
 import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
 import {
   piResponseIdentityDelta,
+  piResponseIdentityFromEvent,
   type PiResponseIdentity,
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
 import { growPart, type OpenPart } from '../../runs/fit-event.js'
 import type { Run } from '../../runs/registry.js'
-import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
+import { claudeAnsweringModel, sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
-import { LIVE_CHILD_TASK, LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
+import { LIVE_CHILD_TASK, LIVE_SERVED_MODEL, LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
@@ -188,6 +189,19 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 }
 
 /**
+ * Names each model that answered in the turn once, as the response identity the run's result collects (`provider_models`).
+ * Only what the runner says answered: a model that was asked for or configured is never one.
+ */
+function servedModels(backend: string): (model: string | null | undefined) => StreamEvent[] {
+  const named = new Set<string>()
+  return (model) => {
+    if (!model || named.has(model)) return []
+    named.add(model)
+    return [{ type: 'raw', backend, event: { type: 'raw', data: { model, provider_models: [model] } } }]
+  }
+}
+
+/**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
  * starts when an event cannot hold it, or the other kind, a tool call or an interaction comes between; a tool call is
@@ -201,6 +215,7 @@ function liveStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
+  const served = servedModels(input.backendName)
   let open: OpenPart & { kind: 'text' | 'reasoning' } | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
   return (frame) => {
@@ -226,6 +241,7 @@ function liveStep(
       return [{ ...update, childId: boundedRuntimeId(childId), ...(parentChildId ? { parentChildId: boundedRuntimeId(parentChildId) } : {}),
         runner: input.backendName, sourceEventId: boundedRuntimeId(sourceEventId) }]
     }
+    if (type === LIVE_SERVED_MODEL) return served(stringValue(frame.model))
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}
     const kind = String(event.kind ?? '')
@@ -275,6 +291,12 @@ function liveStep(
       deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: `the agent asked a ${String(event.ask)} cli-bridge cannot publish; it was cancelled` }]
     }
+    if (kind === 'usage') {
+      const record = recordValue(event.record) ?? {}
+      // A subagent's calls are its task's, whatever model it ran on.
+      return native.wire === 'pi-rpc' ? served(piResponseIdentityFromEvent(record)?.model)
+        : record.parent_tool_use_id ? [] : served(claudeAnsweringModel(record))
+    }
     // Todos, commands, compaction and background notices are not a turn's output.
     return []
   }
@@ -316,7 +338,7 @@ function opencodeStep(
   const { run, sessionId, backendName } = input
   const live = liveStep(input, native, deferAnswer)
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: string }>()
-  const reportedModels = new Set<string>()
+  const served = servedModels(backendName)
   let processing = false
   let failure: string | null = null
   /** The current model call wrote answer text or called a tool. */
@@ -384,10 +406,7 @@ function opencodeStep(
       lastStep = { reason: part.reason, tokens: part.tokens, wrote }
       wrote = false
       const model = stringValue(event.model) ?? undefined
-      if (model && !reportedModels.has(model)) {
-        reportedModels.add(model)
-        out.push(raw({ type: 'raw', data: { model, provider_models: [model] } }))
-      }
+      out.push(...served(model))
       const usage = opencodeStepUsage(part)
       if (usage) out.push(raw(usageEnvironmentEvent({
         input: usage.input_tokens, freshInput: usage.fresh_input_tokens, cacheRead: usage.cache_read_input_tokens,

@@ -20,6 +20,41 @@ export function publicCodexText(log: string): string {
   return trace ? log.slice(0, trace.index) : log
 }
 
+/** A longer line is dropped whole: the reports are one short line each. */
+const REPORT_LINE_MAX = 64 * 1024
+
+/**
+ * The models Codex's server named in an app-server's JSON log (LOG_FORMAT=json), by turn. Codex core writes this line only
+ * when the response's own header names the requested model; a different one is the `model/rerouted` notification. The turn
+ * span alone is the configured model, and text inside a line (tool output, a prompt) is never read as evidence.
+ */
+export class CodexServedModels {
+  private line = ''
+  private readonly reports: { thread: unknown; turn: string; model: string }[] = []
+
+  append(chunk: string): void {
+    const lines = (this.line + chunk).split('\n')
+    this.line = lines.pop()!
+    // What follows of a dropped line must not parse as a line of its own.
+    if (this.line.length > REPORT_LINE_MAX) this.line = '!'
+    for (const line of lines) {
+      if (!line.includes('server reported model')) continue
+      let event: { level?: unknown; target?: unknown; fields?: { message?: unknown }; spans?: unknown } | null
+      try { event = JSON.parse(line) } catch { continue }
+      if (event?.level !== 'INFO' || event.target !== 'codex_core::session' || !Array.isArray(event.spans)) continue
+      const model = /^server reported model (\S+) \(matches requested model\)$/u.exec(String(event.fields?.message ?? ''))?.[1]
+      const turn = (event.spans as (Record<string, unknown> | null)[]).findLast((span) => span?.name === 'turn')
+      const id = turn?.['turn.id']
+      if (model && turn && turn.model === model && typeof id === 'string') this.reports.push({ thread: turn['thread.id'], turn: id, model })
+    }
+  }
+
+  /** What was reported for these turns of this thread; every report read so far is then forgotten. */
+  take(thread: string, turns: ReadonlySet<string>): string[] {
+    return this.reports.splice(0).filter((report) => report.thread === thread && turns.has(report.turn)).map((report) => report.model)
+  }
+}
+
 /** exec emits text even with LOG_FORMAT=json. A fresh process handles one turn,
  * including on resume. Bind its report to the JSONL thread, rejecting ambiguity. */
 export function confirmedExecReport(buffer: BoundedDiagnosticBuffer, thread: string | undefined) {

@@ -302,6 +302,12 @@ Pi rejects `maxVisibleOutputTokens` and `maxReasoningTokens` because its selecte
 
 `AgentProfile.model.metadata` is not a Pi token authority, and `metadata.maxTokens` is rejected.
 
+## Which model answered
+
+A turn names each model its runner says answered, once, as a raw event with `provider_models`; the run's result collects them.
+Claude's is on each of its own model calls' records, Pi's is its `responseModel`, and OpenCode's is on each step. Codex's is a `model/rerouted` notification, or the line its core logs when the response's header confirms the requested model.
+A subagent's model is not the run's. An ACP agent's usage record carries token counts and no model, and Exo's model is not known to be the provider's answer, so their turns name none.
+
 ## Prime native implementation
 
 One `prime-agent --mode rpc` serves every turn of a session, launched as a one-shot prime turn is: the same per-session HOME and agent dir, materialized `models.json`, MCP `settings.json`, profile flags and env allowlist, with stdin held open.

@@ -34,7 +34,6 @@ test('published cli-bridge provider discovers the default codex capability docum
   assert.equal('modelReroutes' in plain, false)
   const extended = await fetch(`${route}&include=modelReroutes`, { headers })
   assert.equal(extended.status, 200)
-  // Not promised while a kept-open Codex session reports no reroute (#609).
-  assert.equal('modelReroutes' in (await extended.json() as Record<string, unknown>), false)
+  assert.equal((await extended.json() as Record<string, unknown>).modelReroutes, true)
   assert.equal((await fetch(`${route}&include=everything`, { headers })).status, 400)
 })

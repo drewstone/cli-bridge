@@ -160,6 +160,12 @@ function claudeUsage(tokens: LiveUsage | undefined, cost: number | undefined): N
   }
 }
 
+/** The model that wrote an `assistant` record. Claude's own notices name `<synthetic>`, and an API error names no answer's model. */
+export function claudeAnsweringModel(record: { isApiErrorMessage?: unknown; message?: unknown }): string | undefined {
+  const model = (record.message as { model?: unknown } | undefined)?.model
+  return !record.isApiErrorMessage && typeof model === 'string' && model.trim() && model !== '<synthetic>' ? model : undefined
+}
+
 export function sanitizeUpstreamErrorDetail(detail: string | undefined): string {
   const fallback = 'provider returned an error result'
   if (!detail) return fallback
@@ -533,9 +539,9 @@ export class ClaudeBackend implements Backend {
 
         if (msg.type === 'assistant') {
           const a = msg as ClaudeStreamAssistant
-          const model = a.message?.model
+          const model = claudeAnsweringModel(a)
           const observation = JSON.stringify([a.message?.id, model])
-          if (!a.isApiErrorMessage && typeof model === 'string' && model.trim() && model !== '<synthetic>' && !observations.has(observation)) {
+          if (model && !observations.has(observation)) {
             observations.add(observation)
             yield { model, provider_models: [model] }
           }
