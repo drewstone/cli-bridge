@@ -145,7 +145,9 @@ it('settles a json_object run on the last JSON of its final message, and never s
   const fence = (label: string, body: string) => `\`\`\`${label}\n${body}\n\`\`\``
   const json = (value: unknown) => fence('json', JSON.stringify(value))
   const [draft, answer] = [{ approved: false }, { approved: true, body: 'Use:\n```ts\nx()\n```' }]
-  const checks = Array.from({ length: 2000 }, (_, id) => ({ id }))
+  // A long list, but under the 1,024 entries the event contract allows in one list. Past that the contract refuses the
+  // event, whichever JSON was chosen, and this case is only about which one is chosen.
+  const checks = Array.from({ length: 1000 }, (_, id) => ({ id }))
   const refused = undefined
   const messages: Array<[message: string, expected: unknown, chat?: boolean]> = [
     [`The answer follows.\n\n${json(answer)}\n\nThat covers the review.`, answer],
