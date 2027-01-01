@@ -1,5 +1,5 @@
 import type { ChatDelta } from '../backends/types.js'
-import type { RetainedEventRecord } from '../sessions/store.js'
+import type { RetainedEventRecord, StoredDelta } from '../sessions/store.js'
 
 /** Decode one durable one-shot event without accepting native-session events. */
 export function chatDeltaFromRetainedEvent(record: RetainedEventRecord): ChatDelta | null {
@@ -8,7 +8,8 @@ export function chatDeltaFromRetainedEvent(record: RetainedEventRecord): ChatDel
   if (!event.event || typeof event.event !== 'object' || Array.isArray(event.event)) {
     throw new Error(`persisted chat event ${JSON.stringify(record.envelope.eventId)} is invalid`)
   }
-  return event.event as ChatDelta
+  const { final_output_json: answer, ...delta } = event.event as StoredDelta
+  return answer === undefined ? delta : { ...delta, final_output: JSON.parse(answer) as unknown }
 }
 
 /** Restore the OpenAI stream face for one durable one-shot run. */

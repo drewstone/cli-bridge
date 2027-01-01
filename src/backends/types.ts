@@ -516,6 +516,11 @@ export interface ChatDelta {
   final_text?: string
   /** Bridge-owned JSON value, published only after successful source drain and process close. */
   final_output?: unknown
+  /**
+   * Only on a delta read back from the store after a restart: the fields its stored copy had no room for, and the start
+   * and end of the `final_output` among them as text. The live stream carries them whole. Set by fitRetainedDelta.
+   */
+  stored_cut?: { fields: string[]; preview?: string }
   /** Incremental text appended to the assistant message. */
   content?: string
   /**

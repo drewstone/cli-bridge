@@ -223,6 +223,59 @@ it('settles a json_object run on the last JSON of its final message, and never s
   }
 }, 60_000)
 
+it('gives a large answer whole, live and after a restart, and says so when the store had no room for it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-stored-cut-'))
+  const bin = join(root, 'native.cjs')
+  await writeFile(bin, nativeProcess)
+  await chmod(bin, 0o755)
+  const list = (length: number) => Array.from({ length }, (_, id) => ({ id }))
+  const answers: Record<string, unknown> = {
+    'a list of 2,000 objects': { checks: list(2000) },
+    'an object of 300 fields': Object.fromEntries(list(300).map(({ id }) => [`field${id}`, id])),
+    'a nesting of 30 levels': Array.from({ length: 30 }).reduce<object>((inner) => ({ inner }), {}),
+    'over 8,192 values': { groups: Array.from({ length: 10 }, () => list(500)) },
+    'a text of 20,000 characters': { report: 'x'.repeat(20_000) },
+    'more than an event holds': { report: 'x'.repeat(1_200_000) },
+  }
+  const tooLarge = 'more than an event holds'
+  const request = (index: number, stream: boolean) => ({ model: 'claude-code/protocol-fixture', cwd: root, mode: 'byob', stream,
+    messages: [{ role: 'user', content: 'a large answer' }], response_format: { type: 'json_object' }, run_id: `stored-cut-${index}` })
+  let server = await startServer(root, bin)
+  try {
+    for (const [index, [name, answer]] of Object.entries(answers).entries()) {
+      const message = JSON.stringify(answer)
+      await writeFile(join(root, 'native-case.json'), JSON.stringify([
+        { type: 'system', subtype: 'init', session_id: 'stored-cut-session' },
+        { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
+        { type: 'result', subtype: 'success', session_id: 'stored-cut-session', result: message, usage: { input_tokens: 1, output_tokens: 1 } },
+      ]))
+      const live = frames(await (await dispatch(server.url, request(index, true))).text())
+      expect.soft(live.find((frame) => frame.error ?? Object.hasOwn(frame, 'stored_cut')), name).toBeUndefined()
+      expect.soft(live.filter((frame) => Object.hasOwn(frame, 'final_output')).map((frame) => frame.final_output), name).toEqual([answer])
+    }
+    await server.stop()
+    server = await startServer(root, bin)
+    for (const [index, [name, answer]] of Object.entries(answers).entries()) {
+      const message = JSON.stringify(answer)
+      const events = await fetch(`${server.url}/v1/runs/stored-cut-${index}/events`, { headers: { 'Last-Event-ID': '0' } })
+      // The last frame has the answer or the mark that it was cut, and the finish reason either way.
+      const last = frames(await events.text()).at(-1)!
+      const response = await (await dispatch(server.url, request(index, false))).json() as Record<string, unknown>
+      for (const reply of [last, response]) {
+        expect.soft(reply, name).toMatchObject({ choices: [{ finish_reason: 'stop' }] })
+        expect.soft({ final_output: reply.final_output, stored_cut: reply.stored_cut }, name).toEqual(name === tooLarge
+          ? { final_output: undefined, stored_cut: { fields: ['final_output'], preview: expect.stringContaining(message.slice(0, 100)) } }
+          : { final_output: answer, stored_cut: undefined })
+      }
+      if (name !== tooLarge) expect.soft(response, name).toMatchObject({ choices: [{ message: { content: message } }] })
+    }
+    expect((await readFile(join(root, 'dispatches.txt'), 'utf8')).trim().split('\n')).toHaveLength(Object.keys(answers).length)
+  } finally {
+    await server.stop()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 30_000)
+
 it('refuses rotated and expired replay cursors after an actual native process completes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-native-cursor-'))
   const bin = join(root, 'native.cjs')

@@ -66,7 +66,7 @@ function withFittedStrings(event: StreamEvent, issues: Issues): StreamEvent {
 }
 
 /** Keeps the start, which names what ran, and more of the end, where a failure is reported. */
-function cut(text: string, max: number): string {
+export function cut(text: string, max: number): string {
   if (text.length <= max) return text
   const marker = `\n[… cut here: ${text.length} chars in all …]\n`
   const start = Math.floor((max - marker.length) / 4)

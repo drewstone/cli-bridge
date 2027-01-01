@@ -476,6 +476,7 @@ Reconnect with the same request and `Last-Event-ID: N` to receive only events af
 An ahead cursor returns `409 invalid_replay_cursor`.
 A cursor older than the retained window returns `410 expired_replay_cursor`; the bridge never silently restarts at event zero.
 `Last-Event-ID` is rejected for non-streaming responses because a single JSON response cannot express partial replay.
+After a Bridge restart, a replay reads the stored copy of a run. It holds an answer of up to about 1 MiB whole. Other texts, such as a tool's output, come back cut after 16,384 characters and say how long they were. An answer that did not fit has no `final_output`; the frame or response carries `stored_cut` instead: `{"fields":["final_output"],"preview":"<the answer's start and end as text>"}`.
 
 ### Asynchronous durable writes
 
