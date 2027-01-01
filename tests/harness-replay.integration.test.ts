@@ -145,6 +145,7 @@ it('settles a json_object run on the last JSON of its final message, and never s
   const fence = (label: string, body: string) => `\`\`\`${label}\n${body}\n\`\`\``
   const json = (value: unknown) => fence('json', JSON.stringify(value))
   const [draft, answer] = [{ approved: false }, { approved: true, body: 'Use:\n```ts\nx()\n```' }]
+  const checks = Array.from({ length: 2000 }, (_, id) => ({ id }))
   const refused = undefined
   const messages: Array<[message: string, expected: unknown, chat?: boolean]> = [
     [`The answer follows.\n\n${json(answer)}\n\nThat covers the review.`, answer],
@@ -168,9 +169,11 @@ it('settles a json_object run on the last JSON of its final message, and never s
     [`${json(draft)}\nCorrected:\n${fence('js', '[{"approved":true}]')}\nDone.`, refused],
     [`${json(draft)}\n> \`\`\`js\n> {"approved":true}\n> \`\`\`\nDone.`, refused],
     [`${json(draft)}\nUse \`\`\`foo\`\`\`, then\nCorrected:\n{"approved":true}\n${fence('sh', 'ls')}`, refused],
-    // The last member of a list that was cut off is a fragment, not the answer.
+    // The last member of a list or object that was cut off is a fragment, not the answer. A whole long list is one.
     ['Result:\n{"checks":[\n{"approved":true}', refused],
     ['{"checks":[\n{"id":1},\n{"approved":true}', refused],
+    ['Result:\n{"review":\n{"approved":true}', refused],
+    [`Result:\n{"checks":[\n${checks.map((check) => JSON.stringify(check)).join(',\n')}\n]}`, { checks }],
     // A chat answer keeps its own, narrower rule: only whole JSON or a json fence is a result.
     [`${fence('ts', 'print(x)')}\nThis prints:\n{"x":1}`, refused, true],
     ['Wrap it in ```json fences. Example:\n{"x":1}', refused, true],
