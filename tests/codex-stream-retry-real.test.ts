@@ -8,13 +8,16 @@ import { CodexBackend } from '../src/backends/codex.js'
 import type { ChatDelta } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import type { Spawner } from '../src/executors/types.js'
+import { closedNetwork, inBox } from './closed-network.js'
 
-const codexBin = process.env.CLI_BRIDGE_CODEX_CONFORMANCE_BIN ?? resolve('node_modules/.bin/codex')
+const codexBin = resolve('node_modules/.bin/codex')
 const cleanups: Array<() => void> = []
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
   vi.unstubAllEnvs()
 })
+
+closedNetwork(import.meta.url, it)
 
 /** One turn whose first `drops` model streams are cut after they started; Codex may retry twice. */
 async function turn(drops: number): Promise<{ deltas: ChatDelta[]; printed: Array<Record<string, any>>; requests: number }> {
@@ -59,7 +62,7 @@ async function turn(drops: number): Promise<{ deltas: ChatDelta[]; printed: Arra
   return { deltas, requests, printed: readFileSync(printed, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) }
 }
 
-it('completes a turn whose dropped stream Codex retried', async () => {
+it.skipIf(!inBox)('completes a turn whose dropped stream Codex retried', async () => {
   const { deltas, printed, requests } = await turn(1)
   expect(requests).toBe(2)
   expect(printed.map((event) => event.type)).toEqual(expect.arrayContaining(['error', 'turn.completed']))
@@ -68,7 +71,7 @@ it('completes a turn whose dropped stream Codex retried', async () => {
   expect(deltas.at(-1)).toMatchObject({ finish_reason: 'stop' })
 }, 90_000)
 
-it('fails a turn whose every stream dropped, with the last error Codex gave', async () => {
+it.skipIf(!inBox)('fails a turn whose every stream dropped, with the last error Codex gave', async () => {
   const { deltas, printed, requests } = await turn(Infinity)
   expect(requests).toBe(3)
   const failed = printed.find((event) => event.type === 'turn.failed')
