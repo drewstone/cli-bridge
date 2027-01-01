@@ -791,6 +791,11 @@ export interface NativeSession {
   lastTurnEnded?(): boolean
   /** The runner answered in this session, so its own store holds a history that a new process can continue by id. */
   hasHistory?(): boolean
+  /**
+   * Between turns: something the runner started still runs (a background command, a subagent), or it works by itself, and
+   * ending its process would end that. A session without this is never ended to free its executor slot.
+   */
+  working?(): boolean
   onClose(listener: (reason: Error) => void): () => void
   /** Resolves once the closed runner and everything it started have ended, except what {@link leftBehind} says. */
   whenClosed(): Promise<void>

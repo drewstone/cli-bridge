@@ -25,8 +25,8 @@ export interface TurnLaneOptions {
 export interface TurnLaneTicket {
   /** Hand the lane to the next waiter now. */
   release(): void
-  /** Hand the lane over once `settled` resolves or rejects. */
-  releaseAfter(settled: Promise<unknown>): void
+  /** Hand the lane over once `settled` resolves or rejects. Resolves when that is done. */
+  releaseAfter(settled: Promise<unknown>): Promise<void>
 }
 
 export class TurnLanes {
@@ -53,7 +53,8 @@ export class TurnLanes {
     }
     const predecessor = existingLane?.tail ?? Promise.resolve()
     const lane = existingLane ?? { tail: Promise.resolve(), queued: 0 }
-    if (existingLane && options.queue) lane.queued += 1
+    const counted = existingLane !== undefined && options.queue === true
+    if (counted) lane.queued += 1
     let release!: () => void
     const current = new Promise<void>((resolve) => {
       release = resolve
@@ -64,7 +65,7 @@ export class TurnLanes {
     try {
       if (waiting) {
         await waitForTurnLane(predecessor, options.signal, this.queueTimeoutMs)
-        lane.queued -= 1
+        if (counted) lane.queued -= 1
         waiting = false
       } else if (options.signal?.aborted) {
         throw admissionAborted()
@@ -74,7 +75,7 @@ export class TurnLanes {
       }
     } catch (error) {
       if (waiting) {
-        lane.queued -= 1
+        if (counted) lane.queued -= 1
         if (lane.tail === current) lane.tail = predecessor
         void predecessor.then(release, release)
       } else {
@@ -90,7 +91,7 @@ export class TurnLanes {
       },
       releaseAfter: (settled) => {
         void settled.then(release, release)
-        void current.then(() => this.forget(id, lane, current))
+        return current.then(() => this.forget(id, lane, current))
       },
     }
   }

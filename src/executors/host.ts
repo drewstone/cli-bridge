@@ -17,8 +17,9 @@
  *
  * A slot is held for the lifetime of the SPAWNED PROCESS, which for a retained
  * backend (pi) is the whole live SESSION — spawn to session termination,
- * including the idle time between turns. Size the cap at peak live sessions,
- * not at peak concurrent turns.
+ * including the idle time between turns. A runner that can continue its session
+ * in a new process gives its slot up when another spawn waits (idle-places.ts);
+ * for the others, size the cap at peak live sessions, not at peak concurrent turns.
  *
  * Limits: `HostExecutorLimits` in ../config.ts, read from the environment on
  * first use and replaced by `configureHostExecutor` when a server starts.
@@ -29,6 +30,7 @@ import { once } from 'node:events'
 import { spawnCaptured as spawn } from './raw-capture.js'
 import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { IdlePlaces } from './idle-places.js'
 import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
 import { ParentedCommand, withParent } from './parented-command.js'
 import { recordRunStop } from './run-stops.js'
@@ -44,6 +46,8 @@ interface Waiter {
 class HostSemaphore {
   private inFlight = 0
   private readonly waiters: Waiter[] = []
+  /** A lowered bound drains held slots before it admits a waiter, so those must come back too. */
+  readonly idle = new IdlePlaces(() => this.waiters.length && this.waiters.length + Math.max(0, this.inFlight - this.max))
   /** Cumulative counters for /metrics. */
   acquires = 0
   timeouts = 0
@@ -111,6 +115,7 @@ class HostSemaphore {
       this.waiters.push(waiter)
       signal?.addEventListener('abort', onAbort, { once: true })
       if (signal?.aborted) onAbort()
+      else this.idle.reclaim()
     })
   }
 
@@ -267,12 +272,20 @@ async function takeHostPlace(opts: SpawnOpts): Promise<{ end(): void; slot?: Exe
   await hostSemaphore().acquire(opts.acquireDeadlineMs, opts.signal)
   let held = true
   let resuming: Promise<boolean> | null = null
-  const giveBack = (): void => { if (held) { held = false; hostSemaphore().release() } }
+  const place = {}
+  const giveBack = (): void => {
+    if (!held) return
+    held = false
+    hostSemaphore().idle.gone(place)
+    hostSemaphore().release()
+  }
   return {
     end: () => { ended = true; giveBack() },
     slot: {
       park: () => { if (!resuming) giveBack() },
+      offer: (runner) => { if (held) hostSemaphore().idle.offer(place, runner) },
       resume: (deadlineMs, signal) => {
+        hostSemaphore().idle.withdraw(place)
         if (ended) return Promise.reject(new Error('the host process has exited and holds no executor slot'))
         if (held) return Promise.resolve(false)
         // One wait per parked place: a second caller joins it instead of taking a second place.

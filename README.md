@@ -1300,8 +1300,11 @@ binary file it measured. An older Bridge ignores that file.
 
 **A slot is held per live SESSION on a retained backend, not per turn.**
 For `pi`, the RPC child holds its slot from spawn to session termination, including the idle time between turns.
-Size `BRIDGE_HOST_MAX_CONCURRENCY` against peak concurrent live sessions — leads plus workers — not against peak concurrent turns. An account-admitted fleet can set both `BRIDGE_HOST_MAX_CONCURRENCY=0` and `BRIDGE_HOST_CHAT_MAX_ACTIVE=0` to admit every turn; uncapped admission uses `BRIDGE_HOST_CHAT_RESERVED_ACTIVE=0` (also its default in that mode). Actual process lifetimes and cancellation still own release.
-A fleet of one lead and three workers holds four slots for the whole run, so the default cap of 4 is already full and a fifth session waits.
+An open Claude Code or Codex session keeps its slot between turns too, until somebody else waits for one.
+Then the bridge ends the runner that has been idle longest, and that session's next turn starts a new process that continues it with its memory.
+A runner stays while a turn of its session runs or waits, while a command or subagent it started still runs, and while the bridge captures its native evidence.
+For every other backend, size `BRIDGE_HOST_MAX_CONCURRENCY` against peak concurrent live sessions — leads plus workers — not against peak concurrent turns. An account-admitted fleet can set both `BRIDGE_HOST_MAX_CONCURRENCY=0` and `BRIDGE_HOST_CHAT_MAX_ACTIVE=0` to admit every turn; uncapped admission uses `BRIDGE_HOST_CHAT_RESERVED_ACTIVE=0` (also its default in that mode). Actual process lifetimes and cancellation still own release.
+A `pi` fleet of one lead and three workers holds four slots for the whole run, so the default cap of 4 is already full and a fifth session waits.
 One-shot backends (`claude`, `codex`, `opencode`, `kimi-code`, `gemini`) hold a slot only for the turn.
 On a single-user Bridge (`BRIDGE_HOST_CONFIGURATION=user`) an open Claude Code or Codex session holds a slot only while one of its turns runs.
 Between turns its runner stays alive and holds none, so `BRIDGE_HOST_MAX_CONCURRENCY` bounds running turns there, not open conversations.

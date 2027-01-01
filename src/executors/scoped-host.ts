@@ -60,6 +60,7 @@ import { promisify } from 'node:util'
 import { withLineageEnv } from '../trace/lineage.js'
 import { executorSaturatedError, hostSpawner, sanitizeHostEnv, spawnPassthroughKeys } from './host.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
+import { IdlePlaces, type IdleRunner } from './idle-places.js'
 import { scopePopulated } from './owned-cgroup.js'
 import { recordRunStop } from './run-stops.js'
 import { killTree, retryCleanupUntilSuccessful } from './process-tree.js'
@@ -132,6 +133,13 @@ export class ScopedSemaphore {
   private inFlight = 0
   private bulkInFlight = 0
   private readonly waiters: Record<'reserved' | 'bulk', Waiter[]> = { reserved: [], bulk: [] }
+  /** The lane each offered place was taken in. */
+  private readonly lanes = new WeakMap<object, 'reserved' | 'bulk'>()
+  readonly idle = new IdlePlaces(() => {
+    const queued = this.waiters.reserved.length + this.waiters.bulk.length
+    return queued && queued + Math.max(0, this.inFlight - this.max)
+  // While bulk work fills its share, a place of the reserved lane is of no use to a bulk waiter.
+  }, (place) => this.waiters.reserved.length > 0 || this.lanes.get(place) === 'bulk' || this.bulkInFlight < this.max - this.reserved)
   acquires = 0
   timeouts = 0
 
@@ -216,7 +224,14 @@ export class ScopedSemaphore {
       queue.push(waiter)
       signal?.addEventListener('abort', onAbort, { once: true })
       if (signal?.aborted) onAbort()
+      else this.idle.reclaim()
     })
+  }
+
+  /** A place whose process only waits for its next work (`ExecutorSlot.offer`). */
+  offer(place: object, admissionClass: 'reserved' | 'bulk', runner: IdleRunner): void {
+    this.lanes.set(place, admissionClass)
+    this.idle.offer(place, runner)
   }
 
   /** A request may shorten or lengthen the wait, never past the server cap. */
@@ -509,11 +524,13 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   if (!opts.probe) await scopedSemaphore().acquire(admissionClass, opts.acquireDeadlineMs, opts.signal)
   // The place is given back once the process is gone, and while it is parked (`ExecutorSlot`), as on the host executor.
   let held = opts.probe !== true
+  const place = {}
   let ended = false
   let resuming: Promise<boolean> | null = null
   const giveBack = (): void => {
     if (!held) return
     held = false
+    scopedSemaphore().idle.gone(place)
     scopedSemaphore().release(admissionClass)
   }
   const releaseSemaphore = (): void => {
@@ -522,7 +539,9 @@ export const scopedHostSpawner: Spawner = async (bin, args, opts) => {
   }
   const slot: ExecutorSlot | undefined = opts.probe ? undefined : {
     park: () => { if (!resuming) giveBack() },
+    offer: (runner) => { if (held) scopedSemaphore().offer(place, admissionClass, runner) },
     resume: (deadlineMs, signal) => {
+      scopedSemaphore().idle.withdraw(place)
       if (ended) return Promise.reject(new Error('the scoped process has exited and holds no executor slot'))
       if (held) return Promise.resolve(false)
       // One wait per parked place: a second caller joins it instead of taking a second place.

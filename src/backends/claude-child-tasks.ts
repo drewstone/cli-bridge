@@ -30,6 +30,10 @@ export class ClaudeChildTasks {
   private readonly byToolCall = new Map<string, string>()
   /** A child's tool call id to the tool call id of the task that made it: a nested task's parent. */
   private readonly callers = new Map<string, string>()
+  /** Every task that has started and not ended, a background shell too. */
+  private readonly open = new Set<string>()
+
+  get running(): boolean { return this.open.size > 0 }
 
   /** Whether a subagent made this tool call: it is the child's own transcript, not a part of the run's message. */
   madeCall(toolCallId: string): boolean { return this.callers.has(toolCallId) }
@@ -52,6 +56,11 @@ export class ClaudeChildTasks {
     const subtype = stringValue(event.subtype)
     const taskId = stringValue(event.task_id)
     const sourceEventId = stringValue(event.uuid)
+    if (taskId && subtype === 'task_started') this.open.add(taskId)
+    else if (taskId && (subtype === 'task_updated' || subtype === 'task_notification')) {
+      const said = STATUS[stringValue(subtype === 'task_updated' ? recordValue(event.patch)?.status : event.status) ?? '']
+      if (said && said !== 'running') this.open.delete(taskId)
+    }
     if (!subtype?.startsWith('task_') || !taskId || !sourceEventId) return null
     const written = Date.parse(stringValue(event.written_at) ?? '')
     const now = Number.isFinite(written) ? written : Date.now()

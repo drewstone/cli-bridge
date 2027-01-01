@@ -31,6 +31,8 @@ interface Seen { status: ChildTaskStatus; native: string; at: number; source: st
 export class CodexChildTasks {
   private readonly tasks = new Map<string, Task>()
 
+  get running(): boolean { return [...this.tasks.values()].some(({ status }) => status === 'started' || status === 'running') }
+
   /** Read one notification: an item of the parent thread, or a turn boundary of a child's own. */
   read(method: string, params: Record<string, unknown>, parentThreadId: string): ChildTaskUpdate[] {
     const ofParent = params.threadId === undefined || params.threadId === parentThreadId
