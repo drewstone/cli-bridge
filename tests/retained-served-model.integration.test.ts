@@ -9,9 +9,14 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { StreamEvent } from '@tangle-network/agent-interface'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../src/backends/live-session-native.js'
+import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
+import { openNativeSession } from '../src/backends/live-session-native.js'
+import { piNativeCapabilities } from '../src/backends/pi-native-start.js'
+import { rowLaunch } from '../src/backends/wire-backend.js'
+import { hostSpawner } from '../src/executors/host.js'
 import type { Run } from '../src/runs/registry.js'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 import { canonicalTurn, type NativeTurnInput } from '../src/sessions/retained/native-turn.js'
@@ -69,16 +74,37 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   send({ method: 'turn/started', params: { threadId, turn: { ...turn, status: 'inProgress' } } })
   for (const step of params.input[0].text.split(' ')) {
     const [what, model] = step.split(':')
-    const reroute = (thread) => send({ method: 'model/rerouted', params: { threadId: thread, turnId: turn.id, fromModel: 'codex-configured', toModel: model, reason: 'highRiskCyberActivity' } })
+    const reroute = (thread, turnId = turn.id) => send({ method: 'model/rerouted', params: { threadId: thread, turnId, fromModel: 'codex-configured', toModel: model, reason: 'highRiskCyberActivity' } })
     if (what === 'call') log(model, turn.id, threadId)
     if (what === 'rerouted') reroute(threadId)
     if (what === 'child') { log(model, 'child-turn', 'thread-child'); reroute('thread-child') }
     if (what === 'stale') log(model, 'turn-of-before', threadId)
+    if (what === 'late') reroute(threadId, 'turn-' + (turns - 1))
+    if (what === 'after') setTimeout(() => reroute(threadId), 300)
     if (what === 'quoted') log(model, turn.id, threadId, { target: 'codex_core::tasks' })
   }
   send({ method: 'item/agentMessage/delta', params: { threadId, turnId: turn.id, itemId: 'message-' + turns, delta: 'said' } })
   // The log is a pipe of its own; Codex writes a call's line as its answer begins, long before the turn ends.
   setTimeout(() => send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } } }), 200)
+})
+`
+
+const pi = String.raw`
+const readline = require('node:readline')
+const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, type, message } = JSON.parse(line)
+  emit({ type: 'response', id, command: type, success: true, data: type === 'get_state' ? { sessionId: 'pi-session' } : {} })
+  if (type !== 'prompt') return
+  for (const step of message.split(' ')) {
+    const said = { role: 'assistant', model: 'configured', ...(step.startsWith('call:') ? { responseModel: step.slice(5) } : {}), content: [{ type: 'text', text: 'said' }], stopReason: 'stop' }
+    emit({ type: 'message_start', message: { ...said, content: [] } })
+    emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'said' } })
+    emit({ type: 'message_end', message: said })
+    emit({ type: 'turn_end', message: said, toolResults: [] })
+  }
+  emit({ type: 'agent_end', messages: [] })
+  emit({ type: 'agent_settled' })
 })
 `
 
@@ -180,26 +206,33 @@ it("does not take another turn's line of Codex's log, or another part's, for thi
   expect(await turn(await open('codex/codex-configured'), 'stale:model-a quoted:model-b')).toEqual([])
 }, 60_000)
 
+it("does not name a switch of the turn before that arrives late, between the turns or within the next one", async () => {
+  const id = await open('codex/codex-configured')
+  expect(await turn(id, 'call:model-a after:model-b')).toEqual([['model-a']])
+  await sleep(300)
+  expect(await turn(id, 'late:model-c call:model-a')).toEqual([['model-a']])
+}, 60_000)
+
 it("names Pi's response model, and never the configured one beside it", async () => {
-  const pi = async (messages: Record<string, unknown>[]): Promise<unknown[]> => {
-    const input = {
-      native: Object.create(LiveNativeSession.prototype, {
-        launch: { value: { kind: 'pi-rpc' } },
-        captureTurn: { value: undefined },
-        turn: { value: async function* () {
-          for (const message of messages) yield { type: LIVE_WIRE_EVENT, event: { kind: 'usage', scope: 'call', record: { type: 'message_end', message } } }
-          yield { type: LIVE_TURN_SETTLED }
-        } },
-      }) as LiveNativeSession,
-      run: { id: 'run-pi', signal: new AbortController().signal } as unknown as Run,
-      sessionId: 'session-pi', prompt: 'go', backendName: 'pi', providerName: 'pi', environmentId: 'environment-pi', content: { next: 0 },
-      interactions: {} as NativeTurnInput['interactions'], interactionPolicy: 'unattended-allow', answerInteraction: async () => {},
-    } satisfies NativeTurnInput
+  await writeFile(join(root, 'pi.cjs'), pi)
+  const native = await openNativeSession(rowLaunch(HARNESS_ROWS.pi, 'pi-rpc'),
+    await hostSpawner(process.execPath, [join(root, 'pi.cjs')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: root }),
+    { name: 'pi', capabilities: piNativeCapabilities(), cwd: root, mcpServers: [], resumeSessionId: null, requestTimeoutMs: 10_000, cleanup: async () => {} })
+  const ask = async (prompt: string): Promise<unknown[]> => {
     const events: StreamEvent[] = []
-    for await (const { event } of canonicalTurn(input)) events.push(event)
+    for await (const { event } of canonicalTurn({
+      native, prompt, run: { id: 'run-pi', signal: new AbortController().signal } as unknown as Run,
+      sessionId: 'session-pi', backendName: 'pi', providerName: 'pi', environmentId: 'environment-pi', content: { next: 0 },
+      interactions: {} as NativeTurnInput['interactions'], interactionPolicy: 'unattended-allow', answerInteraction: async () => {},
+    })) events.push(event)
+    expect(events.at(-1)).toMatchObject({ type: 'status', status: 'completed' })
     return named(events)
   }
-  expect(await pi([{ role: 'assistant', model: 'configured', responseModel: 'answered' }, { role: 'assistant', model: 'configured', responseModel: 'answered' }]))
-    .toEqual([['answered']])
-  expect(await pi([{ role: 'assistant', model: 'configured' }])).toEqual([])
-})
+  try {
+    expect(await ask('call:model-a call:model-a')).toEqual([['model-a']])
+    expect(await ask('call:model-b')).toEqual([['model-b']])
+    expect(await ask('unnamed')).toEqual([])
+  } finally {
+    await native.close()
+  }
+}, 60_000)

@@ -557,6 +557,7 @@ export class LiveNativeSession implements NativeSession {
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
     this.codexModels.turns.clear()
+    this.codexModels.named.length = 0
     if (this.launch.kind === 'claude-stream') {
       try {
         await this.enterClaudeMode(live, options?.permissionMode)
@@ -997,10 +998,12 @@ export class LiveNativeSession implements NativeSession {
     const thread = this.live?.nativeSessionId
     if (!thread || typeof method !== 'string' || !params || typeof params !== 'object') return
     this.childUpdates.push(...this.codexChildren.read(method, params as Record<string, unknown>, thread))
-    const { threadId, item, turn, toModel } = params as { threadId?: unknown; item?: { type?: unknown; id?: unknown; text?: unknown }
+    const { threadId, turnId, item, turn, toModel } = params as { threadId?: unknown; turnId?: unknown; item?: { type?: unknown; id?: unknown; text?: unknown }
       turn?: { id?: unknown }; toModel?: unknown }
     if (method === 'turn/started' && threadId === thread && typeof turn?.id === 'string') this.codexModels.turns.add(turn.id)
-    if (method === 'model/rerouted' && threadId === thread && typeof toModel === 'string' && toModel && this.turnState) this.codexModels.named.push(toModel)
+    // One that arrives after its turn ended is not the next turn's.
+    if (method === 'model/rerouted' && threadId === thread && typeof turnId === 'string' && this.codexModels.turns.has(turnId)
+      && typeof toModel === 'string' && toModel) this.codexModels.named.push(toModel)
     if (method === 'item/completed' && threadId === thread && item?.type === 'plan')
       this.codexThread.plan = { id: String(item.id), text: typeof item.text === 'string' ? item.text : '' }
   }
