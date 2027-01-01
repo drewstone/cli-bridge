@@ -60,28 +60,15 @@ async function sameProcess({ pid, started }) {
   }
 }
 
-// Delegate metadata to the installed real Codex. Any inference launch is an OS-visible failure,
-// never a fabricated model response or an opportunity to spend a user's account.
-test('real native catalog and HTTP/SSE admission refuse API, signed-out and changed native routes', { timeout: 60_000 }, async () => {
-  await access(nativeCodex)
-  const root = await mkdtemp(join(tmpdir(), 'bridge-native-catalog-'))
-  const previous = { ...process.env }
-  let server
-  try {
-    const home = join(root, 'home'), codexHome = join(home, '.codex'), workspace = join(root, 'workspace')
-    await Promise.all([mkdir(codexHome, { recursive: true }), mkdir(workspace)])
-    for (const key of ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL']) delete process.env[key]
-    Object.assign(process.env, { HOME: home, CODEX_HOME: codexHome })
-    const configFile = join(codexHome, 'config.toml')
-    await writeFile(configFile, 'model_provider="openai"\nmodel="native-config-canary"\ncli_auth_credentials_store="file"\n')
-    const attempted = join(root, 'inference-attempted')
-    const wrapper = join(root, 'codex-readonly')
-    const methods = join(root, 'metadata-methods'), hold = join(root, 'hold-metadata'), blocked = join(root, 'metadata-blocked')
-    await writeFile(wrapper, `#!${process.execPath}
+async function metadataProxy(root, attempted, holdMethod, model) {
+  const wrapper = join(root, 'codex-readonly')
+  const methods = join(root, 'metadata-methods'), hold = join(root, 'hold-metadata'), blocked = join(root, 'metadata-blocked')
+  await writeFile(wrapper, `#!${process.execPath}
 const { spawn } = require('node:child_process');
 const { appendFileSync, writeFileSync, existsSync } = require('node:fs');
 const args = process.argv.slice(2);
 const metadata = args[0] === 'app-server';
+if (metadata) args.push(...${JSON.stringify(model ? ['-c', 'model=' + JSON.stringify(model)] : [])});
 if (!metadata && args[0] !== '--version' && !(args[0] === 'login' && args[1] === 'status')) {
   writeFileSync(${JSON.stringify(attempted)}, 'attempted'); process.exit(125);
 }
@@ -97,8 +84,8 @@ if (metadata) {
         writeFileSync(${JSON.stringify(attempted)}, message.method); child.kill('SIGKILL'); process.exit(125);
       }
     }
-    if (message.method === 'config/read' && existsSync(${JSON.stringify(hold)})) {
-      writeFileSync(${JSON.stringify(blocked)}, 'waiting for cancellation'); return;
+    if (message.method === ${JSON.stringify(holdMethod)} && existsSync(${JSON.stringify(hold)})) {
+      writeFileSync(${JSON.stringify(blocked)}, 'held'); return;
     }
     child.stdin.write(line + String.fromCharCode(10));
   });
@@ -107,6 +94,25 @@ if (metadata) {
 child.on('error', () => process.exit(126));
 child.on('close', code => process.exit(code ?? 0));
 `, { mode: 0o700 })
+  return { wrapper, methods, hold, blocked }
+}
+
+// Delegate metadata to the installed real Codex. Any inference launch is an OS-visible failure,
+// never a fabricated model response or an opportunity to spend a user's account.
+test('real native catalog and HTTP/SSE admission refuse API, signed-out and changed native routes', { timeout: 60_000 }, async () => {
+  await access(nativeCodex)
+  const root = await mkdtemp(join(tmpdir(), 'bridge-native-catalog-'))
+  const previous = { ...process.env }
+  let server
+  try {
+    const home = join(root, 'home'), codexHome = join(home, '.codex'), workspace = join(root, 'workspace')
+    await Promise.all([mkdir(codexHome, { recursive: true }), mkdir(workspace)])
+    for (const key of ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL']) delete process.env[key]
+    Object.assign(process.env, { HOME: home, CODEX_HOME: codexHome })
+    const configFile = join(codexHome, 'config.toml')
+    await writeFile(configFile, 'model_provider="openai"\nmodel="native-config-canary"\ncli_auth_credentials_store="file"\n')
+    const attempted = join(root, 'inference-attempted')
+    const { wrapper, methods, hold, blocked } = await metadataProxy(root, attempted, 'config/read')
     const config = { ...loadConfig({ BRIDGE_DATA_DIR: join(root, 'state'), BRIDGE_BACKENDS: 'codex,pi,passthrough', CODEX_BIN: wrapper, OPENAI_API_KEY: 'public-catalog-only-canary',
       BRIDGE_BEARER: 'native-catalog-public-test-bearer', BRIDGE_TRACE: 'off', BRIDGE_SUBSCRIPTIONS_ONLY: '1' }), port: 0 }
     const unused = join(root, 'catalog-only-state')
@@ -142,6 +148,8 @@ child.on('close', code => process.exit(code ?? 0));
     assert.equal(configured.provider, 'openai')
     assert.equal(configured.default, true)
     assert.equal(configured.authentication.status, 'signed_out')
+    assert.deepEqual(catalog.data.filter((row) => row.backend === 'codex').map((row) => row.id),
+      ['codex/default', configured.id], 'a signed-out runner must not advertise subscription choices')
     const request = async (body, extra = {}) => fetch(`${server.url}/v1/chat/completions`, { method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify({ model: 'codex/openai/native-config-canary', cwd: workspace, messages: [{ role: 'user', content: 'must never run' }], ...body }) })
     const refusal = async (response, cause) => {
       assert.equal(response.status, 403)
@@ -345,6 +353,35 @@ test('mandatory GTR Codex native deadline default and caller overrides stop befo
     assert.equal(native.provider, 'openai', 'precondition: the real native route must select OpenAI')
     assert.equal(native.authentication.status, 'authenticated', 'precondition: an existing actual native account must be authenticated')
     assert.equal(native.authentication.authMode, 'subscription', 'precondition: the account must be an actual native subscription')
+    const codex = models.data.filter((row) => row.backend === 'codex')
+    assert.equal(codex.filter((row) => row.default).length, 1)
+    assert.equal(new Set(codex.map((row) => row.id)).size, codex.length)
+    const choices = codex.filter((row) => !row.default && row.id !== 'codex/default')
+    assert.ok(choices.length, 'the multi-model subscription must also expose its other visible Codex choices')
+    for (const choice of choices) {
+      assert.match(choice.id, /^codex\/[^/]+$/)
+      assert.equal(choice.provider, native.provider)
+      assert.deepEqual(choice.authentication, native.authentication)
+    }
+    // Pin a non-default model and hold only the optional model/list request.
+    const chosen = choices[0].id
+    const proxy = await metadataProxy(root, attempted, 'model/list', chosen.slice('codex/'.length))
+    await writeFile(proxy.hold, 'stall discovery')
+    const stalled = (signal) => listLocalModels({ config: loadConfig({ ...options, CODEX_BIN: proxy.wrapper }), cwd: workspace, signal })
+    const fallback = await stalled(AbortSignal.timeout(8_000))
+    await access(proxy.blocked)
+    assert.deepEqual(fallback.map((row) => row.id), ['codex/default', chosen])
+    assert.deepEqual(fallback.find((row) => row.default), { ...native, id: chosen })
+
+    await rm(proxy.blocked)
+    const controller = new AbortController()
+    await Promise.all([
+      assert.rejects(stalled(controller.signal), { name: 'AbortError' }),
+      until(() => access(proxy.blocked).then(() => true, () => false), 'model/list did not start', 10_000)
+        .then(() => controller.abort()),
+    ])
+    await until(async () => (await fixtureProcesses(proxy.wrapper)).length === 0, 'stalled model listing survived cancellation')
+
     const request = async (id, execution = {}) => {
       const response = await fetch(`${server.url}/v1/chat/completions`, { method: 'POST', headers, signal: AbortSignal.timeout(60_000),
         body: JSON.stringify({ model: 'codex/default', cwd: workspace, run_id: id, messages: [{ role: 'user', content: 'must never run' }],

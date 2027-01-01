@@ -159,7 +159,7 @@ export class CodexBackend implements NativeSessionBackend {
   }
 
   /** The existing app-server transport reads the exact native route; it never creates a thread or turn. */
-  readonly readCatalog: CodexCatalogReader = async ({ model, cwd, env, flags, signal }): Promise<NativeModelFacts> => {
+  readonly readCatalog: CodexCatalogReader = async ({ model, cwd, env, flags, signal, listModels }): Promise<NativeModelFacts> => {
     if (this.spawner.executionEnvironment !== 'host') return { provider: null, status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' }
     signal?.throwIfAborted()
     const args = ['app-server', '--listen', 'stdio://']
@@ -177,7 +177,8 @@ export class CodexBackend implements NativeSessionBackend {
     try {
       native = new CodexContextTransfer(await this.spawner(this.opts.bin, args, { signal: bounded, stdio: ['pipe', 'pipe', 'pipe'], cwd, env: effectiveEnv }), undefined, bounded, () => {})
       await native.initialize()
-      const facts = await native.readNativeFacts(cwd)
+      const facts = await native.readNativeFacts(cwd, listModels)
+      signal?.throwIfAborted()
       if (effectiveEnv.CODEX_API_KEY?.trim()) Object.assign(facts, { status: 'configured', authMode: 'api_key', fix: process.env.CODEX_API_KEY === effectiveEnv.CODEX_API_KEY ? 'unset CODEX_API_KEY' : 'codex login status' })
       if (effectiveEnv.OPENAI_BASE_URL || effectiveEnv.CODEX_ACCESS_TOKEN) Object.assign(facts, { status: 'unknown', authMode: 'unknown', source: 'native_status', fix: 'codex login status' })
       return facts
