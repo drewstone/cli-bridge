@@ -8,10 +8,12 @@
 
 import {
   agentStructuredOutputReceiptSchema,
+  CONTRACT_MAX_JSON_BYTES,
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
   interactionRequestDigest,
+  isBoundedEventContentJson,
   permissionAnswerSpec,
   type AgentEnvironmentEvent,
   type DurablePlan,
@@ -31,7 +33,7 @@ import {
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
-import { growPart, type OpenPart } from '../../runs/fit-event.js'
+import { growPart, STRUCTURED_OUTPUT_TOO_LARGE, wholeValue, type OpenPart } from '../../runs/fit-event.js'
 import type { Run } from '../../runs/registry.js'
 import { claudeAnsweringModel, sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
@@ -166,6 +168,26 @@ function settledStatus(failure: string | null): StreamEvent {
 }
 
 /**
+ * How a turn that owes a structured result ends. The result is whole: as its receipt, or, when the receipt's limits on
+ * lists, fields, depth or texts refuse it, with its JSON text as `value_json` in place of `value`. One that no event can
+ * hold is sent as the answer's text and the turn fails: a caller that asked for a result never reads `completed` without one.
+ */
+function structuredEnd(input: NativeTurnInput, schemaDigest: string, value: unknown, missing: string): StreamEvent[] {
+  if (!recordValue(value)) return [settledStatus(missing)]
+  const carried = (field: Record<string, unknown>) => ({ type: 'raw' as const, backend: input.backendName,
+    event: { type: 'structured_output', data: { schemaDigest, ...field } } })
+  const field = wholeValue('value', value, (candidate) => 'value' in candidate
+    ? agentStructuredOutputReceiptSchema.safeParse({ schemaDigest, ...candidate }).success
+    : isBoundedEventContentJson(carried(candidate)))
+  if (field) return [carried(field), settledStatus(null)]
+  const answer = JSON.stringify(value)
+  const size = Buffer.byteLength(JSON.stringify(carried({ value_json: answer })))
+  return [...textEvents('text', input, { index: input.content.next++, text: '' }, answer),
+    settledStatus(`${STRUCTURED_OUTPUT_TOO_LARGE}: the structured answer takes ${size.toLocaleString('en-US')} bytes in an event, `
+      + `and one event holds at most ${CONTRACT_MAX_JSON_BYTES.toLocaleString('en-US')}; the whole answer is in this turn's text`)]
+}
+
+/**
  * OpenClaw's step: each answered `openclaw agent` call of the turn (the prompt, and any `/steer`) is
  * one text part with that call's usage; the settle frame ends the turn with the first failure.
  */
@@ -221,7 +243,7 @@ function liveStep(
   return (frame) => {
     const type = String(frame.type ?? '')
     if (type === LIVE_TURN_SETTLED) {
-      let failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
+      const failure = typeof frame.error === 'string' ? sanitizeUpstreamErrorDetail(frame.error)
         : frame.stopReason === 'refusal' ? 'the agent refused the prompt' : null
       const usage = recordValue(frame.usage)
       const read = (key: string) => numberValue(usage?.[key]) ?? undefined
@@ -229,12 +251,9 @@ function liveStep(
       const out: StreamEvent[] = counted ? [raw(usageEnvironmentEvent({ input: read('input'), output: read('output'), reasoning: read('reasoning'),
         cacheRead: read('cacheRead'), cacheWrite: read('cacheWrite') }, undefined))] : []
       // A session launched with an output schema owes a structured value at every successful turn's end.
-      if (native.outputSchemaDigest !== undefined && failure === null) {
-        const receipt = agentStructuredOutputReceiptSchema.safeParse({ schemaDigest: native.outputSchemaDigest, value: frame.structured })
-        if (!receipt.success) failure = `${input.backendName} completed without the required native structured output`
-        else out.push(raw({ type: 'structured_output', data: receipt.data }))
-      }
-      return [...out, settledStatus(failure)]
+      return [...out, ...(native.outputSchemaDigest !== undefined && failure === null
+        ? structuredEnd(input, native.outputSchemaDigest, frame.structured, `${input.backendName} completed without the required native structured output`)
+        : [settledStatus(failure)])]
     }
     if (type === LIVE_CHILD_TASK) {
       const { childId, parentChildId, sourceEventId, ...update } = frame.task as ChildTaskUpdate
@@ -363,9 +382,7 @@ function opencodeStep(
       if (!failure && lastStep?.reason === 'length' && !lastStep.wrote)
         failure = `${OUTPUT_CAP_FAILURE}: ${opencodeOutputCapMessage(native.outputTokenCap, lastStep.tokens)}`
       if (!native.outputSchemaDigest || failure) return [settledStatus(failure)]
-      const receipt = agentStructuredOutputReceiptSchema.safeParse({ schemaDigest: native.outputSchemaDigest, value: frame.structured })
-      if (!receipt.success) return [settledStatus('OpenCode completed without the required native structured output')]
-      return [raw({ type: 'structured_output', data: receipt.data }), settledStatus(null)]
+      return structuredEnd(input, native.outputSchemaDigest, frame.structured, 'OpenCode completed without the required native structured output')
     }
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}

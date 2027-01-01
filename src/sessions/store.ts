@@ -21,7 +21,7 @@ import type {
 } from '@tangle-network/agent-interface'
 import { canonicalCandidateDigest, isBoundedEventContentJson, RuntimeEventEnvelopeSchema } from '@tangle-network/agent-interface'
 import type { ChatDelta } from '../backends/types.js'
-import { cut } from '../runs/fit-event.js'
+import { cut, wholeValue } from '../runs/fit-event.js'
 import type { RunOwner } from '../runs/types.js'
 import { ensurePrivateDataDirectory } from '../runtime/single-instance.js'
 import {
@@ -365,10 +365,8 @@ export function fitRetainedDelta(delta: ChatDelta): StoredDelta {
   const kept = clampRetainedStrings(rest) as Record<string, unknown>
   const answer = JSON.stringify(final_output)
   if (content !== undefined) kept.content = content
-  if (final_output !== undefined) {
-    if (isBoundedEventContentJson({ final_output })) kept.final_output = final_output
-    else kept.final_output_json = answer
-  }
+  // One that fits in neither form is left out below, and named.
+  if (final_output !== undefined) Object.assign(kept, wholeValue('final_output', final_output) ?? { final_output_json: answer })
   if (content !== undefined && !isBoundedEventContentJson(kept)) kept.content = clampRetainedStrings(content)
   const fields: string[] = []
   const leaveOut = (key: string): void => {

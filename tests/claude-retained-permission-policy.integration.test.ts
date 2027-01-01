@@ -42,8 +42,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const allowed = message.response.subtype === 'success' && message.response.response.behavior === 'allow'
     if (allowed) fs.writeFileSync(path.join(process.cwd(), pending.file), 'written')
     const text = allowed ? 'WROTE' : 'REFUSED'
+    const large = { 'long-list': { rows: Array.from({ length: 2000 }, (_, id) => ({ id })) }, 'long-text': { report: 'x'.repeat(20000) },
+      'too-large': { report: 'x'.repeat(1200000) } }[pending.file]
     const structured = schema?.properties?.written?.type === 'boolean' && pending.file !== 'missing-schema-output'
-      ? { structured_output: pending.file === 'invalid-schema-output' ? [] : { written: allowed } } : {}
+      ? { structured_output: pending.file === 'invalid-schema-output' ? [] : { written: allowed, ...large } } : {}
     emit({ type: 'assistant', uuid: 'a-' + n, message: { id: 'm-' + n, model: 'claude-sonnet', content: [{ type: 'text', text }] } })
     emit({ type: 'result', subtype: 'success', session_id: session, result: text, is_error: false,
       usage: { input_tokens: 2, output_tokens: 1 }, total_cost_usd: 0, ...structured })
@@ -185,6 +187,32 @@ describe('retained Claude session: who answers a permission prompt', () => {
       expect(kinds(refused.events).some((event) => event.type === 'raw' && event.event?.type === 'structured_output')).toBe(false)
       await call(`/v1/sessions/${rejected.id}/close`, {})
     }
+  }, 60_000)
+
+  it('gives a structured result whole when it is past a list or text limit, and fails the turn in plain words when no event can hold it', async () => {
+    const schema = { type: 'object', properties: { written: { type: 'boolean' }, rows: { type: 'array' }, report: { type: 'string' } }, required: ['written'] }
+    const { id, cwd } = await session('unattended-allow', { outputSchema: schema })
+    const results = (events: Array<Record<string, any>>) => kinds(events)
+      .filter((event) => event.type === 'raw' && event.event?.type === 'structured_output').map((event) => event.event.data)
+    const large = { 'long-list': { written: true, rows: Array.from({ length: 2000 }, (_, row) => ({ id: row })) },
+      'long-text': { written: true, report: 'x'.repeat(20_000) } }
+    for (const [file, answer] of Object.entries(large)) {
+      const { events, status } = await settle(await turn(id, file), cwd)
+      expect.soft(status, file).toBe('done')
+      expect.soft(results(events), file).toEqual([{ schemaDigest: canonicalCandidateDigest(schema), value_json: JSON.stringify(answer) }])
+    }
+    const { events, status } = await settle(await turn(id, 'too-large'), cwd)
+    expect.soft(status).toBe('error')
+    expect.soft(results(events)).toEqual([])
+    expect.soft(kinds(events).filter((event) => event.type === 'status').at(-1)?.detail)
+      .toMatch(/^structured_output_too_large: the structured answer takes 1,200,\d{3} bytes in an event, and one event holds at most 1,048,576; /u)
+    const parts = new Map(kinds(events).filter((event) => event.type === 'message.part.updated' && event.part.type === 'text')
+      .map((event) => [event.part.id, event.part.text as string]))
+    expect.soft([...parts.values()].join('').endsWith(JSON.stringify({ written: true, report: 'x'.repeat(1_200_000) })), 'the whole answer as text').toBe(true)
+    // The session is still open, and the next turn has its result.
+    const next = await settle(await turn(id, 'after-too-large'), cwd)
+    expect.soft(next.status).toBe('done')
+    expect.soft(results(next.events)).toEqual([{ schemaDigest: canonicalCandidateDigest(schema), value: { written: true } }])
   }, 60_000)
 
   it('answers every prompt with allow under a session unattended-allow policy', async () => {

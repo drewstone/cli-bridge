@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CanonicalStreamEventSchema, type StreamEvent } from '@tangle-network/agent-interface'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { fitCanonicalEvent } from '../src/runs/fit-event.js'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const BEARER = 'oversized-content'
@@ -144,3 +145,8 @@ it('keeps a run going through an answer longer than an event, and the session af
   expect(next.status).toBe('done')
   expect(said(next.events).at(-1)!.text).toBe('ANSWERED again')
 }, 60_000)
+
+it('never numbers a preview of a structured result', () => {
+  const event = { type: 'structured_output', data: { value: { rows: Array.from({ length: 2_000 }, (_, id) => ({ id })) } } }
+  expect(fitCanonicalEvent({ type: 'raw', backend: 'claude', event })).toMatchObject({ type: 'warning', code: 'structured_output_too_large' })
+})
