@@ -94,6 +94,11 @@ A host where the bridge cannot make a cgroup has one case without that proof: th
 The cancelled run stays `cancelled`; its session is `idle`.
 The policy that answers its prompts is resolved again for each turn, so a session without `unattended-allow` does not gain it by being reopened.
 The same holds when an idle runner exits, or the bridge restarts between turns.
+It also holds when the bridge ends an idle runner because a spawn or a turn waits for its executor slot (`src/executors/idle-places.ts`).
+The longest idle runner goes first. The session keeps its record and stays `idle`, and its next turn reopens it with the tools and the confinement its first turn gave it.
+A turn or a close that arrives while the process is being ended waits until it is gone.
+A runner is left alone while a turn or a session control holds its session, while a command or subagent it started still runs, when its harness cannot continue a session by id, and when the bridge captures its turns' native evidence, which a reopened session has not got.
+Permissions the user granted for the rest of the session live in the runner, so a reopened session asks again. A fork, a compaction or a control change needs a live runner, so it is refused until the next turn has started one.
 Every later turn is refused when a cancel could not prove the old process gone, when the runner had not answered anything in the session yet, when it no longer has the session, and for a runner that cannot continue a session by id.
 The session is then `unknown`, or `cancelled` when its turn was cancelled.
 A cancelled run whose old process is not proven gone ends `unknown`, and the cancellation is acknowledged as `unknown`, so no caller takes it for a stop it can build on.

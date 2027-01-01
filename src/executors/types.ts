@@ -2,6 +2,7 @@
 
 import type { ChildProcess } from 'node:child_process'
 import type { EffectiveNativeStore, JailSpec } from '../jail/types.js'
+import type { IdleRunner } from './idle-places.js'
 
 /** What the spawner produces. Compatible with node's ChildProcess. */
 export type SpawnedChild = ChildProcess
@@ -137,6 +138,11 @@ export interface ExecutorSlot {
    * when it was still held. Waits and is refused like a spawn: `ExecutorSaturatedError` after the deadline.
    */
   resume(acquireDeadlineMs?: number, signal?: AbortSignal): Promise<boolean>
+  /**
+   * The process keeps its place but only waits for its next work: end it when somebody else waits for a place, the
+   * longest idle one first. Holds until `resume`. Does nothing when the place is not held.
+   */
+  offer(runner: IdleRunner): void
 }
 
 export interface SpawnResult {

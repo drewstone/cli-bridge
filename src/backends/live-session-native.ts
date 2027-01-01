@@ -262,8 +262,8 @@ async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterabl
 
 /** The longest line the Bridge holds to read beside the driver (a tool result can be large). */
 const WIRE_LINE_MAX = 64 * 1024 * 1024
-/** The Codex notifications that can name a subagent, a plan or the model that answered: the rest of its stream is not parsed twice. */
-const CODEX_READ_LINE = /"model\/rerouted"|subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"|"type":"plan"|"reasoningEffort"/u
+/** The Codex notifications that can name a subagent, a command, a plan or the model that answered: the rest of its stream is not parsed twice. */
+const CODEX_READ_LINE = /"model\/rerouted"|subAgentActivity|collabAgentToolCall|"type":"commandExecution"|"turn\/(?:started|completed)"|"type":"plan"|"reasoningEffort"/u
 
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
@@ -410,6 +410,8 @@ export class LiveNativeSession implements NativeSession {
   /** The runner's subagents. One can outlive the turn that started it, so they belong to the session. */
   private readonly claudeChildren = new ClaudeChildTasks()
   private readonly codexChildren = new CodexChildTasks()
+  /** Codex's commands that have started and not ended; one left in the background outlives its turn. */
+  private readonly codexCommands = new Set<string>()
   /** The running turn's models as Codex reports them: a reroute on its stream, the requested one confirmed on its log. */
   private readonly codexModels = { named: [] as string[], confirmed: new CodexServedModels(), turns: new Set<string>() }
   /** Subagent updates read since the last frame, yielded before the turn's next event; between turns they wait. */
@@ -460,6 +462,10 @@ export class LiveNativeSession implements NativeSession {
   /** Whether a subagent, not the run's own agent, made this tool call. */
   madeByChild(toolCallId: string): boolean { return this.claudeChildren.madeCall(toolCallId) }
   hasHistory(): boolean { return this.answered && !!this.live?.nativeSessionId }
+  working(): boolean {
+    return this.turnState !== null || this.turnOpen || this.controlling !== null || this.claudeWire.selfTurn
+      || this.claudeChildren.running || this.codexChildren.running || this.codexCommands.size > 0
+  }
   onClose(listener: (reason: Error) => void): () => void { return this.life.onClose(listener) }
   whenClosed(): Promise<void> { return this.life.whenClosed() }
   leftBehind(): boolean { return this.life.leftBehind() }
@@ -1004,6 +1010,10 @@ export class LiveNativeSession implements NativeSession {
     // One that arrives after its turn ended is not the next turn's.
     if (method === 'model/rerouted' && threadId === thread && typeof turnId === 'string' && this.codexModels.turns.has(turnId)
       && typeof toModel === 'string' && toModel) this.codexModels.named.push(toModel)
+    if (item?.type === 'commandExecution' && typeof item.id === 'string') {
+      if (method === 'item/started') this.codexCommands.add(item.id)
+      else if (method === 'item/completed') this.codexCommands.delete(item.id)
+    }
     if (method === 'item/completed' && threadId === thread && item?.type === 'plan')
       this.codexThread.plan = { id: String(item.id), text: typeof item.text === 'string' ? item.text : '' }
   }

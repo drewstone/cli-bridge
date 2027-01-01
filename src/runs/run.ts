@@ -235,6 +235,16 @@ export class Run {
     return this.native.inspect(control, operation)
   }
 
+  /**
+   * End the runner an ended turn left open; its session goes on in a new process. False when this run no longer holds it.
+   * Rejects while something of it may still run, and the run keeps hold of it (`lostRunnerLeftSomething`).
+   */
+  async endIdleNativeControl(control: NativeSession): Promise<boolean> {
+    if (!this.isTerminal() || !this.native.owns(control)) return false
+    await this.native.finalize(false)
+    return true
+  }
+
   /** Close one retained native session without surrendering retry ownership. */
   closeNativeControl(control: NativeSession): Promise<boolean> {
     return this.native.close(control)

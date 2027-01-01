@@ -605,6 +605,7 @@ export class RetainedSessionService {
     }
     this.closures.add(id)
     try {
+      await this.turns.forgetEndedRunner(id)
       const control = this.runs.nativeSession(id)
       if (control && !control.run.snapshot().terminal) {
         throw new RetainedSessionError(

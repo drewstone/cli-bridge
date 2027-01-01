@@ -102,6 +102,12 @@ export class RetainedTurnRunner {
   private readonly nativeCoordination = new WeakMap<NativeSession, string>()
   /** In-flight durable commits, keyed by run id. */
   private readonly finalizations = new Map<string, Promise<void>>()
+  /** What the turns that started a live runner gave it beyond the session's record. */
+  private readonly launches = new WeakMap<NativeSession, RunnerLaunch>()
+  /** The same for a runner that was ended to free its slot, for the process that continues its session. Memory only. */
+  private readonly endedLaunches = new Map<string, RunnerLaunch>()
+  /** Runners being ended to free their slots, by session. */
+  private readonly endings = new Map<string, Promise<boolean>>()
 
   constructor(options: RetainedTurnRunnerOptions) {
     this.store = options.store
@@ -161,11 +167,11 @@ export class RetainedTurnRunner {
       if (!run) {
         ticket.release()
       } else {
-        ticket.releaseAfter(
+        void ticket.releaseAfter(
           (run.snapshot().terminal ? Promise.resolve() : run.whenTerminal()).then(
             () => this.finalizations.get(run.id) ?? Promise.resolve(),
           ),
-        )
+        ).then(() => this.offerIdleRunner(id))
       }
       return result
     } catch (error) {
@@ -174,6 +180,52 @@ export class RetainedTurnRunner {
     } finally {
       if (admitted) this.state.endAdmission(id)
     }
+  }
+
+  /**
+   * Between turns the runner only holds its slot. When somebody waits for one, the executor ends the longest idle runner
+   * whose session its harness continues in a new process, which the session's next turn starts.
+   */
+  private offerIdleRunner(id: string): void {
+    const native = this.runs.nativeSession(id)?.session
+    native?.executorSlot?.offer({
+      canEnd: () => {
+        // A turn or a session control in the lane, a close, or work the runner left running keeps it. So does the capture
+        // of its turns' evidence, which a process that continues the session has not got.
+        if (this.lanes.isActive(id) || this.isClosing(id) || native.captureTurn) return false
+        if (native.hasHistory?.() !== true || native.working?.() !== false) return false
+        const record = this.store.getRetained(id)
+        const control = this.runs.nativeSession(id)
+        return record !== null && this.state.reopens(record) && control?.session === native && control.run.snapshot().terminal
+      },
+      end: () => {
+        const ending = this.endIdleRunner(id, native).finally(() => { this.endings.delete(id) })
+        this.endings.set(id, ending)
+        return ending
+      },
+    })
+  }
+
+  /** Holds the session's lane, so a turn that comes meanwhile waits until the old process is gone and starts the new one. */
+  private async endIdleRunner(id: string, native: NativeSession): Promise<boolean> {
+    const ticket = await this.lanes.acquire(id, {})
+    try {
+      const control = this.runs.nativeSession(id)
+      if (control?.session !== native) return false
+      const launch = this.launches.get(native)
+      if (launch) this.endedLaunches.set(id, launch)
+      const ended = await control.run.endIdleNativeControl(native)
+      if (ended) console.info(`[cli-bridge] ended the idle runner of retained session ${JSON.stringify(id)}: its executor slot was needed; its next turn reopens it`)
+      return ended
+    } finally {
+      ticket.release()
+    }
+  }
+
+  /** Before a session closes: its runner is not being ended any more, and nothing is kept for a next one. */
+  async forgetEndedRunner(id: string): Promise<void> {
+    await this.endings.get(id)?.catch(() => {})
+    this.endedLaunches.delete(id)
   }
 
   /** Wait for the owned native turn and its durable session finalization. */
@@ -440,7 +492,16 @@ export class RetainedTurnRunner {
       this.store.updateRetainedRun(runId, requestDigest, run.snapshot())
       this.store.updateRetained(id, { status: 'running', runId })
       releaseNativeAttachment = run.reserveNativeControlAttachment()
-      const request = this.requestFor(retained, input, prompt, interactions, interactionPolicy, config, contextMessages,
+      // A runner that was ended to free its slot had the tools and the confinement its first turn gave it, which this turn need not repeat.
+      const before = existingControl ? undefined : this.endedLaunches.get(id)
+      const launchInput: RetainedTurnInput = before ? {
+        ...input,
+        runtime_attachments: input.runtime_attachments ?? before.runtime_attachments,
+        execution: input.execution ?? before.execution,
+      } : input
+      const launch: RunnerLaunch = { runtime_attachments: launchInput.runtime_attachments, execution: launchInput.execution }
+      const request = this.requestFor(retained, input, prompt, interactions, interactionPolicy,
+        before ? this.requestConfig(retained, launchInput) : config, contextMessages,
         options.childLineage)
       await this.admitSubscription?.(request, backend.name, run.signal)
       // Read the working repository before the harness runs, so commits made by this turn are told from earlier ones.
@@ -477,6 +538,8 @@ export class RetainedTurnRunner {
           const started = await backend.startNativeSession(request, sessionRecordFor(record), run.signal, capture)
           run.setNativeControl(started)
           nativeOwnedByRun = true
+          this.launches.set(started, launch)
+          this.endedLaunches.delete(id)
           // A new runner takes the controls the session changed mid-session, before its first prompt.
           for (const [control, value] of recordedRunnerControls(record.metadata)) {
             if (!started.set) throw new RetainedSessionError(`backend ${JSON.stringify(record.backend)} cannot re-apply the session's ${control}`, 501, 'capability_denied')
@@ -841,6 +904,9 @@ async function* notingLogin(backend: Backend, request: ChatRequest, turn: Return
     yield input
   }
 }
+
+/** What a turn can give the runner it starts: its tools and its confinement. A live runner keeps them, so a later turn need not say them again. */
+type RunnerLaunch = Pick<RetainedTurnInput, 'runtime_attachments' | 'execution'>
 
 interface RetainedRequestConfig {
   execution?: RetainedExecution
