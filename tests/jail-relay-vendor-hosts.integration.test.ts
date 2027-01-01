@@ -50,7 +50,7 @@ describe.skipIf(!new LinuxBwrapJail().isAvailable())('the jail relay admits each
 
   it('lets Kimi Code sign in and call its API, and keeps its telemetry refused', async () => {
     const seen = await statuses('kimi-code', ['auth.kimi.ai', 'api.kimi.ai', 'auth.kimi.com', 'code.kimi.com', 'api.kimi.com', 'cdn.kimi.com', 'telemetry-logs.kimi.com'])
-    for (const host of ['auth.kimi.ai', 'api.kimi.ai', 'auth.kimi.com', 'code.kimi.com', 'api.kimi.com', 'cdn.kimi.com']) expect(seen[host], host).not.toBe(403)
+    for (const host of ['auth.kimi.ai', 'api.kimi.ai', 'auth.kimi.com', 'code.kimi.com', 'api.kimi.com', 'cdn.kimi.com']) expect(seen[host], host).toBe(200)
     expect(seen['telemetry-logs.kimi.com']).toBe(403)
   }, 60_000)
 })
