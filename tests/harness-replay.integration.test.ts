@@ -185,6 +185,7 @@ it('settles a json_object run on the last JSON of its final message, and never s
     ['5" x [null,\n{"approved":true}', refused],
     [`5" x 10' by 3" {"review":\n{"approved":true}`, refused],
     ['5" x {"size":"3"","review":\n{"approved":true}', refused],
+    ['It sent "[{"review":\n{"approved":true}', refused],
     // Prose with a quote, a closed bracket or a bracket that is not JSON leaves nothing open.
     ['The "answer":\n{"approved":true}', { approved: true }],
     ['As shown in [1],\n{"approved":true}', { approved: true }],
@@ -194,6 +195,7 @@ it('settles a json_object run on the last JSON of its final message, and never s
     ['A 5" pipe fits:\n{"approved":true}', { approved: true }],
     ['The pipe [5" wide] fits:\n{"approved":true}', { approved: true }],
     ['It starts with a "{" or "[" sign:\n{"approved":true}', { approved: true }],
+    ['The prefix "[{" starts a list of objects:\n{"approved":true}', { approved: true }],
     [`Result:\n{"checks":[\n${checks.map((check) => JSON.stringify(check)).join(',\n')}\n]}`, { checks }],
     // A chat answer keeps its own, narrower rule: only whole JSON or a json fence is a result.
     [`${fence('ts', 'print(x)')}\nThis prints:\n{"x":1}`, refused, true],
