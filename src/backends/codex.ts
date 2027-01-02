@@ -136,8 +136,8 @@ export class CodexBackend implements NativeSessionBackend {
   readonly name = 'codex'
   readonly nativeModes = ['byob'] as const
   readonly defaultExecutionTimeoutMs: number
-  // `codex exec` reports a reroute, a kept-open session does not yet (#609), and the capability document covers both.
-  readonly modelReroutes = false
+  // `codex exec` and a kept-open session both report a reroute, and the capability document covers both.
+  readonly modelReroutes = true
   private readonly spawner: Spawner
   private authPreparationTail: Promise<void> = Promise.resolve()
   private nativeImportProtocolQualified = false
