@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
@@ -165,6 +165,23 @@ it('recovers an ACP failure after partial output and rejects stale, replaced and
       expect(response).toMatchObject({ status: 502, json: { error: { type: 'upstream' } } })
       expect(response.json.error).not.toHaveProperty('retryable')
       expect(response.json.error.message).not.toContain('private native diagnostic')
+    }
+  } finally { vi.unstubAllEnvs() }
+})
+
+it('turns Kimi\'s thinking off or on for the effort a profile names, and reports it under the names callers know', async () => {
+  const { home, cwd, app } = kimiFailureApp()
+  const seen = join(cwd, 'thinking')
+  vi.stubEnv('KIMI_CODE_HOME', home)
+  try {
+    for (const [effort, thinking] of Object.entries({ none: 'off', minimal: 'off', low: 'off', medium: null, high: 'on', xhigh: 'on', ultracode: 'on' })) {
+      rmSync(seen, { force: true })
+      const reply = await streamChat(app, { model: 'kimi-code/quota', cwd, messages: [{ role: 'user', content: 'hi' }],
+        agent_profile: { name: 'effort', harness: 'kimi-code', model: { provider: 'kimi-code', default: 'quota', reasoningEffort: effort } } })
+      expect.soft(existsSync(seen) ? readFileSync(seen, 'utf8') : null, effort).toBe(thinking)
+      const receipts = [...reply.matchAll(/^data: (\{.+)$/gmu)].flatMap((match) => JSON.parse(match[1]!).profile_materialization ?? [])
+      expect.soft(receipts.map((receipt) => receipt.reasoningEffort), `receipt of ${effort}`)
+        .toEqual([{ requested: effort, applied: thinking && (thinking === 'on' ? '--thinking' : '--no-thinking') }])
     }
   } finally { vi.unstubAllEnvs() }
 })

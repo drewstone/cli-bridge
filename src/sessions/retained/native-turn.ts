@@ -7,7 +7,7 @@
  */
 
 import {
-  agentStructuredOutputReceiptSchema,
+  agentStructuredOutputResultSchema,
   CONTRACT_MAX_JSON_BYTES,
   DurablePlanSchema,
   InteractionRequestSchema,
@@ -176,9 +176,9 @@ function structuredEnd(input: NativeTurnInput, schemaDigest: string, value: unkn
   if (!recordValue(value)) return [settledStatus(missing)]
   const carried = (field: Record<string, unknown>) => ({ type: 'raw' as const, backend: input.backendName,
     event: { type: 'structured_output', data: { schemaDigest, ...field } } })
-  const field = wholeValue('value', value, (candidate) => 'value' in candidate
-    ? agentStructuredOutputReceiptSchema.safeParse({ schemaDigest, ...candidate }).success
-    : isBoundedEventContentJson(carried(candidate)))
+  // The contract's reader bounds the value or its text alone; the event around it has to fit as well.
+  const field = wholeValue('value', value, (candidate) => agentStructuredOutputResultSchema.safeParse({ schemaDigest, ...candidate }).success
+    && isBoundedEventContentJson(carried(candidate)))
   if (field) return [carried(field), settledStatus(null)]
   const answer = JSON.stringify(value)
   const size = Buffer.byteLength(JSON.stringify(carried({ value_json: answer })))

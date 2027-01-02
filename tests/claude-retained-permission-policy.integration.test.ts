@@ -9,7 +9,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { canonicalCandidateDigest, interactionResponseCommandDigest } from '@tangle-network/agent-interface'
+import { agentStructuredOutputResultSchema, canonicalCandidateDigest, interactionResponseCommandDigest } from '@tangle-network/agent-interface'
 import { loadConfig, startServer, type BridgeServer } from '../src/server.js'
 
 const BEARER = 'claude-retained-permission-policy'
@@ -43,7 +43,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (allowed) fs.writeFileSync(path.join(process.cwd(), pending.file), 'written')
     const text = allowed ? 'WROTE' : 'REFUSED'
     const large = { 'long-list': { rows: Array.from({ length: 2000 }, (_, id) => ({ id })) }, 'long-text': { report: 'x'.repeat(20000) },
-      'too-large': { report: 'x'.repeat(1200000) } }[pending.file]
+      'too-large': { report: 'x'.repeat(1200000) }, 'too-large-together': { rows: Array.from({ length: 70 }, () => 'x'.repeat(16000)) } }[pending.file]
     const structured = schema?.properties?.written?.type === 'boolean' && pending.file !== 'missing-schema-output'
       ? { structured_output: pending.file === 'invalid-schema-output' ? [] : { written: allowed, ...large } } : {}
     emit({ type: 'assistant', uuid: 'a-' + n, message: { id: 'm-' + n, model: 'claude-sonnet', content: [{ type: 'text', text }] } })
@@ -200,15 +200,24 @@ describe('retained Claude session: who answers a permission prompt', () => {
       const { events, status } = await settle(await turn(id, file), cwd)
       expect.soft(status, file).toBe('done')
       expect.soft(results(events), file).toEqual([{ schemaDigest: canonicalCandidateDigest(schema), value_json: JSON.stringify(answer) }])
+      // What a program reads with the contract's own reader is the value itself.
+      expect.soft(results(events).map((result) => agentStructuredOutputResultSchema.safeParse(result).data), file)
+        .toEqual([{ schemaDigest: canonicalCandidateDigest(schema), value: answer }])
     }
-    const { events, status } = await settle(await turn(id, 'too-large'), cwd)
-    expect.soft(status).toBe('error')
-    expect.soft(results(events)).toEqual([])
-    expect.soft(kinds(events).filter((event) => event.type === 'status').at(-1)?.detail)
-      .toMatch(/^structured_output_too_large: the structured answer takes 1,200,\d{3} bytes in an event, and one event holds at most 1,048,576; /u)
-    const parts = new Map(kinds(events).filter((event) => event.type === 'message.part.updated' && event.part.type === 'text')
-      .map((event) => [event.part.id, event.part.text as string]))
-    expect.soft([...parts.values()].join('').endsWith(JSON.stringify({ written: true, report: 'x'.repeat(1_200_000) })), 'the whole answer as text').toBe(true)
+    // One text past an event, and texts that each pass but together do not.
+    const tooLarge = { 'too-large': { answer: { written: true, report: 'x'.repeat(1_200_000) }, size: '1,200' },
+      'too-large-together': { answer: { written: true, rows: Array.from({ length: 70 }, () => 'x'.repeat(16_000)) }, size: '1,120' } }
+    for (const [file, { answer, size }] of Object.entries(tooLarge)) {
+      const { events, status } = await settle(await turn(id, file), cwd)
+      expect.soft(status, file).toBe('error')
+      expect.soft(results(events), file).toEqual([])
+      const detail = String(kinds(events).filter((event) => event.type === 'status').at(-1)?.detail)
+      expect.soft(detail.replace(/,\d{3} bytes/u, ',000 bytes'), file).toBe(`structured_output_too_large: the structured answer takes ${size},000 bytes in an event, `
+        + "and one event holds at most 1,048,576; the whole answer is in this turn's text")
+      const parts = new Map(kinds(events).filter((event) => event.type === 'message.part.updated' && event.part.type === 'text')
+        .map((event) => [event.part.id, event.part.text as string]))
+      expect.soft([...parts.values()].join('').endsWith(JSON.stringify(answer)), `the whole answer as text: ${file}`).toBe(true)
+    }
     // The session is still open, and the next turn has its result.
     const next = await settle(await turn(id, 'after-too-large'), cwd)
     expect.soft(next.status).toBe('done')

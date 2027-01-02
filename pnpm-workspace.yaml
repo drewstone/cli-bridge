@@ -28,7 +28,7 @@ allowBuilds:
   protobufjs: false
 
 overrides:
-  '@tangle-network/agent-interface': 5.10.56
+  '@tangle-network/agent-interface': 5.10.71
   zod: 4.6.7
   # Pi 1.0.2 (tests/runtime-consumer) asks for these by range. The deployed Bridge's Pi has 1.2.0 of each. Each entry
   # holds only under Pi: agent-runtime keeps its own versions.

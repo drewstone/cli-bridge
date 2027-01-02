@@ -285,10 +285,14 @@ export class KimiBackend implements NativeSessionBackend {
       'kimi hosted-safe requires a verified tool-disable flag path on kimi-cli')
     const cwd = resolveSpawnerCwd(this.spawner, req.cwd ?? session?.cwd ?? undefined)
     const model = this.resolveCliModel(req.model)
-    const thinkingFlag = nativeReasoningControl('kimi-code', resolveRequestedReasoningEffort(req, session))
+    const effort = nativeReasoningControl('kimi-code', resolveRequestedReasoningEffort(req, session))
+    // ACP has a switch, not a depth: `medium` is Kimi's own default, less stops its thinking, and more starts it.
+    const thinking = effort === null || effort === 'medium' ? null : effort === 'off' || effort === 'low' ? 'off' : 'on'
+    // The receipt names the switch as the flag it was before the contract named levels: callers compare it letter for letter.
+    const applied = thinking && (thinking === 'on' ? '--thinking' : '--no-thinking')
     // Reject an unsupported profile plan before anything is written: the workspace can hold provider credentials.
     const provisioned = provisionProfileWorkspace(req, session, 'kimi-code', cwd,
-      profileExecutionIdentity(req, session, 'kimi-code', thinkingFlag))
+      profileExecutionIdentity(req, session, 'kimi-code', applied))
     const cleanup = (): void => { provisioned.cleanup?.() }
     if (provisioned.flags.length > 0) {
       cleanup()
@@ -340,7 +344,7 @@ export class KimiBackend implements NativeSessionBackend {
       resumeSessionId: resume,
       setup: { config: [
         ...(model !== null ? [{ id: 'model', value: model }] : []),
-        ...(thinkingFlag === '--thinking' ? [{ id: 'thinking', value: 'on' }] : thinkingFlag === '--no-thinking' ? [{ id: 'thinking', value: 'off' }] : []),
+        ...(thinking ? [{ id: 'thinking', value: thinking }] : []),
       ] },
       usageSource: kimiSessionUsage(env),
       promptBlocks: kimiAcpPromptBlocks,

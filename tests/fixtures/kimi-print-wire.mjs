@@ -39,6 +39,7 @@ if (args[0] === 'acp') {
       reply({ sessionId: session, modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'auto', name: 'Auto' }] } })
     } else if (method === 'session/set_config_option') {
       if (params.configId === 'model') mode = params.value.split('/').at(-1)
+      if (params.configId === 'thinking') writeFileSync(join(cwd, 'thinking'), params.value)
       // The answer lists the session's options with the value now current, as ACP's set_config_option does.
       reply({ configOptions: [{ id: params.configId, name: params.configId, type: 'select', currentValue: params.value,
         options: [{ value: params.value, name: params.value }] }] })
