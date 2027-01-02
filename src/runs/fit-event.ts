@@ -32,6 +32,24 @@ export function fitCanonicalEvent(input: StreamEvent): StreamEvent {
   return CanonicalStreamEventSchema.parse(event)
 }
 
+/** The failure code of a turn whose structured result no event can hold. */
+export const STRUCTURED_OUTPUT_TOO_LARGE = 'structured_output_too_large'
+
+/**
+ * A whole value as the field an event carries it in: `key` itself, or `<key>_json` with its JSON text when `fits` refuses
+ * the value for its lists, fields, depth or texts. Undefined when neither fits, so a value never goes out with a piece missing.
+ */
+export function wholeValue(
+  key: string,
+  value: unknown,
+  fits: (field: Record<string, unknown>) => boolean = (field) => isBoundedEventContentJson(field),
+): Record<string, unknown> | undefined {
+  const plain = { [key]: value }
+  if (fits(plain)) return plain
+  const text = { [`${key}_json`]: JSON.stringify(value) }
+  return fits(text) ? text : undefined
+}
+
 /** A text or reasoning part being written: all its text so far, which every event of the part repeats. */
 export interface OpenPart { index: number; text: string }
 
@@ -87,8 +105,13 @@ function withFittedOutput(event: StreamEvent): StreamEvent {
 }
 
 function withFittedContent(event: StreamEvent): StreamEvent {
-  if (event.type === 'raw')
-    return isBoundedEventContentJson(event.event) ? event : { ...event, event: preview(event.event, TOOL_OUTPUT_CHARS) }
+  if (event.type === 'raw') {
+    if (isBoundedEventContentJson(event.event)) return event
+    // A preview of a structured result would read as the result. The turn sends one whole (`wholeValue`) or fails.
+    if ((event.event as { type?: unknown } | null)?.type === 'structured_output')
+      return { type: 'warning', code: STRUCTURED_OUTPUT_TOO_LARGE, message: 'A structured result that does not fit in one event was left out.' }
+    return { ...event, event: preview(event.event, TOOL_OUTPUT_CHARS) }
+  }
   if (event.type === 'child-task')
     return event.raw === undefined ? event : { ...event, raw: fittedRecord(event.raw) }
   if (event.type !== 'message.part.updated' || event.part.type !== 'tool') return event
