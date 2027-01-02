@@ -8,6 +8,9 @@ import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
 import { createNativeCatalog } from '../src/native-catalog.js'
 import { describeRunFailure } from '../src/runs/error-shape.js'
+import { closedNetwork, inBox } from './closed-network.js'
+
+closedNetwork(import.meta.url, it)
 
 describe('Codex subscription admission before dispatch', () => {
   let root: string, bin: string, started: string
@@ -29,7 +32,7 @@ describe('Codex subscription admission before dispatch', () => {
       .then(() => { throw new Error('the hung probe admitted a subscription') }, (error: unknown) => error)
   }
 
-  it('stops both unresponsive app servers and reports the timed out read without a credential refusal', async () => {
+  it.skipIf(inBox)('stops both unresponsive app servers and reports the timed out read without a credential refusal', async () => {
     await rm(started, { force: true })
     const failure = describeRunFailure(await admit(new AbortController().signal))
     expect(failure).toMatchObject({ type: 'timeout', provider_dispatch: 'not_started',
@@ -40,7 +43,7 @@ describe('Codex subscription admission before dispatch', () => {
     for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
   }, 40_000)
 
-  it('rechecks the actual Codex account after a cold start and stops on a signed-out account', async () => {
+  it.skipIf(!inBox)('rechecks the actual Codex account after a cold start and stops on a signed-out account', async () => {
     const wrapper = join(root, 'cold-start')
     const codex = resolve('node_modules/.bin/codex')
     await access(codex)
@@ -58,7 +61,7 @@ exec '${codex.replaceAll("'", "'\\''")}' "$@"
     expect((await readFile(wrapper + '.pids', 'utf8')).trim().split('\n')).toHaveLength(2)
   }, 35_000)
 
-  it('the caller request signal is a cancellation, distinguishable from the probe timeout', async () => {
+  it.skipIf(inBox)('the caller request signal is a cancellation, distinguishable from the probe timeout', async () => {
     const controller = new AbortController()
     await rm(started, { force: true })
     const pending = admit(controller.signal)

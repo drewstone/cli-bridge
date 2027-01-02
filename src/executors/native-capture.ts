@@ -51,6 +51,14 @@ export interface NativeCaptureInput {
   nativeSessionIds: readonly string[]
   processIds: readonly string[]
   processes: readonly NativeProcessTerminal[] | readonly [LiveNativeProcess]
+  /**
+   * Every process above ran in a cgroup of its own, in a jail that closes off the host's services, and the kernel
+   * reported each cgroup empty before this copy was made. Absent when one of these was not so, which does not say
+   * that something still runs. It does not cover a service whose socket lies in a granted directory, or one the
+   * Bridge itself connects to the jail. Bound sockets are read once, when the command is wrapped, and only for
+   * this network namespace.
+   */
+  treeGone?: true
   journal?: NativeJournalCursor
   /** The last message observed on this turn's native stream. */
   messageId?: string
@@ -209,6 +217,7 @@ export async function captureTerminalNativeFamily(input: NativeCaptureInput): Pr
       bridge: { schema: 'cli-bridge.native-capture.v1', runId: snapshot.id, requestDigest: snapshot.requestDigest, sessionId: snapshot.sessionId,
         executionId: snapshot.executionId, provider: snapshot.provider, environmentId: snapshot.environmentId,
         profileDigest: input.profileDigest, cwd, nativeStore: store, processIds: input.processIds, processes: input.processes,
+        ...(input.treeGone === true && !live && { treeGone: true }),
         ...(input.messageId && { messageId: input.messageId }),
         ...(input.journal && { journal: { offset: previous?.byteLength ?? 0, prefixSha256: previous?.sha256 ?? digest(Buffer.alloc(0)) } }),
         familyVerified, files: provenance,

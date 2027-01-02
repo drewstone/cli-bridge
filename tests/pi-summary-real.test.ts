@@ -2,10 +2,9 @@
  * A real Pi that summarises a long history by itself, under the read jail, against a local model server. Each summary is
  * a model call beside the turn's own, and the Bridge refuses a turn with a call Pi did not report.
  *
- * Needs Linux with a filesystem jail and a real Pi: PI_BIN, else `pi` on PATH. CLI_BRIDGE_REQUIRE_REAL_PI=1 makes a
- * missing one a failure.
+ * Needs Linux with a filesystem jail; CLI_BRIDGE_REQUIRE_REAL_PI=1 makes a missing one a failure. The real Pi is the
+ * pinned one, and runs only in a closed network (closed-network.ts).
  */
-import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -15,14 +14,10 @@ import { PiBackend, piEnforcingJail } from '../src/backends/pi.js'
 import type { ChatDelta } from '../src/backends/types.js'
 import { hostSpawner } from '../src/executors/host.js'
 import { testPiInferenceTransport } from './pi-inference-fixture.js'
+import { closedNetwork, inBox } from './closed-network.js'
+import { piBin, piReadPaths } from './real-pi.js'
 
-const piBin = process.env.PI_BIN?.trim() || (() => {
-  try { return execFileSync('sh', ['-c', 'command -v pi'], { encoding: 'utf8' }).trim() } catch { return '' }
-})()
 const jail = await piEnforcingJail('bwrap') ? 'bwrap' : await piEnforcingJail('landlock') ? 'landlock' : undefined
-const enabled = Boolean(piBin && jail)
-// An npm-prefix install keeps Pi's dependencies beside its entry; the jail must show that tree.
-const piInstall = piBin ? /^(.*?\/node_modules)\//u.exec(realpathSync(piBin))?.[1] : undefined
 
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
@@ -73,7 +68,7 @@ async function secondTurn(options: { commands?: string[]; prompt?: string; refus
       for await (const delta of backend.chat({
         model: 'pi/synthetic/summary-model', cwd, session_id: 'summary-session', messages: [{ role: 'user', content }],
         agent_profile: { harness: 'pi', model: { provider: 'synthetic', default: 'summary-model' }, extensions: { pi: { load: [] } } },
-        jailSpec: { root: join(cwd, '.home'), projectDir: cwd, readConfine: true, backend: jail!, ...(piInstall ? { extraReadablePaths: [piInstall] } : {}) },
+        jailSpec: { root: join(cwd, '.home'), projectDir: cwd, readConfine: true, backend: jail!, extraReadablePaths: piReadPaths },
       }, internalId === undefined ? null : { externalId: 'summary-session', backend: 'pi', internalId, cwd, turns: 1, createdAt: 0, lastUsedAt: 0, metadata: {} },
       AbortSignal.timeout(80_000))) deltas.push(delta)
     })().catch((error: Error) => error)
@@ -93,7 +88,9 @@ const answered = ({ deltas }: { deltas: ChatDelta[] }) => {
   expect(deltas.at(-1)?.finish_reason).toMatch(/^(?:stop|tool_calls)$/u)
 }
 
-describe.skipIf(!enabled)(`a real Pi's own summaries (${piBin || 'no pi'}, ${jail ?? 'no jail'})`, () => {
+closedNetwork(import.meta.url, it)
+
+describe.skipIf(!jail || !inBox)(`a real Pi's own summaries (${piBin}, ${jail ?? 'no jail'})`, () => {
   it('counts a summary and its tokens', async () => {
     const result = await secondTurn()
     expect(result).toMatchObject({ failure: undefined, calls: 2, summaries: 1 })
@@ -134,5 +131,5 @@ describe.skipIf(!enabled)(`a real Pi's own summaries (${piBin || 'no pi'}, ${jai
 })
 
 it('required real Pi qualification is explicit', () => {
-  if (process.env.CLI_BRIDGE_REQUIRE_REAL_PI === '1') expect(enabled, `pi ${piBin || 'absent'}, jail ${jail ?? 'absent'}`).toBe(true)
+  if (process.env.CLI_BRIDGE_REQUIRE_REAL_PI === '1') expect(jail, 'no filesystem jail').toBeDefined()
 })

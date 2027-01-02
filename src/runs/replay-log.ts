@@ -11,13 +11,13 @@
  */
 
 import {
-  CanonicalStreamEventSchema,
   RuntimeEventEnvelopeSchema,
   canonicalCandidateDigest,
   type RuntimeEventEnvelope,
 } from '@tangle-network/agent-interface'
 import type { ChatDelta, RunContinuation } from '../backends/types.js'
 import { RunReplayCursorError } from './errors.js'
+import { fitCanonicalEvent } from './fit-event.js'
 import type {
   CanonicalEventInput,
   CanonicalEventListener,
@@ -181,7 +181,7 @@ export class RunReplayLog {
   }
 
   appendCanonical(input: CanonicalEventInput): RuntimeEventEnvelope {
-    const event = CanonicalStreamEventSchema.parse(input.event)
+    const event = fitCanonicalEvent(input.event)
     const sequence = this.canonicalSeq + 1
     const receivedAt = new Date().toISOString()
     const eventId = runtimeEventId(this.options.runId, sequence)

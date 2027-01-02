@@ -11,8 +11,6 @@ import {
   DurablePlanSchema,
   InteractionRequestSchema,
   canonicalCandidateDigest,
-  CONTRACT_MAX_JSON_BYTES,
-  CONTRACT_MAX_STRING_LENGTH,
   interactionRequestDigest,
   permissionAnswerSpec,
   type AgentEnvironmentEvent,
@@ -28,14 +26,16 @@ import {
 import type { NativeSession, NativeTurnOptions } from '../../backends/types.js'
 import {
   piResponseIdentityDelta,
+  piResponseIdentityFromEvent,
   type PiResponseIdentity,
   type PiUsageReceipt,
 } from '../../backends/pi.js'
 import type { ChildTaskUpdate } from '../../backends/claude-child-tasks.js'
+import { growPart, type OpenPart } from '../../runs/fit-event.js'
 import type { Run } from '../../runs/registry.js'
-import { sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
+import { claudeAnsweringModel, sanitizeUpstreamErrorDetail } from '../../backends/claude.js'
 import { PLAN_FEEDBACK_FIELD } from '../../backends/claude-interactions.js'
-import { LIVE_CHILD_TASK, LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
+import { LIVE_CHILD_TASK, LIVE_SERVED_MODEL, LIVE_TURN_SETTLED, LIVE_WIRE_EVENT, LiveNativeSession } from '../../backends/live-session-native.js'
 import { OPENCLAW_REPLY, OPENCLAW_TURN_SETTLED, OpenclawNativeSession } from '../../backends/openclaw-native-session.js'
 import { longRetryWait, OUTPUT_CAP_FAILURE, opencodeOutputCapError, opencodeOutputCapMessage, opencodeShellOutcome,
   opencodeStepUsage } from '../../backends/opencode.js'
@@ -170,7 +170,7 @@ function settledStatus(failure: string | null): StreamEvent {
  * one text part with that call's usage; the settle frame ends the turn with the first failure.
  */
 function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) => StreamEvent[] | null {
-  const { run, sessionId, backendName } = input
+  const { backendName } = input
   return (event) => {
     const type = String(event.type ?? '')
     if (type === OPENCLAW_TURN_SETTLED) {
@@ -180,7 +180,7 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
     const text = typeof event.text === 'string' ? event.text : ''
     const usage = recordValue(event.usage)
     return [
-      ...(text ? [textEvent(sessionId, run.id, input.content.next++, text, text)] : []),
+      ...(text ? textEvents('text', input, { index: input.content.next++, text: '' }, text) : []),
       ...(usage ? [{ type: 'raw', backend: backendName, event: usageEnvironmentEvent({ input: numberValue(usage.input_tokens) ?? undefined,
         freshInput: numberValue(usage.fresh_input_tokens) ?? undefined, cacheRead: numberValue(usage.cache_read_input_tokens) ?? undefined,
         cacheWrite: numberValue(usage.cache_write_input_tokens) ?? undefined, output: numberValue(usage.output_tokens) ?? undefined }, undefined) } satisfies StreamEvent] : []),
@@ -189,11 +189,24 @@ function openclawStep(input: NativeTurnInput): (event: Record<string, unknown>) 
 }
 
 /**
+ * Names each model that answered in the turn once, as the response identity the run's result collects (`provider_models`).
+ * Only what the runner says answered: a model that was asked for or configured is never one.
+ */
+function servedModels(backend: string): (model: string | null | undefined) => StreamEvent[] {
+  const named = new Set<string>()
+  return (model) => {
+    if (!model || named.has(model)) return []
+    named.add(model)
+    return [{ type: 'raw', backend, event: { type: 'raw', data: { model, provider_models: [model] } } }]
+  }
+}
+
+/**
  * A live session's step (live-session-native.ts): one shared-driver `WireEvent` to canonical events, or null to
  * keep the frame as `raw`. A run of text or of reasoning is one content part fed by its deltas, and a new part
- * starts when the other kind, a tool call or an interaction comes between; a tool call is one tool part. The settle frame
- * carries the turn's usage. A subagent's update is a `child-task` event; its own tool calls and a steer's receipt
- * stay raw.
+ * starts when an event cannot hold it, or the other kind, a tool call or an interaction comes between; a tool call is
+ * one tool part. The settle frame carries the turn's usage. A subagent's update is a `child-task` event; its own tool
+ * calls and a steer's receipt stay raw.
  */
 function liveStep(
   input: NativeTurnInput,
@@ -202,7 +215,8 @@ function liveStep(
 ): (event: Record<string, unknown>) => StreamEvent[] | null {
   const { run, sessionId } = input
   const tools = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let open: { kind: 'text' | 'reasoning'; index: number; text: string } | null = null
+  const served = servedModels(input.backendName)
+  let open: OpenPart & { kind: 'text' | 'reasoning' } | null = null
   const raw = (event: unknown): StreamEvent => ({ type: 'raw', backend: input.backendName, event })
   return (frame) => {
     const type = String(frame.type ?? '')
@@ -227,6 +241,7 @@ function liveStep(
       return [{ ...update, childId: boundedRuntimeId(childId), ...(parentChildId ? { parentChildId: boundedRuntimeId(parentChildId) } : {}),
         runner: input.backendName, sourceEventId: boundedRuntimeId(sourceEventId) }]
     }
+    if (type === LIVE_SERVED_MODEL) return served(stringValue(frame.model))
     if (type !== LIVE_WIRE_EVENT) return null
     const event = recordValue(frame.event) ?? {}
     const kind = String(event.kind ?? '')
@@ -234,8 +249,7 @@ function liveStep(
       const delta = stringValue(event.delta)
       if (!delta) return []
       if (open?.kind !== kind) open = { kind, index: input.content.next++, text: '' }
-      open.text += delta
-      return [(kind === 'reasoning' ? reasoningEvent : textEvent)(sessionId, run.id, open.index, open.text, delta)]
+      return textEvents(kind, input, open, delta)
     }
     if (kind === 'tool') {
       const id = stringValue(event.id)
@@ -276,6 +290,12 @@ function liveStep(
       // The agent waits on every interaction; one the Bridge cannot publish is cancelled.
       deferAnswer(native.respondToNativeInteraction(nativeId, { cancelled: true }))
       return [{ type: 'warning', code: 'unsupported_interaction', message: `the agent asked a ${String(event.ask)} cli-bridge cannot publish; it was cancelled` }]
+    }
+    if (kind === 'usage') {
+      const record = recordValue(event.record) ?? {}
+      // A subagent's calls are its task's, whatever model it ran on.
+      return native.wire === 'pi-rpc' ? served(piResponseIdentityFromEvent(record)?.model)
+        : record.parent_tool_use_id ? [] : served(claudeAnsweringModel(record))
     }
     // Todos, commands, compaction and background notices are not a turn's output.
     return []
@@ -318,7 +338,7 @@ function opencodeStep(
   const { run, sessionId, backendName } = input
   const live = liveStep(input, native, deferAnswer)
   const tools = new Map<string, { name: string; args: Record<string, unknown>; status: string }>()
-  const reportedModels = new Set<string>()
+  const served = servedModels(backendName)
   let processing = false
   let failure: string | null = null
   /** The current model call wrote answer text or called a tool. */
@@ -386,10 +406,7 @@ function opencodeStep(
       lastStep = { reason: part.reason, tokens: part.tokens, wrote }
       wrote = false
       const model = stringValue(event.model) ?? undefined
-      if (model && !reportedModels.has(model)) {
-        reportedModels.add(model)
-        out.push(raw({ type: 'raw', data: { model, provider_models: [model] } }))
-      }
+      out.push(...served(model))
       const usage = opencodeStepUsage(part)
       if (usage) out.push(raw(usageEnvironmentEvent({
         input: usage.input_tokens, freshInput: usage.fresh_input_tokens, cacheRead: usage.cache_read_input_tokens,
@@ -424,60 +441,24 @@ export function nativeResponseFor(request: InteractionRequest, response: Interac
   return { value }
 }
 
-function textEvent(sessionId: string, runId: string, index: number, text: string, delta?: string): StreamEvent {
-  const messageID = boundedRuntimeId(`${runId}:message:${index}`)
-  return {
+/** The events that add this text to its open part: one, or several when one event cannot hold it. */
+function textEvents(
+  type: 'text' | 'reasoning',
+  { sessionId, run: { id: runId }, content }: NativeTurnInput,
+  open: OpenPart,
+  gained: string,
+): StreamEvent[] {
+  return [...growPart(open, gained, () => content.next++)].map(({ index, text, delta }) => ({
     type: 'message.part.updated',
     part: {
-      id: boundedRuntimeId(`${runId}:message:${index}:text`),
+      id: boundedRuntimeId(`${runId}:message:${index}:${type}`),
       sessionID: boundedRuntimeId(sessionId),
-      messageID,
-      type: 'text',
+      messageID: boundedRuntimeId(`${runId}:message:${index}`),
+      type,
       text,
     },
-    ...(delta !== undefined ? { delta } : {}),
-  }
-}
-
-function reasoningEvent(sessionId: string, runId: string, index: number, text: string, delta?: string): StreamEvent {
-  const messageID = boundedRuntimeId(`${runId}:message:${index}`)
-  return {
-    type: 'message.part.updated',
-    part: {
-      id: boundedRuntimeId(`${runId}:message:${index}:reasoning`),
-      sessionID: boundedRuntimeId(sessionId),
-      messageID,
-      type: 'reasoning',
-      text,
-    },
-    ...(delta !== undefined ? { delta } : {}),
-  }
-}
-
-/**
- * A tool's text within the envelope contract. `part.state.error` takes CONTRACT_MAX_STRING_LENGTH (16,384); a command
- * that exits non-zero with its whole output as the error passed it: on 2026-12-20 four boxed codex lanes ended mid-work on
- * outputs of 17,973 to 66,192 characters, the event refused as `too_big` and the run failed. The whole event is bounded at
- * CONTRACT_MAX_JSON_BYTES serialized, so the output beside it keeps at most TOOL_OUTPUT_CHARS, which a string of control
- * characters (six bytes each once escaped) still fits. Both keep the tail, where a failure is reported, and say what was cut.
- */
-const TOOL_OUTPUT_CHARS = Math.floor(CONTRACT_MAX_JSON_BYTES / 8)
-
-function tail(text: string, max: number, where: string): string {
-  if (text.length <= max) return text
-  const head = `[${text.length} chars, cut to the tail${where}] …`
-  let start = text.length - (max - head.length)
-  const unit = text.charCodeAt(start)
-  if (unit >= 0xdc00 && unit <= 0xdfff) start += 1  // never begin on the second half of a surrogate pair
-  return head + text.slice(start)
-}
-
-/** A tool's output within TOOL_OUTPUT_CHARS, success or failure (a structured result is cut as its JSON text). */
-function boundedToolOutput(output: unknown): unknown {
-  if (typeof output === 'string') return tail(output, TOOL_OUTPUT_CHARS, '')
-  if (output === null || output === undefined) return output
-  const text = JSON.stringify(output)
-  return text !== undefined && text.length > TOOL_OUTPUT_CHARS ? tail(text, TOOL_OUTPUT_CHARS, '') : output
+    delta,
+  }))
 }
 
 function toolPart(
@@ -501,19 +482,15 @@ function toolPart(
     state = {
       status: 'completed',
       input,
-      output: boundedToolOutput(event?.result ?? event?.output ?? null),
+      output: event?.result ?? event?.output ?? null,
       time: { start: now, end: now },
     }
   } else {
-    const error = String(event?.error ?? event?.result ?? 'tool failed')
-    const cut = error.length > CONTRACT_MAX_STRING_LENGTH
-    // More of the text stays in output when only the error carried it.
-    const output = event?.result ?? (cut ? error : undefined)
     state = {
       status: 'error',
       input,
-      error: tail(error, CONTRACT_MAX_STRING_LENGTH, cut && event?.result === undefined ? '; output holds more' : ''),
-      output: boundedToolOutput(output),
+      error: String(event?.error ?? event?.result ?? 'tool failed'),
+      output: event?.result,
       time: { start: now, end: now },
     }
   }

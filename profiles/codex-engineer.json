@@ -1,9 +1,9 @@
 {
   "name": "codex-engineer",
-  "description": "GPT-6.2 Sol for code-edit work — full file + shell tools inside the sandbox. Use for implementing features, fixing bugs, running tests. Confined to the sandbox workspace so host state is never at risk.",
+  "description": "GPT-6.3 Astra for code-edit work — full file + shell tools inside the sandbox. Use for implementing features, fixing bugs, running tests. Confined to the sandbox workspace so host state is never at risk.",
   "tags": ["engineer", "edit", "codex", "full-tools"],
   "model": {
-    "default": "openai/gpt-6.2-sol",
+    "default": "openai/gpt-6.3-astra",
     "small": "openai/gpt-6-luna",
     "provider": "openai"
   },

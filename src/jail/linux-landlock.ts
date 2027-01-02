@@ -73,7 +73,9 @@ export class LinuxLandlockJail implements JailBackend {
       })
       await writeFile(file, JSON.stringify({ paths: pinned, connect: egress.tcpConnectPorts ?? [], env: { ...egress.env, ...policy.env }, cwd: spec.projectDir, parent: process.pid }), { mode: 0o600 })
       return { bin: interpreter, args: ['-I', '-S', LAUNCHER, file, bin, ...args], effectiveHome: policy.root,
-        effectiveNativeStore: policy.effectiveNativeStore, cleanup }
+        effectiveNativeStore: policy.effectiveNativeStore, cleanup,
+        // The launcher's system call filter refuses every Unix socket but a connected pair.
+        hostSocketsClosed: true }
     } catch (error) { await cleanup(); throw error }
   }
 }

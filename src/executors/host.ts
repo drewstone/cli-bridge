@@ -31,6 +31,7 @@ import { LINEAGE_ENV_KEYS, withLineageEnv } from '../trace/lineage.js'
 import { applyJail, effectiveNativeStore } from './jail-support.js'
 import { createOwnedCgroup, type OwnedCgroup } from './owned-cgroup.js'
 import { ParentedCommand, withParent } from './parented-command.js'
+import { recordRunStop } from './run-stops.js'
 import { killTree, processGroupExists, retryCleanupUntilSuccessful } from './process-tree.js'
 import { ExecutorSaturatedError, type ExecutorSlot, type SpawnOpts, type SpawnResult, type Spawner } from './types.js'
 import { assertHostLimits, hostLimitsFromEnv, type HostExecutorLimits } from '../config.js'
@@ -316,8 +317,12 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       if (owned?.populated()) {
         throw new Error(`owned cgroup ${owned.name} still has tasks after termination (exit=${exit} signal=${signal})`)
       }
-      owned?.remove()
-      owned = undefined
+      if (owned) {
+        const emptied = owned
+        owned = undefined
+        // Nothing runs in it any more, so a directory that can't be removed yet is not a failed stop.
+        try { emptied.remove() } catch { retryCleanupUntilSuccessful(() => emptied.remove()) }
+      }
       if (pid !== undefined && process.platform === 'win32' && child?.exitCode === null && child?.signalCode === null) {
         throw new Error(`host process ${pid} termination is unconfirmed`)
       }
@@ -374,6 +379,12 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
       env: command.env,
       detached: true,
     })
+    let adopted = false
+    recordRunStop(child, { probe: opts.probe, hostSocketsClosed: jailed.hostSocketsClosed }, async () => {
+      await terminate()
+      if (parented?.leftBehind()) throw new Error(`something below ${child?.pid} may still run after its parent ended`)
+      return adopted ? 'emptied' : 'stopped'
+    })
     // Attach before any wait. A fast helper failure emits 'exit' on nextTick.
     let spawnError: Error | null = null
     child.on('error', (err) => { spawnError = err })
@@ -382,6 +393,7 @@ export const hostSpawner: Spawner = async (bin, args, opts) => {
     if (mode === 'cgroup') {
       if (child.pid === undefined) throw new Error('host spawn did not return a pid to adopt')
       owned!.adopt(child.pid)
+      adopted = true
     }
     if (mode === 'reaper') {
       if (child.pid !== undefined) parented = new ParentedCommand(child)

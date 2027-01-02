@@ -21,6 +21,7 @@ import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { ensurePrivateDataDirectory } from '../src/runtime/single-instance.js'
 import { loadConfig, startServer } from '../src/server.js'
 import type { BridgeServer } from '../src/server-options.js'
+import { closedNetwork, inBox } from './closed-network.js'
 
 const frozenProfile: AgentProfile = {
   name: 'native-transfer-conformance', harness: 'codex',
@@ -32,8 +33,7 @@ const frozenProfile: AgentProfile = {
   resources: { instructions: 'Materialized profile resource 18de.' },
 }
 
-// The pinned devDependency by default; set this to qualify an installed Codex at the same version.
-const codexBin = process.env.CLI_BRIDGE_CODEX_CONFORMANCE_BIN ?? resolve('node_modules/.bin/codex')
+const codexBin = resolve('node_modules/.bin/codex')
 const omittedMarker = 'Omitted source note 9d3f.'
 
 function nativeRequest(cwd: string): ContextTransferRequest {
@@ -71,7 +71,9 @@ function nativeRequest(cwd: string): ContextTransferRequest {
   })
 }
 
-describe('real Codex native context consumer', () => {
+closedNetwork(import.meta.url, it)
+
+describe.skipIf(!inBox)('real Codex native context consumer', () => {
   it.each([false, true])('retains exact native import while the producer privacy boundary is enabled: %s', async (producer) => {
     const directory = mkdtempSync(join(ensurePrivateDataDirectory(join(homedir(), '.cache', 'cli-bridge-native-conformance')), 'case-'))
     const workspace = join(directory, 'workspace')

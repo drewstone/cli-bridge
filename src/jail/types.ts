@@ -116,6 +116,8 @@ export interface JailWrap {
    * command dies of signal N, so the spawned process never shows the signal itself.
    */
   exitStatusCarriesSignal?: boolean
+  /** The jail closes off the host's service sockets, so all the command starts stays below it. Absent when not so. */
+  hostSocketsClosed?: true
 }
 
 export interface JailBackend {

@@ -17,6 +17,13 @@ export default defineConfig({
     // These tests start real processes and compress tens of megabytes. The deploy check runs them on
     // shared machines, where Vitest's 5 s default held a deploy over a case that took 6.4 s.
     testTimeout: 30_000,
+    reporters: ['default', {
+      // On macOS and Windows a file that starts an agent program (tests/closed-network.ts) still passes with its other tests: say how many did not run it.
+      onTestRunEnd(modules) {
+        const files = modules.filter((module) => [...module.children.allTests('skipped')].some((test) => test.name.startsWith('NOT RUN: needs a closed network')))
+        if (files.length) console.log(`NOT RUN: needs a closed network: ${files.length} of ${modules.length} files\n${files.map((file) => `  ${file.relativeModuleId}`).join('\n')}`)
+      },
+    }],
     exclude: [
       '**/node_modules/**',
       '**/.git/**',

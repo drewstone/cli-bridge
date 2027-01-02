@@ -11,8 +11,8 @@ import { probeNativeStatus } from './lib/native-status.js'
 import { openCodeDataHome } from './lib/opencode-native-auth.js'
 
 export type CatalogRow = Omit<ModelEntry, 'authentication'>
-export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string }
-export type CodexCatalogReader = (options: { model: string; cwd: string; env: NodeJS.ProcessEnv; flags: readonly string[]; signal?: AbortSignal }) => Promise<NativeModelFacts>
+export type NativeModelFacts = Omit<LocalSeat, 'harness'> & { failure?: string; listedModels?: readonly string[] }
+export type CodexCatalogReader = (options: { model: string; cwd: string; env: NodeJS.ProcessEnv; flags: readonly string[]; signal?: AbortSignal; listModels?: boolean }) => Promise<NativeModelFacts>
 /**
  * How long a turn waits for one read of the runner's own login. A read that runs out of time reads as no subscription, so a
  * turn on a busy host was refused with 403 after 10 s (release check, load 80, 2026-12-25). Listings keep the shorter limit.
@@ -38,7 +38,7 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
         if (!descriptor) return { ...unknown(), provider: row.provider }
         if (descriptor[0] === 'codex') {
           if (!codex) return unknown('codex login status')
-          const probe = () => codex({ model: row.id, cwd, env: sourceEnv, flags: flags ?? [], signal })
+          const probe = () => codex({ model: row.id, cwd, env: sourceEnv, flags: flags ?? [], signal, listModels: purpose === 'describe' })
           try { return await probe() } catch (error) {
             signal?.throwIfAborted()
             // The reader has awaited shutdown. Only this read-only admission can be repeated.
@@ -142,6 +142,12 @@ export function createNativeCatalog(config: Config, codex?: CodexCatalogReader, 
           ...(row.backend === 'claude-code' && row.id === 'claude-code/opus' && !facts.defaultModel ? { recommended: true } : {}) })
         if (facts.defaultModel && ![...rows, ...output].some((entry) => entry.id === id))
           output.push({ id, backend: row.backend, object: 'model', provider: facts.provider, authentication, default: true })
+        if (row.id === 'codex/default' && facts.authMode === 'subscription' && facts.status === 'authenticated') {
+          for (const model of facts.listedModels ?? []) {
+            if (model !== facts.defaultModel)
+              output.push({ id: `codex/${model}`, backend: row.backend, object: 'model', provider: facts.provider, authentication })
+          }
+        }
       }
       return output
     },

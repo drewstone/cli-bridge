@@ -43,7 +43,8 @@ host_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 guest() (
   stage=$(mktemp -d "$PWD/.git-grants.XXXXXX")
   trap 'HOME="$host_home" hostlab guests-done || echo "Gate will return the guest place on exit" >&2; rm -rf -- "$stage"' EXIT
-  # Only the requested revision, the gate's Node executable and the frozen install cross into the guest.
+  # Only the requested revision, the gate's Node executable and the frozen install cross into the guest. OpenCode stays
+  # out: the one test file that runs there does not use it, and vitest.config.ts refuses to start without it otherwise.
   git clone --quiet --depth=1 --no-local . "$stage/source"
   git -C "$stage/source" remote remove origin
   mkdir -p "$stage/source/.local/bin"
@@ -53,7 +54,7 @@ guest() (
     test -f /etc/hostlab-base-ready
     useradd -m publisher
     runuser -u publisher -- tar xzf - -C /home/publisher < checkout.tgz
-    exec runuser -u publisher -- env -i HOME=/home/publisher PATH=/home/publisher/.local/bin:/usr/bin:/bin \
+    exec runuser -u publisher -- env -i HOME=/home/publisher PATH=/home/publisher/.local/bin:/usr/bin:/bin CLI_BRIDGE_SKIP_REAL_OPENCODE=1 \
       bash /home/publisher/tools/check-git-grants.sh "$@"
   ' guest "$file" "$(git rev-parse HEAD)"
 )

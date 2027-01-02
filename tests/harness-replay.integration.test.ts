@@ -136,6 +136,95 @@ it('persists native final output and usage, replays exact suffixes, and binds re
   }
 }, 15000)
 
+it('settles a json_object run on the last JSON of its final message, and never skips later JSON to an earlier answer', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-final-json-'))
+  const bin = join(root, 'native.cjs')
+  await writeFile(bin, nativeProcess)
+  await chmod(bin, 0o755)
+  const server = await startServer(root, bin)
+  const fence = (label: string, body: string) => `\`\`\`${label}\n${body}\n\`\`\``
+  const json = (value: unknown) => fence('json', JSON.stringify(value))
+  const [draft, answer] = [{ approved: false }, { approved: true, body: 'Use:\n```ts\nx()\n```' }]
+  // A long list, but under the 1,024 entries the event contract allows in one list. Past that the contract refuses the
+  // event, whichever JSON was chosen, and this case is only about which one is chosen.
+  const checks = Array.from({ length: 1000 }, (_, id) => ({ id }))
+  const refused = undefined
+  const messages: Array<[message: string, expected: unknown, chat?: boolean]> = [
+    [`The answer follows.\n\n${json(answer)}\n\nThat covers the review.`, answer],
+    [`Draft:\n${json(draft)}\nCorrected:\n${json(answer)}\nDone.`, answer],
+    [`Reasons first.\n\`\`\`\n${JSON.stringify(answer)}\n\`\`\``, answer],
+    [`Reasons first.\n\n${JSON.stringify(answer)}`, answer],
+    [`${json(draft)}\nCorrected:\n${JSON.stringify(answer)}`, refused],
+    [`${json(draft)}\nCorrected:\n\`\`\`json\n{"approved":`, refused],
+    ['{"approved":1e999}', refused],
+    ['[1]', refused],
+    [`${json(draft)}\nOn re-reading, the answer is {"approved":true}.`, refused],
+    [`${json(draft)}\n> {\n>   "approved": true\n> }`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '{"approved":true}')}\nDone.`, refused],
+    [`Draft:\n${json(draft)}\nFinal:\n${fence('', '{"approved":true}')}`, { approved: true }],
+    [`${json(answer)}\nIt printed:\n${fence('', '42')}`, answer],
+    [`${json(answer)}\nThe cause:\n${fence('ts', 'if (x)\n{\n  y({ "a": 1 })\n}')}\n{file} is a placeholder.`, answer],
+    // An empty object competes too, and a sentence with inline backticks opens no fence that could hide an object.
+    ['{}', {}],
+    [`${json(draft)}\nCorrected:\n{}`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '{}')}\nDone.`, refused],
+    [`${json(draft)}\nCorrected:\n${fence('js', '[{"approved":true}]')}\nDone.`, refused],
+    [`${json(draft)}\n> \`\`\`js\n> {"approved":true}\n> \`\`\`\nDone.`, refused],
+    [`${json(draft)}\nUse \`\`\`foo\`\`\`, then\nCorrected:\n{"approved":true}\n${fence('sh', 'ls')}`, refused],
+    // The last member of a list or object that was cut off is a fragment, not the answer. A whole long list is one.
+    ['Result:\n{"checks":[\n{"approved":true}', refused],
+    ['{"checks":[\n{"id":1},\n{"approved":true}', refused],
+    ['Result:\n{"review":\n{"approved":true}', refused],
+    ['Result:\n{"review" :\n{"approved":true}', refused],
+    ['[null,\n{"approved":true}', refused],
+    ['[{"id":1} ,\n{"approved":true}', refused],
+    ['[{"id":1}\n{"approved":true}', refused],
+    ['{"rows":[[1,2],\n[\n{"approved":true}', refused],
+    ['{"note":"a } and a ]",\n"review":\n{"approved":true}', refused],
+    ['{"note":"All good\n{"approved":true}', refused],
+    ['{"note":"say "hi"","review":\n{"approved":true}', refused],
+    ['5" x {"review":\n{"approved":true}', refused],
+    ['5" x [null,\n{"approved":true}', refused],
+    [`5" x 10' by 3" {"review":\n{"approved":true}`, refused],
+    ['5" x {"size":"3"","review":\n{"approved":true}', refused],
+    ['It sent "[{"review":\n{"approved":true}', refused],
+    // Prose with a quote, a closed bracket or a bracket that is not JSON leaves nothing open.
+    ['The "answer":\n{"approved":true}', { approved: true }],
+    ['As shown in [1],\n{"approved":true}', { approved: true }],
+    ['For x in [0, 1):\n{"approved":true}', { approved: true }],
+    ['It starts with a "{" sign:\n{"approved":true}', { approved: true }],
+    ['if (x) {\n  return\n\n{"approved":true}', { approved: true }],
+    ['A 5" pipe fits:\n{"approved":true}', { approved: true }],
+    ['The pipe [5" wide] fits:\n{"approved":true}', { approved: true }],
+    ['It starts with a "{" or "[" sign:\n{"approved":true}', { approved: true }],
+    ['The prefix "[{" starts a list of objects:\n{"approved":true}', { approved: true }],
+    [`Result:\n{"checks":[\n${checks.map((check) => JSON.stringify(check)).join(',\n')}\n]}`, { checks }],
+    // A chat answer keeps its own, narrower rule: only whole JSON or a json fence is a result.
+    [`${fence('ts', 'print(x)')}\nThis prints:\n{"x":1}`, refused, true],
+    ['Wrap it in ```json fences. Example:\n{"x":1}', refused, true],
+    [`${json({ x: 1 })}\n{"y":2}`, { x: 1 }, true],
+  ]
+  try {
+    for (const [index, [message, expected, chat]] of messages.entries()) {
+      await writeFile(join(root, 'native-case.json'), JSON.stringify([
+        { type: 'system', subtype: 'init', session_id: 'final-json-session' },
+        { type: 'assistant', message: { content: [{ type: 'text', text: message }] } },
+        { type: 'result', subtype: 'success', session_id: 'final-json-session', result: message,
+          usage: { input_tokens: 1, output_tokens: 1 } },
+      ]))
+      const response = await dispatch(server.url, { model: 'claude-code/protocol-fixture', cwd: root, mode: 'byob', stream: true,
+        messages: [{ role: 'user', content: 'final JSON' }], ...(chat ? {} : { response_format: { type: 'json_object' } }), run_id: `final-json-${index}` })
+      const text = await response.text()
+      expect(frames(text).filter((frame) => Object.hasOwn(frame, 'final_output')).map((frame) => frame.final_output), message)
+        .toEqual(expected === refused ? [] : [expected])
+      if (expected === refused && !chat) expect(text, message).toContain('Harness completed without a final JSON object')
+    }
+  } finally {
+    await server.stop()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 60_000)
+
 it('refuses rotated and expired replay cursors after an actual native process completes', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bridge-native-cursor-'))
   const bin = join(root, 'native.cjs')
@@ -179,6 +268,18 @@ for (const specimen of [
   { name: 'partial native token receipt', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 11, output_tokens: 13 } },
   { name: 'absent native usage becomes an explicit estimate', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: null },
   { name: 'observed zero is measured', models: ['actual-provider-a'], observed: ['actual-provider-a'], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+  { name: "a subagent's calls count beside the main conversation's", models: ['actual-provider-a'], observed: ['actual-provider-a'],
+    // Totals of a recorded turn with one subagent (agent-sdk's harness-sessions fixture claude-stream/agent.jsonl).
+    main: { input_tokens: 6, cache_read_input_tokens: 47_005, cache_creation_input_tokens: 24_306, output_tokens: 695 },
+    byModel: {
+      'actual-provider-a': { inputTokens: 6, cacheReadInputTokens: 47_005, cacheCreationInputTokens: 24_306, outputTokens: 695 },
+      'actual-provider-b': { inputTokens: 4, cacheReadInputTokens: 19_954, cacheCreationInputTokens: 20_615, outputTokens: 386 },
+    },
+    usage: { input_tokens: 10, cache_read_input_tokens: 66_959, cache_creation_input_tokens: 44_921, output_tokens: 1081 } },
+  { name: 'a turn that ends in two results keeps both', models: ['actual-provider-a'], observed: ['actual-provider-a'],
+    earlier: { 'actual-provider-a': { inputTokens: 6, cacheReadInputTokens: 47_005, cacheCreationInputTokens: 24_306, outputTokens: 1_364 } },
+    byModel: { 'actual-provider-a': { inputTokens: 4, cacheReadInputTokens: 19_954, cacheCreationInputTokens: 20_615, outputTokens: 99 } },
+    usage: { input_tokens: 10, cache_read_input_tokens: 66_959, cache_creation_input_tokens: 44_921, output_tokens: 1_463 } },
 ]) {
   it(`preserves provider evidence through actual Claude child, HTTP and SQLite replay: ${specimen.name}`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'bridge-provider-evidence-'))
@@ -192,8 +293,10 @@ for (const specimen of [
       { type: 'system', subtype: 'init', session_id: 'evidence-session', model: 'init-is-not-an-observation' },
       ...specimen.models.map((model) => ({ type: 'assistant', isApiErrorMessage: specimen.apiError,
         message: { id: 'same-provider-message', model, usage: { input_tokens: 999, output_tokens: 999 }, content: [{ type: 'text', text: 'fixture text' }] } })),
+      ...(specimen.earlier ? [{ type: 'result', subtype: 'success', session_id: 'evidence-session', result: 'first', usage: nativeUsage, model_usage_since_last_result: specimen.earlier }] : []),
       { type: 'result', subtype: 'success', session_id: 'evidence-session', result: 'fixture text',
-        ...(nativeUsage === null ? {} : { usage: nativeUsage }),
+        ...(nativeUsage === null ? {} : { usage: specimen.main ?? nativeUsage }),
+        ...(specimen.byModel ? { model_usage_since_last_result: specimen.byModel } : {}),
         ...(specimen.cost === undefined ? {} : { total_cost_usd: specimen.cost }) },
     ]))
     const body = { model: 'claude-code/requested-only', cwd: root, mode: 'byob', stream: true,

@@ -8,7 +8,8 @@
  *
  * A turn yields the driver's `WireEvent`s as `{ type: LIVE_WIRE_EVENT, event }` frames, a steer's receipt as
  * `{ type: 'steer', operationId, state }` (`queued` for an agent command applied at its next safe point, `applied`
- * once a second prompt or an interrupt carried it), a subagent's update as `{ type: LIVE_CHILD_TASK, task }`, and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
+ * once a second prompt or an interrupt carried it), a subagent's update as `{ type: LIVE_CHILD_TASK, task }`,
+ * a model Codex reports beside its driver as `{ type: LIVE_SERVED_MODEL, model }`, and ends with one `{ type: LIVE_TURN_SETTLED }` frame carrying the
  * stop reason and the turn's usage, decoded once by harness-sessions' `decodeUsage` with the usage row the
  * launch names (native-turn.ts reads these frames).
  */
@@ -40,6 +41,7 @@ import type { SpawnResult } from '../executors/types.js'
 import { genericCliBridgeCapabilities } from '../sessions/retained/capabilities.js'
 import { ClaudeChildTasks, type ChildTaskUpdate } from './claude-child-tasks.js'
 import { CodexChildTasks } from './codex-child-tasks.js'
+import { CodexServedModels } from './codex-diagnostics.js'
 import { PLAN_ANSWER_SPEC, planDecision } from './claude-interactions.js'
 import { CODEX_IMPLEMENT_PLAN, codexQuestionAnswers, codexQuestionForm } from './codex-interactions.js'
 
@@ -62,6 +64,8 @@ const DRIVERS = {
 export const LIVE_WIRE_EVENT = 'cli-bridge.live.event'
 /** A frame carrying one subagent's update, a `ChildTaskUpdate`. */
 export const LIVE_CHILD_TASK = 'cli-bridge.live.child_task'
+/** A frame naming a model that answered in the turn, where the driver's events do not. */
+export const LIVE_SERVED_MODEL = 'cli-bridge.live.served_model'
 /** The Bridge-made frame that ends a turn: `{ stopReason, usage?, structured?, error? }`. */
 export const LIVE_TURN_SETTLED = 'cli-bridge.live.turn_settled'
 
@@ -70,6 +74,9 @@ type ReplyData = NonNullable<Extract<InteractionResponse, { outcome: 'accepted' 
 
 /** Grants that outlive the one request. */
 const SESSION_GRANTS = new Set(['allow_session', 'allow_always'])
+
+/** The wires whose usage records are single model calls, each with the response's own facts. */
+const CALL_RECORD_WIRES: ReadonlySet<NativeLaunch['kind']> = new Set(['claude-stream', 'opencode-http', 'pi-rpc'] as const)
 
 const CANCEL_GRACE_MS = 2_000
 const CLOSE_GRACE_MS = 5_000
@@ -134,6 +141,24 @@ function addUsage(total: LiveUsage | undefined, next: LiveUsage): LiveUsage {
     if (next[key] !== undefined) sum[key] = (sum[key] ?? 0) + next[key]!
   }
   return sum
+}
+
+/** One usage record added to a turn's total, through its row. Counters it cannot read leave the record unreported. */
+export function readUsage(row: UsageRow, record: unknown, state: UsageState, total: LiveUsage | undefined): LiveUsage | undefined {
+  try {
+    const { usage } = decodeUsage(row, record, state)
+    if (!usage) return total
+    return addUsage(total, {
+      ...(usage.input !== null ? { input: usage.input } : {}),
+      ...(usage.output !== null ? { output: usage.output } : {}),
+      ...(usage.reasoning !== null ? { reasoning: usage.reasoning } : {}),
+      ...(usage.cacheRead !== null ? { cacheRead: usage.cacheRead } : {}),
+      ...(usage.cacheWrite !== null ? { cacheWrite: usage.cacheWrite } : {}),
+    })
+  } catch (error) {
+    if (error instanceof UsageDecodeError) return total
+    throw error
+  }
 }
 
 function counted(usage: LiveUsage | undefined): LiveUsage | undefined {
@@ -237,8 +262,8 @@ async function* joinQueuedDeltas(source: AsyncIterable<WireEvent>): AsyncIterabl
 
 /** The longest line the Bridge holds to read beside the driver (a tool result can be large). */
 const WIRE_LINE_MAX = 64 * 1024 * 1024
-/** The Codex notifications that can name a subagent: the rest of its stream is not parsed twice. */
-const CODEX_READ_LINE = /subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"|"type":"plan"|"reasoningEffort"/u
+/** The Codex notifications that can name a subagent, a plan or the model that answered: the rest of its stream is not parsed twice. */
+const CODEX_READ_LINE = /"model\/rerouted"|subAgentActivity|collabAgentToolCall|"turn\/(?:started|completed)"|"type":"plan"|"reasoningEffort"/u
 
 /** The spawned process's stdio as the drivers' transport; the Bridge's executor stops it. */
 function stdioTransport(spawned: SpawnResult, stop: () => void, pipes = true): Extract<Transport, { kind: 'stdio' }> {
@@ -287,9 +312,9 @@ export interface OpenNativeSessionOptions {
   toolChoiceNone?: { method: string; params: unknown } | BackendError
   /** Open by forking `resumeSessionId` instead of continuing it. */
   fork?: boolean
-  /** What each turn's prompt carries for the row's controls (Codex's model, a `turn/start` field). */
+  /** What each turn's prompt carries beside its text (OpenCode's output schema). */
   turnControls?: Array<{ method: string; params: unknown }>
-  /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort). */
+  /** Wire settings applied once the session is open, before its first prompt (a non-ACP wire's model and effort); a later `set` replaces them. */
   controls?: Array<{ control: NativeSessionControl; value: string }>
   /** The digest of the output schema the session was launched with; a turn's end must carry a value for it. */
   outputSchemaDigest?: string
@@ -385,12 +410,16 @@ export class LiveNativeSession implements NativeSession {
   /** The runner's subagents. One can outlive the turn that started it, so they belong to the session. */
   private readonly claudeChildren = new ClaudeChildTasks()
   private readonly codexChildren = new CodexChildTasks()
+  /** The running turn's models as Codex reports them: a reroute on its stream, the requested one confirmed on its log. */
+  private readonly codexModels = { named: [] as string[], confirmed: new CodexServedModels(), turns: new Set<string>() }
   /** Subagent updates read since the last frame, yielded before the turn's next event; between turns they wait. */
   private readonly childUpdates: ChildTaskUpdate[] = []
   /** The update just read was a steer command's reply, not model text. */
   private receipt = false
   private readonly usageRow: UsageRow | null
-  private usage: UsageState = usageState()
+  private readonly usage: UsageState = usageState()
+  /** What the running Claude turn's `result` records count. A steered turn writes more than one. */
+  private claudeUsage: LiveUsage | undefined
   /** The usage source's totals after the last turn, for a launch whose `usage` is `session-store`. */
   private storeTotals: AcpUsage | null = null
   private abortInFlight: Promise<void> | null = null
@@ -413,6 +442,7 @@ export class LiveNativeSession implements NativeSession {
       cleanup: options.cleanup,
       ...(options.publicStderr ? { publicStderr: options.publicStderr } : {}),
     })
+    if (launch.kind === 'codex-app-server') this.life.child.stderr?.on('data', (chunk) => this.codexModels.confirmed.append(String(chunk)))
     const stop = (): void => { void this.life.terminate().catch(() => {}) }
     const stdio = stdioTransport(spawned, stop, !options.http)
     this.transport = options.http ? { kind: 'http', ...options.http, exited: stdio.exited, kill: stop } : stdio
@@ -476,15 +506,20 @@ export class LiveNativeSession implements NativeSession {
       this.live = live
       this.routeServerRequests(live)
       if (this.options.afterOpen) await Promise.race([this.options.afterOpen(live as AcpSession), aborted])
-      for (const { control, value } of this.options.controls ?? []) await Promise.race([live.set(control, value), aborted])
+      for (const { control, value } of this.options.controls ?? []) {
+        await Promise.race([live.set(control, value), aborted])
+        this.recordSet(control, value)
+      }
     } catch (error) {
       if (error instanceof BackendError) throw error
       const detail = acpErrorDetail(error)
-      // A config option or model the agent refused is the request's, and no prompt was sent.
+      // A config option or model the agent refused is the request's, and no prompt was sent. Codex only keeps its
+      // model for the next turn, so whatever failed here is not the model's doing.
+      const controls = launch.kind === 'codex-app-server' ? [] : this.options.controls ?? []
       const asked = [...(setup?.config.map(({ id, value }) => `${id} ${JSON.stringify(value)}`) ?? []),
-        ...(this.options.controls?.map(({ control, value }) => `${control} ${JSON.stringify(value)}`) ?? [])].join(', ') || 'session setup'
+        ...controls.map(({ control, value }) => `${control} ${JSON.stringify(value)}`)].join(', ') || 'session setup'
       if (error instanceof UnsupportedOnWire || error instanceof ControlRefusedOnWire
-        || ((setup?.config.length || this.options.afterOpen || this.options.controls?.length) && /config|option|model|mode|effort/iu.test(detail))) {
+        || ((setup?.config.length || this.options.afterOpen || controls.length) && /config|option|model|mode|effort/iu.test(detail))) {
         throw new BackendError(`${name} refused the session's ${asked}: ${this.publicDetail(detail)}`,
           'not_configured', undefined, { providerDispatch: 'not_started' })
       }
@@ -521,6 +556,8 @@ export class LiveNativeSession implements NativeSession {
     const turnControls = [...(this.options.turnControls ?? []), ...(textOnly ? [textOnly] : [])]
     const state: TurnState = { settled: false, receipts: 0, steered: [] }
     this.turnState = state
+    this.codexModels.turns.clear()
+    this.codexModels.named.length = 0
     if (this.launch.kind === 'claude-stream') {
       try {
         await this.enterClaudeMode(live, options?.permissionMode)
@@ -533,6 +570,7 @@ export class LiveNativeSession implements NativeSession {
     this.turnOpen = true
     const source = this.options.usageSource
     if (source && this.storeTotals === null) this.storeTotals = await source(live.nativeSessionId).catch(() => undefined) ?? {}
+    this.claudeUsage = undefined
     let usage: LiveUsage | undefined
     let stop: Extract<WireEvent, { kind: 'stop' }> | undefined
     const onAbort = (): void => { void this.abort().catch(() => {}) }
@@ -546,19 +584,20 @@ export class LiveNativeSession implements NativeSession {
           next = null
           stop = undefined
           this.codexThread.plan = null
-          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode, turnControls)] }, signal)
+          const events = live.prompt({ blocks, turnControls: [...turnControls, ...this.collaboration(mode)] }, signal)
           for await (const event of this.withServerRequests(this.launch.kind === 'opencode-http' ? joinQueuedDeltas(events) : events)) {
             yield* state.steered.splice(0)
-            yield* this.childFrames()
+            yield* this.sideFrames()
             if (event.kind === 'text' && this.receipt) { yield { type: 'steer.receipt', text: event.delta }; continue }
             if (event.kind === 'steer') {
               yield { type: 'steer', ...(event.operationId ? { operationId: event.operationId } : {}), state: event.state }
               continue
             }
             if (event.kind === 'usage') {
-              usage = this.decode(event.record, usage)
-              // OpenCode's step receipts are each one model call's own record, which its turn reader reads.
-              if (this.launch.kind === 'opencode-http') yield { type: LIVE_WIRE_EVENT, event }
+              // Claude's driver hands over each response's opening count; the turn's own total is on its results.
+              if (this.launch.kind !== 'claude-stream') usage = this.decode(event.record, usage)
+              // These records are each one model call's own, which the turn reader reads: who answered, and OpenCode's receipt.
+              if (CALL_RECORD_WIRES.has(this.launch.kind)) yield { type: LIVE_WIRE_EVENT, event }
               continue
             }
             if (event.kind === 'stop') { stop = event; continue }
@@ -580,8 +619,10 @@ export class LiveNativeSession implements NativeSession {
         const seen = await usageSince(source, live.nativeSessionId, this.storeTotals ?? {})
         if (seen) { usage = storeUsage(seen.delta); this.storeTotals = seen.totals }
       }
+      if (this.launch.kind === 'claude-stream') usage = this.claudeUsage
+      this.codexModels.named.push(...this.codexModels.confirmed.take(live.nativeSessionId, this.codexModels.turns))
       yield* state.steered.splice(0)
-      yield* this.childFrames()
+      yield* this.sideFrames()
       state.settled = true
       if (!this.turnOpen) this.endedTurns += 1
       const opencode = this.launch.kind === 'opencode-http'
@@ -628,15 +669,13 @@ export class LiveNativeSession implements NativeSession {
    * The mode parameter of a Codex turn. Codex keeps a thread's mode until a turn names another, so a turn names it
    * only when it differs from the thread's: a thread never asked to plan never sends the parameter.
    */
-  private collaboration(mode: TurnMode, turnControls: ReadonlyArray<{ params: unknown }>): Array<{ method: string; params: unknown }> {
+  private collaboration(mode: TurnMode): Array<{ method: string; params: unknown }> {
     const thread = this.codexThread
     if (this.launch.kind !== 'codex-app-server' || mode === thread.mode) return []
-    const named = Object.assign({}, ...turnControls.map(({ params }) => params)) as { model?: string; effort?: string }
-    const model = named.model ?? thread.model
-    if (!model) throw new BackendError(`${this.options.name} did not name the thread model, which a change of collaboration mode needs`, 'upstream')
+    if (!thread.model) throw new BackendError(`${this.options.name} did not name the thread model, which a change of collaboration mode needs`, 'upstream')
     thread.mode = mode
     return [{ method: 'turn/start', params: { collaborationMode: { mode,
-      settings: { model, reasoning_effort: named.effort ?? thread.effort, developer_instructions: null } } } }]
+      settings: { model: thread.model, reasoning_effort: thread.effort, developer_instructions: null } } } }]
   }
 
   /**
@@ -690,29 +729,15 @@ export class LiveNativeSession implements NativeSession {
     return [...text, ...images]
   }
 
-  /** One usage record of the turn, through the launch's usage row. Counters it cannot read leave it unreported. */
+  /** One usage record of the turn, through the launch's usage row. */
   private decode(record: unknown, total: LiveUsage | undefined): LiveUsage | undefined {
     if (!this.usageRow) return total
-    try {
-      // An ACP usage row reads a prompt result (`stopReason` beside `usage`); a non-ACP driver whose row names one
-      // (Exo's) hands over the usage alone, so it rides the frame the row reads.
-      const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record)
-        : this.usageRow.wire === 'acp-usage' && record !== null && typeof record === 'object' && !('stopReason' in record)
-          ? { stopReason: 'end_turn', ...record } : record
-      const { usage, state } = decodeUsage(this.usageRow, carried, this.usage)
-      this.usage = state
-      if (!usage) return total
-      return addUsage(total, {
-        ...(usage.input !== null ? { input: usage.input } : {}),
-        ...(usage.output !== null ? { output: usage.output } : {}),
-        ...(usage.reasoning !== null ? { reasoning: usage.reasoning } : {}),
-        ...(usage.cacheRead !== null ? { cacheRead: usage.cacheRead } : {}),
-        ...(usage.cacheWrite !== null ? { cacheWrite: usage.cacheWrite } : {}),
-      })
-    } catch (error) {
-      if (error instanceof UsageDecodeError) return total
-      throw error
-    }
+    // An ACP usage row reads a prompt result (`stopReason` beside `usage`); a non-ACP driver whose row names one
+    // (Exo's) hands over the usage alone, so it rides the frame the row reads.
+    const carried = this.launch.kind === 'acp' ? usageCarrier(this.launch, record)
+      : this.usageRow.wire === 'acp-usage' && record !== null && typeof record === 'object' && !('stopReason' in record)
+        ? { stopReason: 'end_turn', ...record } : record
+    return readUsage(this.usageRow, carried, this.usage, total)
   }
 
   /**
@@ -837,6 +862,10 @@ export class LiveNativeSession implements NativeSession {
 
   async set(control: NativeSessionControl, value: string): Promise<void> {
     await this.control(`set ${control}`, (live) => live.set(control, value))
+    this.recordSet(control, value)
+  }
+
+  private recordSet(control: NativeSessionControl, value: string): void {
     if (control === 'mode') {
       this.claudeWire.mode = value
       this.modeBeforePlan = null
@@ -910,8 +939,10 @@ export class LiveNativeSession implements NativeSession {
     }
   }
 
-  private childFrames(): { type: typeof LIVE_CHILD_TASK; task: ChildTaskUpdate }[] {
-    return this.childUpdates.splice(0).map((task) => ({ type: LIVE_CHILD_TASK, task }))
+  /** What was read beside the driver since the last frame: subagents' updates and Codex's reported models. */
+  private sideFrames(): unknown[] {
+    return [...this.childUpdates.splice(0).map((task) => ({ type: LIVE_CHILD_TASK, task })),
+      ...this.codexModels.named.splice(0).map((model) => ({ type: LIVE_SERVED_MODEL, model }))]
   }
 
   /** Claude's and Codex's lines, read beside the driver for what it does not carry. */
@@ -949,6 +980,7 @@ export class LiveNativeSession implements NativeSession {
     if (child) this.childUpdates.push(child)
     const { type, uuid } = record
     if (type === 'system' && typeof record.permissionMode === 'string') wire.mode = record.permissionMode
+    if (type === 'result' && this.turnState) this.claudeUsage = this.decode(record, this.claudeUsage)
     if (type !== 'assistant' && type !== 'user' && type !== 'result') return
     if (typeof uuid === 'string' && uuid) wire.lastUuid = uuid
     else if (type !== 'result') wire.lastUuid = `unnamed-${(wire.unreadable += 1)}`
@@ -956,16 +988,22 @@ export class LiveNativeSession implements NativeSession {
   }
 
   private readCodexRecord({ method, params, result }: Record<string, unknown>): void {
-    // The answer that opened the thread names its model and effort.
+    // The answer that opens the thread names its model and effort. Once it is open, an answer with a thread is a
+    // fork's, whose model and effort are not this thread's.
     if (result !== null && typeof result === 'object') {
       const { thread: opened, model, reasoningEffort } = result as Record<string, unknown>
-      if (opened && typeof model === 'string') Object.assign(this.codexThread, { model, effort: typeof reasoningEffort === 'string' ? reasoningEffort : null })
+      if (!this.live && opened && typeof model === 'string') Object.assign(this.codexThread, { model, effort: typeof reasoningEffort === 'string' ? reasoningEffort : null })
       return
     }
     const thread = this.live?.nativeSessionId
     if (!thread || typeof method !== 'string' || !params || typeof params !== 'object') return
     this.childUpdates.push(...this.codexChildren.read(method, params as Record<string, unknown>, thread))
-    const { threadId, item } = params as { threadId?: unknown; item?: { type?: unknown; id?: unknown; text?: unknown } }
+    const { threadId, turnId, item, turn, toModel } = params as { threadId?: unknown; turnId?: unknown; item?: { type?: unknown; id?: unknown; text?: unknown }
+      turn?: { id?: unknown }; toModel?: unknown }
+    if (method === 'turn/started' && threadId === thread && typeof turn?.id === 'string') this.codexModels.turns.add(turn.id)
+    // One that arrives after its turn ended is not the next turn's.
+    if (method === 'model/rerouted' && threadId === thread && typeof turnId === 'string' && this.codexModels.turns.has(turnId)
+      && typeof toModel === 'string' && toModel) this.codexModels.named.push(toModel)
     if (method === 'item/completed' && threadId === thread && item?.type === 'plan')
       this.codexThread.plan = { id: String(item.id), text: typeof item.text === 'string' ? item.text : '' }
   }

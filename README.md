@@ -109,7 +109,7 @@ claudish/openrouter@deepseek/deepseek-v4.1-flash  # Claude Code workflow, DeepSe
 claudish/google@gemini-3.8-flash           # Claude Code workflow, Gemini brain
 claudish/zai@glm-5.3                       # Claude Code workflow, Z.AI brain
 
-codex/gpt-6.2-sol                    # Codex CLI, GPT-6.2 Sol
+codex/gpt-6.3-astra                  # Codex CLI, when the subscription lists GPT-6.3 Astra
 opencode/kimi-for-coding             # opencode + kimi-full plugin (Kimi Code sub)
 opencode/anthropic/claude-sonnet-5-6 # opencode's configured anthropic provider
 gemini/gemini-4-hydrogen             # Gemini CLI with explicit model
@@ -137,6 +137,11 @@ For native model discovery without starting an HTTP listener or creating executi
 `listLocalModels({ config, cwd, signal })` from the package root. Its options are optional. It returns the same ordered native model
 entries and authentication facts as `/v1/models`. It reads local metadata only and rejects on cancellation;
 it does not validate an execution jail or start a model turn.
+
+For a signed-in Codex subscription, both listings include the visible models returned by
+Codex's `model/list`. The configured model still wins for `codex/default`. The
+`codex-engineer` profile requests GPT-6.3 Astra explicitly, so check that the
+subscription offers it before selecting the profile.
 
 `localBackends` from the package root is the server-owned list of local driver
 registrations, with `name` (the `BRIDGE_BACKENDS` key), canonical `harness`, and
@@ -609,7 +614,9 @@ A bridge restart loses the in-memory registry; `404` after a restart means the o
 
 `GET /v1/runs/:id?wait_ms=N` returns the current snapshot and can wait up to 30 seconds for terminal state.
 The `state` field is `running` while a reader is attached, `detached` while the job continues without readers, `cancelling` after explicit cancellation but before process exit, and `terminal` only after the backend iterator exits.
-The separate `status` field records the outcome as `running`, `done`, `error`, or `cancelled`.
+The separate `status` field records the outcome as `running`, `done`, `error`, `cancelled`, or `unknown`.
+A run ends as `unknown`, however its turn went, when the bridge could not prove that the processes it started for it are gone.
+That is a final answer: a caller that waits for the end gets it, and must not start work that a surviving agent could disturb.
 
 `GET /v1/runs/:id/events` opens a replay-only SSE reader without repeating the original dispatch request.
 Send `Last-Event-ID` or `X-Last-Event-Id` to resume strictly after one retained event.
@@ -1615,7 +1622,10 @@ come from `@tangle-network/harness-sessions`.
 Native copies are written only to `BRIDGE_RAW_CAPTURE_DIR`, beside the process
 frames; without it a run reports `native-capture-not-configured`. The Bridge
 applies no retention to that directory: its operator owns the byte and age
-bound. A capture that commits no manifest removes the payloads it wrote. macOS descriptor-relative capture and Pi's retained native-session
+bound. A capture that commits no manifest removes the payloads it wrote.
+`bridge.treeGone: true` in a manifest says that every process of the run had a
+cgroup of its own, that it ran under `fs-jail`, and that the kernel reported
+each cgroup empty before the copy was made. Otherwise it is left out. macOS descriptor-relative capture and Pi's retained native-session
 API jobs are unsupported by this producer. The filesystem jail's network policy
 also applies to local MCP/Hub URLs; an unjailed authentication test does not prove
 their reachability from a jailed native process.

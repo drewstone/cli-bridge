@@ -174,6 +174,7 @@ Each text part and other bounded string still accepts at most 16,384 characters,
 
 Canonical raw provider events use Agent Interface's 1 MiB serialized JSON content bound.
 This preserves long provider message echoes in the retained event log while keeping finite JSON and structural limits.
+A tool's error, output or arguments, or a raw frame that does not fit the contract is cut where the event is numbered (`src/runs/fit-event.ts`): it keeps its start and end and says how long it was, and the run goes on. A tool's arguments are cut only when the event does not fit without that. Text or reasoning longer than an event goes on in a further part, so none of it is cut.
 
 The `parts` union accepts strict `text`, `file`, and `image` records with bounded `filename`, `mediaType`, `url`, `path`, and `content` fields where the part type permits them.
 
@@ -300,6 +301,12 @@ Pi rejects `maxVisibleOutputTokens` and `maxReasoningTokens` because its selecte
 `reasoningEffort` remains a quality control and never acts as a numeric reasoning-token limit.
 
 `AgentProfile.model.metadata` is not a Pi token authority, and `metadata.maxTokens` is rejected.
+
+## Which model answered
+
+A turn names each model its runner says answered, once, as a raw event with `provider_models`; the run's result collects them.
+Claude's is on each of its own model calls' records, Pi's is its `responseModel`, and OpenCode's is on each step. Codex's is a `model/rerouted` notification, or the line its core logs when the response's header confirms the requested model.
+A subagent's model is not the run's. An ACP agent's usage record carries token counts and no model, and Exo's model is not known to be the provider's answer, so their turns name none.
 
 ## Prime native implementation
 

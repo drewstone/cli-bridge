@@ -5,7 +5,7 @@ import {
   type AgentEnvironmentCapabilities,
 } from '@tangle-network/agent-interface'
 import { HARNESS_ROWS } from '@tangle-network/cli-agent-registry/harness-contracts'
-import { CLAUDE_ARGV_LIMIT_BYTES, ClaudeBackend } from './claude.js'
+import { CLAUDE_ARGV_LIMIT_BYTES, CLAUDE_USAGE, ClaudeBackend } from './claude.js'
 import { readClaudeCommands } from './claude-commands.js'
 import { openNativeSession } from './live-session-native.js'
 import { rowLaunch } from './wire-backend.js'
@@ -85,6 +85,7 @@ export class ClaudeNativeBackend extends ClaudeBackend implements NativeSessionB
         capabilities: this.nativeCapabilities(),
         cwd: cwd ?? process.cwd(),
         mcpServers: [],
+        usageRow: CLAUDE_USAGE,
         // The launch names the session (`--session-id`, or `--resume`), so the driver knows its id before Claude says it.
         resumeSessionId: providerSessionId,
         requestTimeoutMs: this.defaultExecutionTimeoutMs > 0 ? Math.min(this.defaultExecutionTimeoutMs, ACK_TIMEOUT_CAP_MS) : ACK_TIMEOUT_CAP_MS,

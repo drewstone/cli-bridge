@@ -27,6 +27,7 @@ import {
   type NativeContextContinuationTurn,
   type TokenUsage,
 } from '@tangle-network/agent-interface'
+import { fittedAnswer } from '../../runs/fit-event.js'
 import type { Run, RunRegistry } from '../../runs/registry.js'
 import type { RetainedSessionRecord, SessionStore } from '../store.js'
 import { retainedBoundaryBinding, RetainedBoundaryError } from './context-boundary.js'
@@ -136,18 +137,21 @@ export class RetainedNativeContinuation {
   ): Promise<NativeContinuationResponse> {
     const runId = continuationRunId(request.operationId)
     const callerId = options.callerId ?? canonicalCandidateDigest('loopback')
-    const existingFlight = this.inFlight.get(request.operationId)
-    if (existingFlight) {
+    const joinFlight = (): Promise<NativeContinuationResponse> | NativeContinuationResult | undefined => {
+      const flight = this.inFlight.get(request.operationId)
+      if (!flight) return undefined
       if (
-        existingFlight.callerId === callerId &&
-        existingFlight.requestDigest === request.requestDigest &&
-        existingFlight.sessionId === sessionId &&
-        existingFlight.runId === runId
+        flight.callerId === callerId &&
+        flight.requestDigest === request.requestDigest &&
+        flight.sessionId === sessionId &&
+        flight.runId === runId
       ) {
-        return options.returnOnAdmission ? existingFlight.admission : existingFlight.promise
+        return options.returnOnAdmission ? flight.admission : flight.promise
       }
-      return this.conflict(request, sessionId, runId, existingFlight.requestDigest)
+      return this.conflict(request, sessionId, runId, flight.requestDigest)
     }
+    const flying = joinFlight()
+    if (flying) return flying
 
     const existing = this.store.getRetainedControlOperation(request.operationId)
     if (existing) {
@@ -159,6 +163,9 @@ export class RetainedNativeContinuation {
       }
       const recovered = await this.recoverExisting(existing.acknowledgement, request, turn, sessionId, runId)
       if (recovered) return recovered
+      // The same retry can arrive twice at once: the second joins the run the first is about to start.
+      const joined = joinFlight()
+      if (joined) return joined
     }
 
     const retained = this.store.getRetained(sessionId)
@@ -575,7 +582,7 @@ export class RetainedNativeContinuation {
     }
     const failure = live?.failure()
     return AgentTurnResultSchema.parse({
-      text,
+      text: fittedAnswer(text),
       success: snapshot.status === 'done',
       ...(snapshot.status === 'done'
         ? {}
