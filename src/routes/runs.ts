@@ -34,6 +34,7 @@ import { isSafeWireIdentifier } from '../runs/identifiers.js'
 import { retainedChatDeltas } from '../runs/persisted-chat-event.js'
 
 const MAX_TERMINAL_WAIT_MS = 30_000
+const ENDED_WITHOUT_PROOF = 'the run ended without proof of its outcome; its runner may still be alive'
 
 /**
  * Exact cancellation idempotency is persisted by SessionStore.
@@ -264,7 +265,7 @@ async function exactCancellation(
       return exactCancellationConflict(c, request, admission.requestDigest)
     }
     const durableSnapshot = recordSnapshot(admission.snapshot)
-    const acknowledgement = durableSnapshot?.terminal
+    const acknowledgement = durableSnapshot?.terminal && durableSnapshot.status !== 'unknown'
       ? cancellationAcknowledgement({
           operationId: request.operationId,
           requestDigest: request.requestDigest,
@@ -278,7 +279,9 @@ async function exactCancellation(
           run: request.run,
           status: 'unknown',
           effect: 'unknown',
-          message: 'the run was not live after bridge restart; its cancellation effect is unknown',
+          message: durableSnapshot?.terminal
+            ? ENDED_WITHOUT_PROOF
+            : 'the run was not live after bridge restart; its cancellation effect is unknown',
           retryable: false,
         })
     persistExactAcknowledgement(store, request, acknowledgement)
@@ -313,7 +316,7 @@ async function exactCancellation(
       run: request.run,
       status: 'unknown',
       effect: 'unknown',
-      message: 'the run ended without proof of its outcome; its runner may still be alive',
+      message: ENDED_WITHOUT_PROOF,
       retryable: false,
     })
     persistExactAcknowledgement(store, request, unknown)

@@ -14,6 +14,7 @@ import { AdmissionGate } from '../src/admission.js'
 import { BackendRegistry } from '../src/backends/registry.js'
 import type { Backend, BackendHealth, ChatDelta, ChatRequest } from '../src/backends/types.js'
 import { BackendError } from '../src/backends/types.js'
+import { currentRunStops } from '../src/executors/run-stops.js'
 import { mountChatCompletions } from '../src/routes/chat-completions.js'
 import { mountRuns } from '../src/routes/runs.js'
 import { RunRegistry, type RunRegistryOptions } from '../src/runs/registry.js'
@@ -56,6 +57,14 @@ class ReplayBackend extends TestBackend {
       finish_reason: 'stop',
       usage: { input_tokens: 1, output_tokens: 2 },
     }
+  }
+}
+
+/** Answers in full, but its process can not be proven gone. */
+class UnprovenStopBackend extends ReplayBackend {
+  override async *chat(): AsyncIterable<ChatDelta> {
+    currentRunStops()!.add(async () => { throw new Error('the process is still alive') })
+    yield* super.chat()
   }
 }
 
@@ -296,6 +305,31 @@ function chatBody(runId: string, content = 'hello', model = 'durable/test'): Rec
   }
 }
 
+/** A run whose process could not be proven gone, asked about after the Bridge has opened its store again. */
+async function reopenedAfterUnprovenStop(runId: string) {
+  const before = fixture(new UnprovenStopBackend())
+  await (await postChat(before.app, chatBody(runId))).text()
+  const ended = await before.runs.get(runId)!.whenTerminal()
+  before.runs.clear()
+  before.sessions.close()
+
+  const sessions = new SessionStore(before.dir)
+  const runs = new RunRegistry()
+  const registry = new BackendRegistry().register(new UnprovenStopBackend())
+  const app = new Hono()
+  mountChatCompletions(app, { registry, sessions, retainedRuns: sessions, runs })
+  mountRuns(app, { runs, retainedRuns: new RetainedSessionService({ store: sessions, registry, runs }), retainedStore: sessions })
+  return {
+    app,
+    ended,
+    cleanup: () => {
+      runs.clear()
+      sessions.close()
+      rmSync(before.dir, { recursive: true, force: true })
+    },
+  }
+}
+
 async function postChat(app: Hono, body: object, headers: Record<string, string> = {}): Promise<Response> {
   return await app.request(CHAT_PATH, {
     method: 'POST',
@@ -470,6 +504,57 @@ describe('durable run contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it('does not call a run gone after a restart when its process was not proven gone', async () => {
+    const runId = 'unproven-stop-cancel'
+    const { app, ended, cleanup } = await reopenedAfterUnprovenStop(runId)
+    try {
+      expect(ended).toMatchObject({ status: 'unknown', terminal: true })
+      const request = cancellationRequest('cancel-unproven-stop', {
+        runId,
+        requestDigest: ended.requestDigest as `sha256:${string}`,
+        provider: ended.provider!,
+        environmentId: ended.environmentId!,
+        sessionId: ended.sessionId!,
+        executionId: ended.executionId!,
+      }, 'ask again after the restart')
+      // The caller may start its next work on `accepted`, so neither the first answer nor a repeated one says it.
+      for (const _ask of ['first', 'repeated']) {
+        const cancelled = await app.request(`/v1/runs/${runId}/cancel`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(request),
+        })
+        expect(cancelled.status).toBe(200)
+        expect(await cancelled.json()).toMatchObject({
+          status: 'unknown',
+          effect: 'unknown',
+          message: 'the run ended without proof of its outcome; its runner may still be alive',
+        })
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('keeps the final answer and the event numbers of such a run after a restart', async () => {
+    const runId = 'unproven-stop-read'
+    const { app, ended, cleanup } = await reopenedAfterUnprovenStop(runId)
+    try {
+      expect(ended).toMatchObject({ status: 'unknown', terminal: true })
+      const status = await (await app.request(`/v1/runs/${runId}`)).json()
+      const reconnected = await postChat(app, chatBody(runId), { 'Last-Event-ID': '1' })
+      const text = await reconnected.text()
+      expect({ status, reconnected: reconnected.status, text }).toMatchObject({
+        status: { status: 'unknown', state: 'terminal', terminal: true, lastSeq: ended.lastSeq },
+        reconnected: 200,
+        text: expect.stringContaining('"two"'),
+      })
+      expect(text).not.toContain('"one"')
+    } finally {
+      cleanup()
+    }
+  })
 
   it('preserves a 227-character provider-owned environment id through admission and status headers', async () => {
     const backend = new ReplayBackend(0, 'opencode')

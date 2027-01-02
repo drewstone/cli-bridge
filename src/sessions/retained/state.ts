@@ -255,7 +255,8 @@ export function retainedRunSnapshot(
       'server_error',
     )
   }
-  if (value.status === 'unknown') {
+  // An end whose proof failed is stored as terminal and stays the run's final answer, with its last event number.
+  if (value.status === 'unknown' && !value.terminal) {
     return unknownRunSnapshot(runId, executionId, requestDigest, sessionId, coordinates, value.model)
   }
   return {
